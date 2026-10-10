@@ -265,7 +265,7 @@ def run_update(args):
     for name in changed:
         previous = f'{name}-before-{stamp}'
         print(f'Aktualizacja {name}...', flush=True)
-        docker('stop', '--time', '60', name)
+        docker('stop', '--timeout', '60', name)
         # These copies are made while the writers are stopped; safe for migration rollback.
         try:
             if name in ('blocky-db', 'blocky-grafana'):
