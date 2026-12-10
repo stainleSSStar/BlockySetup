@@ -24,7 +24,7 @@ def prune_directories(root, keep, dry_run=False):
     if not root.is_dir():
         return []
     entries = sorted((path for path in root.iterdir()
-                      if path.is_dir() and STAMP.match(path.name)),
+                      if path.is_dir() and not path.is_symlink() and STAMP.match(path.name)),
                      key=lambda path: path.name, reverse=True)
     removed = []
     for path in entries[keep:]:

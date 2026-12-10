@@ -25,7 +25,7 @@ Flagi instalatora:
 | Flaga | Działanie |
 |---|---|
 | `--monitoring-only` | dodaje monitoring do istniejącego kontenera Blocky |
-| `--keep-api-lan` | nie wiąże API HTTP Blocky z `127.0.0.1` (domyślnie API jest tylko lokalne) |
+| `--bind-api-local` | wiąże API HTTP Blocky z `127.0.0.1` (domyślnie **zachowuje obecne ustawienie**) |
 | `--with-watchdog` | instaluje i włącza timer systemd pilnujący kontenerów |
 | `--with-update-timer` | instaluje i włącza cotygodniowe sprawdzanie dostępnych aktualizacji |
 
@@ -64,9 +64,10 @@ z `mariadb.env`.
 |---|---|
 | `blocking.loading.strategy: fast` | Przy `failOnError` Blocky, któremu po restarcie nie uda się pobrać list, **nigdy nie otwiera portu 53** — kontener działa, healthcheck zgłasza błąd, a Docker go nie restartuje. Przy `fast` DNS odpowiada od razu, a listy ładują się w tle z cache na dysku. |
 | `pprof.enable: false` | Profiler Go pod `/debug` jest domyślnie włączony i byłby wystawiony na port HTTP. Wymaga Blocky ≥ v0.36 — starszy obraz odrzuca ten klucz. |
-| `ports.http: 127.0.0.1:4000` | REST API Blocky nie ma autoryzacji: każdy host w LAN mógł wyłączyć blokowanie (`/api/blocking/disable`) albo wyczyścić cache. Prometheus i healthcheck używają `127.0.0.1`, więc działają dalej. |
+| `ports.http: 127.0.0.1:4000` | REST API Blocky nie ma autoryzacji: każdy host w LAN mógł wyłączyć blokowanie (`/api/blocking/disable`) albo wyczyścić cache. Prometheus i healthcheck używają `127.0.0.1`, więc działają dalej. **Domyślnie skrypty nie zmieniają tego ustawienia na istniejącym serwerze** — trzeba jawnie podać `--bind-api-local`. Nowa instalacja dostaje loopback z szablonu `config.yml`. |
 
-Aby przywrócić dostęp do API z LAN, użyj `bash install.sh --keep-api-lan` albo ustaw w aktywnej
+Aby związać API z loopbackem na istniejącym serwerze, użyj `bash install.sh --bind-api-local`
+lub `bash migrate.sh --apply --bind-api-local`. Aby wrócić do dostępu z LAN, ustaw w aktywnej
 konfiguracji `ports.http: 4000`. Healthcheck obrazu sprawdza wyłącznie port DNS, więc zmiana
 powiązania API nie wpływa na gotowość kontenera.
 
@@ -133,6 +134,7 @@ Nie dodawaj aktywnej konfiguracji zawierającej hasło bazy do publicznego repo.
 ```bash
 bash /root/BlockySetup/migrate.sh            # podgląd stanu i planu
 bash /root/BlockySetup/migrate.sh --apply    # wykonanie bezpiecznych kroków
+bash /root/BlockySetup/migrate.sh --apply --bind-api-local   # dodatkowo API tylko na loopbacku
 bash /root/BlockySetup/migrate.sh --apply --update   # migracja + aktualizacja obrazów
 ```
 
@@ -168,12 +170,15 @@ DietPi, pakietów APT ani Docker Engine.
 | Flaga | Działanie |
 |---|---|
 | `--check` | tylko podgląd wybranych wersji |
-| `--allow-major` | zezwala na zmianę wersji głównej (np. Grafana 12 → 13) |
+| `--allow-major` | zezwala na zmianę wersji głównej (np. Grafana 12 → 13) oraz na aktualizację Grafany o nierozpoznanej wersji |
 | `--min-free-gb N` | wymagane wolne miejsce przed kopią i pobieraniem obrazów (domyślnie 2) |
 | `--keep-backups N` | ile najnowszych kopii zachować (domyślnie 5) |
 | `--keep-containers N` | ile najnowszych kontenerów `NAZWA-before-DATA` zachować na usługę (domyślnie 3) |
 
-**Zmiana wersji głównej wymaga `--allow-major`.** Grafana 13 migruje dashboardy do „unified storage"
+**Zmiana wersji głównej wymaga `--allow-major`.** Wersja jest odczytywana z referencji obrazu, a gdy
+kontener był utworzony z lokalnego ID obrazu — z etykiety `org.opencontainers.image.version`.
+Jeśli wersji nie da się ustalić, aktualizator wypisuje ostrzeżenie i kontynuuje, z wyjątkiem Grafany:
+bez `--allow-major` odmawia, bo migracja do unified storage jest jednokierunkowa. Grafana 13 migruje dashboardy do „unified storage"
 jednokierunkowo: po migracji starsza wersja czyta nieaktualne tabele i powrót wymaga odtworzenia
 kopii danych. Bez tej flagi aktualizator przerywa pracę **przed** pobraniem obrazów i bez zmian
 w usługach.
@@ -215,11 +220,27 @@ Odtworzenie konfiguracji zachowuje poprzedni plik jako `config.yml.pre-restore-D
 kopię obrazem Blocky i przy błędzie wraca do poprzedniej wersji. Odtworzenie bazy i wolumenu
 Grafany nadpisuje dane, dlatego wymaga `--yes`.
 
+## Wdrożenie na produkcji — procedura
+
+Skrypty były weryfikowane testami jednostkowymi, shellcheckiem i walidacją konfiguracji obrazem
+Blocky; nie były uruchamiane w Dockerze na docelowym systemie. Przy wdrożeniu na żywym serwerze:
+
+1. Zrób kopię: `cp -a /opt/blocky /opt/blocky.kopia-$(date -u +%Y%m%dT%H%M%S)` oraz zrzut bazy
+   (`docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump -u root --all-databases' > kopia.sql`).
+2. Obejrzyj plan: `bash migrate.sh` (nic nie zmienia) i `bash update.sh --check`.
+3. Najpierw jeden serwer. Po aktualizacji sprawdź `docker ps`, `dig @127.0.0.1 example.com`,
+   `curl -fsS http://127.0.0.1:4000/api/blocking/status` oraz oba dashboardy w Grafanie.
+4. Grafanę 12 → 13 aktualizuj świadomie: `bash update.sh --allow-major`. Powrót do 12 wymaga
+   odtworzenia kopii danych Grafany (`restore.sh --grafana --yes`).
+5. Jeśli coś pójdzie nie tak, masz `restore.sh --backup /opt/blocky-backups/DATA --config`,
+   zachowane kontenery `NAZWA-before-DATA` oraz kopię z punktu 1.
+
 ## Pilnowanie usług po zaniku prądu
 
 `--with-watchdog` instaluje `/usr/local/sbin/blockysetup-watchdog` oraz timer systemd uruchamiany
-co 5 minut. Skrypt startuje zatrzymane kontenery i restartuje te, które zgłosiły co najmniej trzy
-kolejne nieudane kontrole healthcheck (Docker sam nie restartuje kontenera „unhealthy").
+co 5 minut. Skrypt restartuje wyłącznie kontenery, które zgłosiły co najmniej trzy kolejne nieudane
+kontrole healthcheck (Docker sam nie restartuje kontenera „unhealthy"). Nie uruchamia kontenerów
+zatrzymanych celowo przez administratora — za restart po awarii odpowiada `--restart unless-stopped`.
 `--with-update-timer` włącza cotygodniowe `update.sh --check`, które tylko raportuje dostępne wersje.
 
 ## Osobna aktualizacja Docker Engine

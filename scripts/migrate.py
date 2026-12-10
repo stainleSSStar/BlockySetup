@@ -20,6 +20,8 @@ MONITORING = BASE / 'monitoring'
 TARGET_BLOCKY_VERSION = 'v0.38.0'
 SERVICES = ('blocky', 'blocky-db', 'blocky-prometheus', 'blocky-grafana')
 VOLUMES = ('blocky_cache', 'blocky_db_data', 'blocky_prometheus_data', 'blocky_grafana_data')
+DATA_VOLUME = {'blocky': 'blocky_cache', 'blocky-db': 'blocky_db_data',
+               'blocky-prometheus': 'blocky_prometheus_data', 'blocky-grafana': 'blocky_grafana_data'}
 RETIRED = re.compile(r'^(blocky|blocky-db|blocky-prometheus|blocky-grafana)-before-\d{8}T\d{6,18}Z$')
 BLOCKY_IMAGES = ('ghcr.io/0xerr0r/blocky', 'ghcr.io/0xERR0R/blocky', 'spx01/blocky')
 
@@ -101,7 +103,7 @@ def blocking_issues(state):
     return issues
 
 
-def plan(state, keep_api_lan=False):
+def plan(state, bind_api_local=False):
     """Return the ordered steps; each step is (id, description, callable or None)."""
     steps = []
     live = {name for name in SERVICES if state['containers'][name] is not None}
@@ -115,44 +117,63 @@ def plan(state, keep_api_lan=False):
                           _recover(retired[0], name)))
     config = state['config']
     if config is not None and state['files'][str(MONITORING / 'mariadb.env')] is not None:
+        configure = load('configure')
         blocky = state['containers']['blocky']
         version = image_version(blocky['Config']['Image']) if blocky else None
+        parsed = configure.parse_version(version)
+        # Starszy obraz odrzuciłby klucz pprof — nie planujemy go dla niego,
+        # inaczej plan nigdy nie byłby pusty.
+        needs_pprof = (parsed is not None and parsed >= configure.PPROF_MIN_VERSION
+                       and config['pprof'] is None)
         needs = (config['loading_strategy'] != 'fast'
-                 or config['pprof'] is None
+                 or needs_pprof
                  or config['ports'] is None
-                 or (not keep_api_lan and config['ports'].get('http') != '127.0.0.1:4000')
+                 or (bind_api_local and config['ports'].get('http') != '127.0.0.1:4000')
                  or not config['query_log'])
         if needs:
             steps.append(('harden-config',
-                          'zastosuj utwardzenie konfiguracji (fast, pprof, API na loopbacku) '
-                          'z kopią w /opt/blocky',
-                          _harden(version, keep_api_lan)))
+                          'zastosuj utwardzenie konfiguracji (fast, pprof'
+                          + (', API na loopbacku' if bind_api_local else '')
+                          + ') z kopią w /opt/blocky',
+                          _harden(version, bind_api_local)))
     return steps
 
 
 def _recover(retired, name):
     def action():
+        container = container_state(retired)
+        if container is None:
+            raise ValueError(f'{retired}: kontener zniknął; nic nie zmieniono')
+        if not any(mount.get('Name') == DATA_VOLUME[name] for mount in container['Mounts']):
+            raise ValueError(f'{retired}: nieoczekiwany wolumen danych; nie odtwarzam')
         subprocess.run(['docker', 'rename', retired, name], check=True)
         subprocess.run(['docker', 'start', name], check=True)
     return action
 
 
-def _harden(version, keep_api_lan=False):
+def _harden(version, bind_api_local=False):
     def action():
         configure = load('configure')
         password = configure.read_env(MONITORING / 'mariadb.env')['MARIADB_PASSWORD']
-        backup = configure.configure(BASE / 'config.yml', password, version, keep_api_lan)
+        backup = configure.configure(BASE / 'config.yml', password, version, bind_api_local)
         print(f'  kopia konfiguracji: {backup}' if backup else '  konfiguracja bez zmian')
         blocky = container_state('blocky')
         if blocky is None:
             return
-        image = blocky['Config']['Image']
-        subprocess.run(['docker', 'run', '--rm', '--network', 'host',
-                        '--mount', f'type=bind,src={BASE / "config.yml"},dst=/app/config.yml,readonly',
-                        image, 'validate', '--config', '/app/config.yml'], check=True)
-        subprocess.run(['docker', 'restart', 'blocky'], check=True)
-        update = load('update')
-        update.ready('blocky')
+        try:
+            image = blocky['Config']['Image']
+            subprocess.run(['docker', 'run', '--rm', '--network', 'host',
+                            '--mount', f'type=bind,src={BASE / "config.yml"},dst=/app/config.yml,readonly',
+                            image, 'validate', '--config', '/app/config.yml'], check=True)
+            subprocess.run(['docker', 'restart', 'blocky'], check=True)
+            load('update').ready('blocky')
+        except Exception:
+            if backup is not None:
+                # Zapis w miejscu: kontener montuje ten plik po inode.
+                (BASE / 'config.yml').write_text(backup.read_text())
+                subprocess.run(['docker', 'restart', 'blocky'], check=False)
+                print('  przywrócono poprzednią konfigurację Blocky', file=sys.stderr)
+            raise
     return action
 
 
@@ -191,8 +212,8 @@ def report(state, steps, issues):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--apply', action='store_true', help='Wykonaj bezpieczne kroki planu')
-    parser.add_argument('--keep-api-lan', action='store_true',
-                        help='Nie wiąż API HTTP Blocky z 127.0.0.1 (zostaw dostęp z LAN)')
+    parser.add_argument('--bind-api-local', action='store_true',
+                        help='Zwiąż API HTTP Blocky z 127.0.0.1 (domyślnie zachowujemy obecne ustawienie)')
     parser.add_argument('--update', action='store_true',
                         help='Po migracji uruchom update.sh (aktualizacja obrazów)')
     args = parser.parse_args()
@@ -200,7 +221,7 @@ def main():
         raise ValueError('Brak /opt/blocky/config.yml — to nie jest instalacja BlockySetup')
     state = detect()
     issues = blocking_issues(state)
-    steps = plan(state, args.keep_api_lan)
+    steps = plan(state, args.bind_api_local)
     report(state, steps, issues)
     if not args.apply:
         print('Tryb podglądu. Użyj --apply, aby wykonać plan.')

@@ -4,16 +4,16 @@ set -euo pipefail
 [[ $EUID == 0 ]] || { echo 'Uruchom jako root.' >&2; exit 1; }
 
 mode=all
-keep_api_lan=false
+bind_api_local=false
 with_watchdog=false
 with_update_timer=false
 for argument in "$@"; do
     case $argument in
         --monitoring-only) mode=monitoring ;;
-        --keep-api-lan) keep_api_lan=true ;;
+        --bind-api-local) bind_api_local=true ;;
         --with-watchdog) with_watchdog=true ;;
         --with-update-timer) with_update_timer=true ;;
-        *) echo 'Użycie: bash install.sh [--monitoring-only] [--keep-api-lan] [--with-watchdog] [--with-update-timer]' >&2; exit 1 ;;
+        *) echo 'Użycie: bash install.sh [--monitoring-only] [--bind-api-local] [--with-watchdog] [--with-update-timer]' >&2; exit 1 ;;
     esac
 done
 
@@ -132,22 +132,24 @@ retire() {
     fi
 }
 
-retire blocky-db
-# Gdy nowy kontener bazy w ogóle nie powstanie, wolumen nie został jeszcze
-# dotknięty nowym obrazem — powrót do zachowanego kontenera jest bezpieczny.
-recover_db() {
-    docker rm -f blocky-db >/dev/null 2>&1 || true
-    if docker inspect "blocky-db-before-$stamp" >/dev/null 2>&1; then
-        docker rename "blocky-db-before-$stamp" blocky-db
-        docker update --restart=unless-stopped blocky-db >/dev/null
-        docker start blocky-db >/dev/null
-        echo 'Przywrócono poprzedni kontener bazy danych.' >&2
+# Gdy tworzenie nowego kontenera zawiedzie, nowy obraz nie zdążył zapisać do
+# wolumenu — powrót do zachowanego kontenera jest wtedy bezpieczny.
+recover() {
+    local name=$1
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    if docker inspect "$name-before-$stamp" >/dev/null 2>&1; then
+        docker rename "$name-before-$stamp" "$name"
+        docker update --restart=unless-stopped "$name" >/dev/null
+        docker start "$name" >/dev/null
+        echo "Przywrócono poprzedni kontener $name." >&2
     fi
 }
+
+retire blocky-db
 if ! docker run -d --name blocky-db --label io.blockysetup.managed=true --restart unless-stopped "${log_opts[@]}" \
     -p 127.0.0.1:3307:3306 --env-file "$monitoring/mariadb.env" \
     --mount type=volume,src=blocky_db_data,dst=/var/lib/mysql "$db_image"; then
-    recover_db; exit 1
+    recover blocky-db; exit 1
 fi
 ready=false
 for ((attempt=0; attempt<60; attempt++)); do
@@ -162,14 +164,20 @@ fi
 docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SELECT 1"' >/dev/null
 
 configure_args=(config --directory "$monitoring" --config "$base/config.yml" --blocky-version "$running_version")
-$keep_api_lan && configure_args+=(--keep-api-lan)
+$bind_api_local && configure_args+=(--bind-api-local)
 backup=$(python3 "$repo/scripts/configure.py" "${configure_args[@]}")
 restore_config() {
     if [[ -n $backup ]]; then cat "$backup" > "$base/config.yml"; fi
     echo 'Przywrócono wcześniejszą konfigurację Blocky.' >&2
 }
+# Konfigurację waliduje obraz, który będzie obsługiwał zapytania: stary kontener
+# może nie znać kluczy, które akceptuje najnowszy obraz.
+validate_image=$blocky_image
+if docker inspect blocky >/dev/null 2>&1; then
+    validate_image=$(docker inspect --format '{{.Image}}' blocky)
+fi
 if ! docker run --rm --network host --mount type=bind,src="$base/config.yml",dst=/app/config.yml,readonly \
-    "$blocky_image" validate --config /app/config.yml; then
+    "$validate_image" validate --config /app/config.yml; then
     restore_config; exit 1
 fi
 if docker inspect blocky >/dev/null 2>&1; then
@@ -198,7 +206,8 @@ docker run -d --name blocky-prometheus --label io.blockysetup.managed=true --res
     --mount type=bind,src="$monitoring/prometheus.yml",dst=/etc/prometheus/prometheus.yml,readonly \
     --mount type=volume,src=blocky_prometheus_data,dst=/prometheus "$prom_image" \
     --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus \
-    --storage.tsdb.retention.time=15d --storage.tsdb.retention.size=2GB --web.listen-address=127.0.0.1:9090
+    --storage.tsdb.retention.time=15d --storage.tsdb.retention.size=2GB --web.listen-address=127.0.0.1:9090 \
+    || { recover blocky-prometheus; exit 1; }
 retire blocky-grafana
 docker run -d --name blocky-grafana --label io.blockysetup.managed=true --restart unless-stopped --network host "${log_opts[@]}" \
     --env-file "$monitoring/grafana.env" -e GF_SERVER_HTTP_PORT=3001 -e GF_USERS_ALLOW_SIGN_UP=false \
@@ -206,7 +215,7 @@ docker run -d --name blocky-grafana --label io.blockysetup.managed=true --restar
     --mount type=volume,src=blocky_grafana_data,dst=/var/lib/grafana \
     --mount type=bind,src="$monitoring/grafana/provisioning",dst=/etc/grafana/provisioning,readonly \
     --mount type=bind,src="$monitoring/grafana/dashboards",dst=/var/lib/grafana/dashboards,readonly \
-    "$grafana_image"
+    "$grafana_image" || { recover blocky-grafana; exit 1; }
 wait_http() {
     local url=$1 container=$2
     for ((attempt=0; attempt<60; attempt++)); do
@@ -217,8 +226,11 @@ wait_http() {
     docker logs --tail 40 "$container" >&2
     return 1
 }
-wait_http http://127.0.0.1:9090/-/ready blocky-prometheus
-wait_http http://127.0.0.1:3001/api/health blocky-grafana
+if ! wait_http http://127.0.0.1:9090/-/ready blocky-prometheus \
+    || ! wait_http http://127.0.0.1:3001/api/health blocky-grafana; then
+    echo "Poprzednie kontenery: blocky-prometheus-before-$stamp, blocky-grafana-before-$stamp" >&2
+    exit 1
+fi
 
 install_units() {
     install -m 0755 "$repo/scripts/watchdog.sh" /usr/local/sbin/blockysetup-watchdog
@@ -243,8 +255,8 @@ echo 'Gotowe. Grafana: http://IP_RPI:3001 — login admin.'
 echo 'Nowa instalacja: hasło w /opt/blocky/monitoring/grafana.env (GF_SECURITY_ADMIN_PASSWORD).'
 echo 'Istniejąca Grafana: zachowano dotychczasowe hasło i dane.'
 echo 'Dashboards → Blocky: statystyki oraz historia DNS. Historia zaczyna się od włączenia queryLog.'
-if $keep_api_lan; then
-    echo 'API Blocky pozostało dostępne z LAN (--keep-api-lan).'
+if $bind_api_local; then
+    echo 'API i metryki Blocky są teraz tylko na 127.0.0.1:4000.'
 else
-    echo 'API i metryki Blocky są teraz tylko na 127.0.0.1:4000; pprof wyłączony.'
+    echo 'Powiązanie API Blocky bez zmian; pprof wyłączony, jeśli obraz to obsługuje.'
 fi

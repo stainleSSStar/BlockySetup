@@ -49,16 +49,19 @@ class WatchdogTests(unittest.TestCase):
             actions = (folder / 'actions.log').read_text() if (folder / 'actions.log').exists() else ''
             return result, actions
 
-    def test_restarts_unhealthy_container_and_starts_stopped_one(self):
+    def test_restarts_only_persistently_unhealthy_containers(self):
         result, actions = self.run_watchdog({
-            'blocky': {'exists': 1, 'running': 'true', 'health': 'unhealthy', 'streak': 4},
-            'blocky-db': {'exists': 1, 'running': 'false', 'health': 'none', 'streak': 0},
-            'blocky-prometheus': {'exists': 1, 'running': 'true', 'health': 'unhealthy', 'streak': 1},
+            'blocky': {'exists': 1, 'health': 'unhealthy', 'streak': 4},
+            'blocky-db': {'exists': 1, 'health': 'none', 'streak': 0},
+            'blocky-prometheus': {'exists': 1, 'health': 'unhealthy', 'streak': 1},
+            'blocky-grafana': {'exists': 1, 'health': 'healthy', 'streak': 0},
         })
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('restart blocky', actions)
-        self.assertIn('start blocky-db', actions)
         self.assertNotIn('blocky-prometheus', actions)
+        self.assertNotIn('blocky-grafana', actions)
+        self.assertNotIn('blocky-db', actions)
+        self.assertFalse(any(line.startswith('start ') for line in actions.splitlines()))
 
     def test_missing_containers_are_ignored(self):
         result, actions = self.run_watchdog({})

@@ -61,6 +61,16 @@ class MigrateTests(unittest.TestCase):
             self.assertEqual(m.blocking_issues(state), [])
             self.assertEqual([step[0] for step in m.plan(state)], ['harden-config'])
 
+    def test_api_binding_is_only_planned_when_requested(self):
+        (self.base / 'config.yml').write_text(
+            'ports: {dns: 53, http: 4000}\n'
+            'blocking: {loading: {strategy: fast}}\n'
+            'pprof: {enable: false}\n'
+            'queryLog: {type: mysql}\n')
+        with self.env({'blocky': container('blocky', config_source=self.config_source)}) as state:
+            self.assertEqual(m.plan(state), [])
+            self.assertEqual([step[0] for step in m.plan(state, bind_api_local=True)], ['harden-config'])
+
     def test_nothing_to_do_when_already_hardened(self):
         (self.base / 'config.yml').write_text(
             'ports: {dns: 53, http: 127.0.0.1:4000}\n'
@@ -95,6 +105,25 @@ class MigrateTests(unittest.TestCase):
         (self.monitoring / 'mariadb.env').chmod(0o644)
         with self.env({'blocky': container('blocky', config_source=self.config_source)}) as state:
             self.assertTrue(any('mariadb.env' in issue for issue in m.blocking_issues(state)))
+
+    def test_old_blocky_does_not_plan_endless_pprof_hardening(self):
+        (self.base / 'config.yml').write_text(
+            'ports: {dns: 53, http: 4000}\n'
+            'blocking: {loading: {strategy: fast}}\n'
+            'queryLog: {type: mysql}\n')
+        with self.env({'blocky': container('blocky', config_source=self.config_source)}) as state:
+            self.assertEqual(m.plan(state), [])
+        with self.env({'blocky': container('blocky', image='ghcr.io/0xerr0r/blocky:v0.38.0',
+                                           config_source=self.config_source)}) as state:
+            self.assertEqual([step[0] for step in m.plan(state)], ['harden-config'])
+
+    def test_recovery_refuses_container_with_foreign_volume(self):
+        action = m._recover('blocky-db-before-20260101T000000000000Z', 'blocky-db')
+        foreign = {'Config': {'Image': 'mariadb:11.4.13'},
+                   'Mounts': [{'Name': 'other', 'Destination': '/var/lib/mysql'}]}
+        with patch.object(m, 'container_state', return_value=foreign):
+            with self.assertRaises(ValueError):
+                action()
 
     def test_version_is_read_from_the_running_image(self):
         self.assertEqual(m.image_version('ghcr.io/0xerr0r/blocky:v0.38.0'), 'v0.38.0')

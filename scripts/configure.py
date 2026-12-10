@@ -88,7 +88,7 @@ def port_of(value):
     return int(match.group(1)) if match else None
 
 
-def configure(path, password, blocky_version=None, keep_api_lan=False):
+def configure(path, password, blocky_version=None, bind_api_local=False):
     original = path.read_text()
     config = yaml.load(original, Loader=UniqueLoader)
     if not isinstance(config, dict):
@@ -104,7 +104,9 @@ def configure(path, password, blocky_version=None, keep_api_lan=False):
     version = parse_version(blocky_version)
     if version is not None and version >= PPROF_MIN_VERSION:
         config.setdefault("pprof", {})["enable"] = False
-    if not keep_api_lan:
+    # Existing installations keep their current listener unless the operator asks
+    # for the change: binding the API to loopback removes LAN access to it.
+    if bind_api_local:
         config.setdefault("ports", {})["http"] = API_LOCALHOST
     config["queryLog"] = {
         "type": "mysql",
@@ -130,13 +132,13 @@ if __name__ == "__main__":
     parser.add_argument("--config", type=Path)
     parser.add_argument("--blocky-version",
                         help="Wersja obrazu Blocky, który będzie używał tej konfiguracji")
-    parser.add_argument("--keep-api-lan", action="store_true",
-                        help="Nie wiąż API HTTP Blocky z 127.0.0.1 (zostaw dostęp z LAN)")
+    parser.add_argument("--bind-api-local", action="store_true",
+                        help="Zwiąż API HTTP Blocky z 127.0.0.1 (domyślnie zachowujemy obecne ustawienie)")
     args = parser.parse_args()
     try:
         password = credentials(args.directory)
         if args.mode == "config":
-            backup = configure(args.config, password, args.blocky_version, args.keep_api_lan)
+            backup = configure(args.config, password, args.blocky_version, args.bind_api_local)
             print(backup or "")
     except (OSError, ValueError, yaml.YAMLError) as error:
         # YAML parser errors may contain a DSN/password; do not print their excerpts.

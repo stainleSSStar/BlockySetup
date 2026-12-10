@@ -71,6 +71,16 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             u.validate_container('blocky', c)
 
+    def test_docker_hub_mirror_is_accepted_for_blocky(self):
+        c = container('blocky')
+        c['Config']['Image'] = 'spx01/blocky:v0.35.0'
+        u.validate_container('blocky', c)
+        self.assertEqual(u.current_versions('blocky', c, {'RepoTags': []}), [(0, 35, 0)])
+        other = container('blocky')
+        other['Config']['Image'] = 'unrelated/blocky:v1.0.0'
+        with self.assertRaises(ValueError):
+            u.validate_container('blocky', other)
+
     def test_managed_image_id_supported(self):
         c = container('blocky-db')
         c['Config']['Image'] = 'sha256:123'
@@ -94,6 +104,17 @@ class UpdateTests(unittest.TestCase):
         u.check_major('blocky', [(0, 35, 0)], 'ghcr.io/0xerr0r/blocky:v0.38.0', False)
         with self.assertRaises(ValueError):
             u.check_major('blocky-grafana', [], 'grafana/grafana:13.4.0', False)
+        # Nieznana wersja spoza Grafany nie blokuje aktualizacji.
+        u.check_major('blocky', [], 'ghcr.io/0xerr0r/blocky:v0.38.0', False)
+
+    def test_version_falls_back_to_image_label(self):
+        c = container('blocky')
+        c['Config']['Image'] = 'sha256:abc'
+        self.assertEqual(u.current_versions('blocky', c, {'RepoTags': []}), [])
+        labelled = {'RepoTags': [], 'Config': {'Labels': {'org.opencontainers.image.version': 'v0.35.0'}}}
+        self.assertEqual(u.current_versions('blocky', c, labelled), [(0, 35, 0)])
+        tagged = {'RepoTags': ['ghcr.io/0xerr0r/blocky:v0.36.0'], 'Config': {}}
+        self.assertEqual(u.current_versions('blocky', c, tagged), [(0, 36, 0)])
 
     def test_metadata_uses_token_and_retries_without_leaking_it(self):
         calls = []

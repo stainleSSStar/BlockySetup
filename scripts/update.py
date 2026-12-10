@@ -26,6 +26,8 @@ SERVICES = {
 }
 RELEASES = {'blocky': '0xERR0R/blocky', 'blocky-prometheus': 'prometheus/prometheus',
             'blocky-grafana': 'grafana/grafana'}
+# Starsze instalacje używały mirroru na Docker Hub; nowe wdrożenia korzystają z ghcr.io.
+BLOCKY_ALIASES = ('spx01/blocky',)
 BACKUP_ROOT = '/opt/blocky-backups'
 DEFAULT_MIN_FREE_GB = 2
 
@@ -121,12 +123,19 @@ def prune_history(args):
         print(f'Nie posprzątano historii ({type(error).__name__}); kopie pozostają.', file=sys.stderr)
 
 
+def known_repositories(name):
+    repo = SERVICES[name][0]
+    return (repo, *(BLOCKY_ALIASES if name == 'blocky' else ()))
+
+
 def validate_container(name, container):
     repo, target, volume = SERVICES[name]
     image = container['Config']['Image']
     # Older installers recreated monitoring containers by local image ID.
     managed = (container['Config'].get('Labels') or {}).get('io.blockysetup.managed') == 'true'
-    if not (image.startswith(repo + ':') or image.startswith(repo + '@') or managed):
+    allowed = tuple(f'{item}:' for item in known_repositories(name)) + tuple(
+        f'{item}@' for item in known_repositories(name))
+    if not (image.startswith(allowed) or managed):
         raise ValueError(f'{name}: nieoczekiwany obraz')
     if not container['State']['Running']:
         raise ValueError(f'{name}: kontener musi działać przed aktualizacją')
@@ -242,11 +251,32 @@ def rollback_blocky(previous, created, name):
     ready(name)
 
 
+def current_versions(name, container, image):
+    """Versions from image references, falling back to the image's own version label.
+
+    Older installers recreated monitoring containers by local image ID, so the
+    reference alone is not always enough to tell what is running.
+    """
+    repos = tuple(f'{item}:' for item in known_repositories(name))
+    candidates = [container['Config']['Image'], *(image.get('RepoTags') or [])]
+    versions = [version(item.rsplit(':', 1)[1]) for item in candidates
+                if item.startswith(repos)
+                and re.fullmatch(r'v?\d+\.\d+\.\d+', item.rsplit(':', 1)[1])]
+    if not versions:
+        labels = (image.get('Config') or {}).get('Labels') or {}
+        tag = labels.get('org.opencontainers.image.version') or labels.get('version')
+        if tag and re.fullmatch(r'v?\d+\.\d+\.\d+', tag):
+            versions = [version(tag)]
+    return versions
+
+
 def check_major(name, old_versions, target, allow_major):
     """Refuse an unattended major upgrade; Grafana 13 migrates storage one way."""
     if not old_versions:
-        if not allow_major:
+        if name == 'blocky-grafana' and not allow_major:
             raise ValueError(f'{name}: nie można ustalić obecnej wersji; użyj --allow-major')
+        print(f'{name}: nie można ustalić obecnej wersji — aktualizacja bez kontroli '
+              'zmiany wersji głównej', flush=True)
         return
     current = max(old_versions)
     wanted = version(target.rsplit(':', 1)[1])
@@ -302,13 +332,13 @@ def run_update(args):
         targets[name] = SERVICES[name][0] + ':' + tag
     old_images = {name: inspect('image', item['Image']) for name, item in containers.items()}
     for name, target in targets.items():
-        candidates = [containers[name]['Config']['Image'], *(old_images[name].get('RepoTags') or [])]
         if name == 'blocky-db':
             old_versions = [version(current_db)]
         else:
-            old_versions = [version(item.rsplit(':', 1)[1]) for item in candidates
-                            if item.startswith(SERVICES[name][0] + ':')
-                            and re.fullmatch(r'v?\d+\.\d+\.\d+', item.rsplit(':', 1)[1])]
+            old_versions = current_versions(name, containers[name], old_images[name])
+        current_image = containers[name]['Config']['Image']
+        if not current_image.startswith(SERVICES[name][0] + ':') and not current_image.startswith('sha256:'):
+            print(f'{name}: obraz {current_image} zostanie zastąpiony przez {target}', flush=True)
         check_major(name, old_versions, target, allow_major)
         if old_versions and version(target.rsplit(':', 1)[1]) < max(old_versions):
             raise ValueError(f'{name}: odmowa obniżenia wersji')

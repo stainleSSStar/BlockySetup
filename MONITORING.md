@@ -64,7 +64,8 @@ wystawienie go w LAN pozwalałoby każdemu hostowi wyłączyć blokowanie lub wy
 Prometheus zbiera metryki z `127.0.0.1:4000`, a healthcheck obrazu sprawdza wyłącznie port DNS 53 —
 oba działają niezależnie od tego ustawienia. Profiler Go (`pprof`) jest wyłączony; wymaga Blocky ≥ v0.36.
 
-Aby przywrócić dostęp z LAN: `bash install.sh --keep-api-lan` albo `ports.http: 4000` w aktywnej konfiguracji.
+Na istniejącym serwerze skrypty **nie zmieniają** powiązania API, dopóki nie podasz `--bind-api-local`
+(`install.sh` lub `migrate.sh`). Aby wrócić do dostępu z LAN: `ports.http: 4000` w aktywnej konfiguracji.
 
 Niedostępna baza historii nie zatrzymuje Blocky: zapisywanie jest ponawiane w tle
 (`queryLog.creationAttempts`, `creationCooldown`).
