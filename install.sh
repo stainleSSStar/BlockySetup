@@ -47,6 +47,38 @@ fi
 exec 9>/run/blockysetup-update.lock
 flock -n 9 || { echo 'Inna aktualizacja BlockySetup już działa.' >&2; exit 1; }
 
+# Zdalny daemon z DOCKER_HOST albo kontekstu dawałby wyniki o innym hoście: lokalne ścieżki
+# bind-mountów i porty dotyczyłyby nie tej maszyny. update.py i update-docker-engine.sh
+# odrzucają to samo, więc sprawdzamy to przed pierwszą zmianą.
+if [[ -n ${DOCKER_HOST-} || -n ${DOCKER_CONTEXT-} ]]; then
+    echo 'Instalator obsługuje tylko lokalny Docker (usuń DOCKER_HOST/DOCKER_CONTEXT).' >&2
+    exit 1
+fi
+
+# Przerwany przebieg (Ctrl-C, SIGTERM) wycofuje tylko to, co nie zdążyło się zastosować:
+# kontenery wycofane bez następcy oraz konfigurację, której Blocky jeszcze nie potwierdził.
+pending_recovery=''
+backup=''
+config_committed=false
+blocky_touched=false
+on_abort() {
+    local signal=$1 name
+    trap - INT TERM
+    echo "Przerwano (sygnał $signal). Przywracam to, co nie zdążyło się zastosować." >&2
+    for name in ${pending_recovery-}; do
+        recover "$name"
+    done
+    if [[ -n ${backup-} && $config_committed != true ]]; then
+        restore_config
+        # Celowo zatrzymany blocky nie może zostać uruchomiony przez wycofanie.
+        if $blocky_touched; then docker restart blocky >/dev/null 2>&1 || true; fi
+    fi
+    echo 'Kontenery, które zdążyły się podmienić, zostają w nowej wersji.' >&2
+    exit $((128 + signal))
+}
+trap 'on_abort 2' INT
+trap 'on_abort 15' TERM
+
 # Zły zegar hosta psuje DoH (walidacja TLS), pobieranie list i wykresy Grafany. Kontrola
 # przed pierwszą zmianą: instalator przerywa, gdy zegara nie da się zsynchronizować.
 # `--ensure-deps` doinstalowuje pakiety, bez których timedatectl w ogóle nie działa (dbus)
@@ -72,6 +104,15 @@ fi
 # Bez ss kontrole portów przechodziłyby po cichu, a konflikt na 53 wyszedłby dopiero
 # po podmianie kontenera bazy.
 command -v ss >/dev/null || { echo 'Brak programu ss (iproute2): kontrole portów nie mogą działać.' >&2; exit 1; }
+require_local_docker() {
+    local context endpoint
+    context=$(docker context show 2>/dev/null) || { echo 'Nie udało się odczytać kontekstu Dockera.' >&2; return 1; }
+    endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}' "$context" 2>/dev/null) ||
+        { echo "Nie udało się odczytać punktu końcowego kontekstu $context." >&2; return 1; }
+    [[ $endpoint == unix:///var/run/docker.sock ]] ||
+        { echo "Instalator wymaga lokalnego /var/run/docker.sock (kontekst $context: $endpoint)." >&2; return 1; }
+}
+require_local_docker || exit 1
 systemctl enable --now docker
 docker info >/dev/null
 
@@ -79,6 +120,10 @@ free_kb=$(df -Pk /opt | awk 'NR==2 {print $4}')
 (( free_kb >= min_free_kb )) || { echo "Za mało wolnego miejsca w /opt (wymagane 2 GiB)."; exit 1; }
 
 mkdir -p "$monitoring"
+# Hasło bazy trafia do config.yml (DSN w queryLog), więc katalog musi być zamknięty dla
+# innych lokalnych użytkowników. Kontenery czytają zamontowane pliki po inode — tryb
+# katalogu nadrzędnego ich nie dotyczy.
+chmod 0700 "$base"
 if [[ ! -f $base/config.yml ]]; then
     [[ $mode == all ]] || { echo 'Brak /opt/blocky/config.yml'; exit 1; }
     install -m 0644 "$repo/config.yml" "$base/config.yml"
@@ -86,20 +131,15 @@ fi
 
 # Wersja obrazu, który faktycznie będzie używał konfiguracji: pprof wymaga Blocky >= v0.36.
 running_version=$blocky_version
+blocky_was_running=false
 if docker container inspect blocky >/dev/null 2>&1; then
     running_image=$(docker inspect --format '{{.Config.Image}}' blocky)
-    docker inspect blocky | python3 -c '
-import json,sys
-c=json.load(sys.stdin)[0]
-image=c["Config"]["Image"]
-if not (image.startswith("ghcr.io/0xerr0r/blocky") or image.startswith("ghcr.io/0xERR0R/blocky")
-        or image.startswith("spx01/blocky")):
-    sys.exit("Istniejący kontener musi używać obrazu ghcr.io/0xerr0r/blocky lub spx01/blocky")
-if c["HostConfig"]["NetworkMode"] != "host" or not any(
-    m.get("Source")=="/opt/blocky/config.yml" and m.get("Destination")=="/app/config.yml" for m in c["Mounts"]):
-    sys.exit("Istniejący blocky musi używać host network i /opt/blocky/config.yml")
-if not any(m.get("Name")=="blocky_cache" and m.get("Destination")=="/app/cache" for m in c["Mounts"]):
-    sys.exit("Istniejący blocky musi używać wolumenu blocky_cache w /app/cache")'
+    # Obraz, sieć, plik konfiguracji i wolumen cache sprawdza skrypt: po aktualizacji
+    # referencja obrazu jest identyfikatorem sha256, więc sama biała lista prefiksów
+    # odrzuciłaby kontener, który sami utworzyliśmy.
+    python3 "$repo/scripts/check-containers.py" --blocky
+    # Celowo zatrzymany blocky ma zostać zatrzymany: instalator go nie uruchamia.
+    [[ $(docker inspect --format '{{.State.Running}}' blocky) == true ]] && blocky_was_running=true
     # Najpierw odcinamy digest, potem bierzemy tag: dla referencji z @sha256 kolejność
     # odwrotna dawałaby fragment hasza zamiast wersji, a to wyłączałoby pprof.
     running_version=${running_image%%@*}
@@ -133,11 +173,16 @@ done
 # wersji silnika bazy na istniejącym katalogu danych jest nieodwracalne.
 db_recovery=''
 if docker volume inspect blocky_db_data >/dev/null 2>&1 && ! docker inspect blocky-db >/dev/null 2>&1; then
-    if ! db_recovery=$(python3 - "$monitoring/mariadb.env" <<'PY'
-import json, re, subprocess, sys
+    if ! db_recovery=$(python3 - "$monitoring/mariadb.env" "$repo/scripts/retention.py" <<'PY'
+import importlib.util, json, re, subprocess, sys
 from pathlib import Path
 
 try:
+    # Klucz sortowania bierzemy z retention.py: porównanie wszystkich cyfr znacznika jako
+    # jednej liczby uznałoby dłuższy znacznik za nowszy niezależnie od daty.
+    spec = importlib.util.spec_from_file_location('retention', sys.argv[2])
+    retention = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(retention)
     env = dict(line.split("=", 1) for line in Path(sys.argv[1]).read_text().splitlines()
                if line and not line.startswith("#"))
     names = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"],
@@ -147,7 +192,7 @@ try:
     for name in names:
         match = pattern.match(name)
         if match:
-            retired.append((int(match.group(1).replace("T", "")), name))
+            retired.append((retention.stamp_key(match.group(1)), name))
     retired.sort()
     if not retired:
         sys.exit("Istnieje wolumen bazy bez kontenera blocky-db i bez zachowanego kontenera. "
@@ -191,6 +236,43 @@ find "$monitoring/grafana" -type f -exec chmod 644 {} +
 log_opts=(--log-driver json-file --log-opt max-size=10m --log-opt max-file=3)
 stamp=$(date -u +%Y%m%dT%H%M%S%6NZ)
 
+# Uszkodzony prometheus.yml albo dashboard w repo dałby crash-loop monitoringu dopiero po
+# podmianie kontenerów: sprawdzamy pliki, zanim cokolwiek wycofamy.
+if ! docker run --rm --entrypoint promtool \
+    --mount "type=bind,src=$monitoring/prometheus.yml,dst=/etc/prometheus/prometheus.yml,readonly" \
+    "$prom_image" check config /etc/prometheus/prometheus.yml; then
+    echo 'prometheus.yml nie przechodzi walidacji promtool; nie podmieniam kontenerów.' >&2
+    exit 1
+fi
+if ! python3 - "$monitoring/grafana" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+import yaml
+
+problems = []
+for path in sorted(Path(sys.argv[1]).rglob('*')):
+    if not path.is_file():
+        continue
+    try:
+        if path.suffix == '.json':
+            data = json.loads(path.read_text())
+            if not isinstance(data, dict):
+                problems.append(f'{path.name}: dashboard musi być obiektem JSON')
+        elif path.suffix in ('.yml', '.yaml'):
+            yaml.safe_load(path.read_text())
+    except (ValueError, yaml.YAMLError) as error:
+        problems.append(f'{path.name}: {type(error).__name__}')
+for problem in problems:
+    print(problem, file=sys.stderr)
+sys.exit(1 if problems else 0)
+PY
+then
+    echo 'Pliki provisioningu albo dashboardy Grafany są uszkodzone; nie podmieniam kontenerów.' >&2
+    exit 1
+fi
+
 # Stare kontenery są zachowywane pod nazwą NAZWA-before-DATA zamiast usuwane:
 # przerwany przebieg (np. zanik prądu) nie zostawia osieroconego wolumenu.
 retire() {
@@ -199,6 +281,8 @@ retire() {
         docker stop --timeout 60 "$1" >/dev/null
         docker rename "$1" "$1-before-$stamp"
         docker update --restart=no "$1-before-$stamp" >/dev/null
+        # Dopóki następca nie powstanie, przerwany przebieg ma co przywrócić.
+        pending_recovery="${pending_recovery-} $1"
     fi
 }
 
@@ -215,12 +299,23 @@ recover() {
     fi
 }
 
+# Następca już istnieje, więc przerwany przebieg nie ma czego przywracać dla tej usługi.
+mark_replaced() {
+    local rest='' name
+    for name in ${pending_recovery-}; do
+        [[ $name == "$1" ]] || rest="$rest $name"
+    done
+    pending_recovery=$rest
+}
+
 retire blocky-db
 if ! docker run -d --name blocky-db --label io.blockysetup.managed=true --restart unless-stopped "${log_opts[@]}" \
+    --pids-limit 1024 --security-opt no-new-privileges \
     -p 127.0.0.1:3307:3306 --env-file "$monitoring/mariadb.env" \
     --mount type=volume,src=blocky_db_data,dst=/var/lib/mysql "$db_image"; then
     recover blocky-db; exit 1
 fi
+mark_replaced blocky-db
 ready=false
 for ((attempt=0; attempt<60; attempt++)); do
     if docker exec blocky-db healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1; then ready=true; break; fi
@@ -254,51 +349,75 @@ if ! docker run --rm --network host --mount type=bind,src="$base/config.yml",dst
     restore_config; exit 1
 fi
 if docker inspect blocky >/dev/null 2>&1; then
-    if [[ -n $backup ]]; then docker restart blocky >/dev/null; else docker start blocky >/dev/null; fi
+    if $blocky_was_running; then
+        if [[ -n $backup ]]; then docker restart blocky >/dev/null; else docker start blocky >/dev/null; fi
+        blocky_touched=true
+    else
+        echo 'Kontener blocky był zatrzymany przed instalacją — zostawiam go zatrzymanym.' >&2
+    fi
 else
-    docker run -d --name blocky --restart unless-stopped --network host --cap-add NET_BIND_SERVICE \
-        "${log_opts[@]}" -e TZ=Europe/Warsaw \
+    # Obraz to `scratch` z USER 100, a port 53 wiąże przez file-caps na binarce. Jądro bierze je
+    # pod uwagę tylko wtedy, gdy NET_BIND_SERVICE jest w zbiorze ograniczającym, a flaga
+    # `no-new-privileges` wyłącza file-caps całkowicie — bind() na 53 kończy się wtedy EPERM
+    # i cała sieć traci DNS. Dlatego Blocky dostaje każdą capability poza jedną, ale bez
+    # no-new-privileges; pozostałe kontenery mają i jedno, i drugie.
+    docker run -d --name blocky --label io.blockysetup.managed=true --restart unless-stopped --network host \
+        --cap-drop ALL --cap-add NET_BIND_SERVICE --pids-limit 512 "${log_opts[@]}" -e TZ=Europe/Warsaw \
         --mount type=bind,src="$base/config.yml",dst=/app/config.yml,readonly \
         --mount type=volume,src=blocky_cache,dst=/app/cache "$blocky_image"
+    blocky_touched=true
+    blocky_was_running=true
 fi
-ready=false
-for ((attempt=0; attempt<60; attempt++)); do
-    if docker exec blocky /app/blocky healthcheck >/dev/null 2>&1; then ready=true; break; fi
-    sleep 2
-done
-if ! $ready; then
-    echo 'Blocky nie przeszedł healthcheck. Sprawdź: docker logs --tail 100 blocky' >&2
-    restore_config; docker restart blocky >/dev/null; exit 1
-fi
-# Blocky tworzy tabelę log_entries w tle (creationAttempts/creationCooldown), więc pytamy
-# z tolerancją zamiast kończyć instalację wyścigiem tuż po healthchecku.
-schema_ready=false
-for ((attempt=0; attempt<30; attempt++)); do
-    if docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SELECT 1 FROM log_entries LIMIT 0"' >/dev/null 2>&1; then
-        schema_ready=true; break
+if $blocky_was_running; then
+    ready=false
+    for ((attempt=0; attempt<60; attempt++)); do
+        if docker exec blocky /app/blocky healthcheck >/dev/null 2>&1; then ready=true; break; fi
+        sleep 2
+    done
+    if ! $ready; then
+        echo 'Blocky nie przeszedł healthcheck. Sprawdź: docker logs --tail 100 blocky' >&2
+        restore_config; docker restart blocky >/dev/null; exit 1
     fi
-    sleep 2
-done
-if ! $schema_ready; then
-    echo 'Baza nie ma tabeli log_entries albo nie przyjęła hasła z mariadb.env. Sprawdź docker logs blocky.' >&2
-    restore_config; docker restart blocky >/dev/null; exit 1
+    # Od tej chwili konfiguracja jest zatwierdzona: przerwanie dalszych kroków jej nie cofa.
+    config_committed=true
+    # Blocky tworzy tabelę log_entries w tle (creationAttempts/creationCooldown), więc pytamy
+    # z tolerancją zamiast kończyć instalację wyścigiem tuż po healthchecku.
+    schema_ready=false
+    for ((attempt=0; attempt<30; attempt++)); do
+        if docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SELECT 1 FROM log_entries LIMIT 0"' >/dev/null 2>&1; then
+            schema_ready=true; break
+        fi
+        sleep 2
+    done
+    if ! $schema_ready; then
+        echo 'Baza nie ma tabeli log_entries albo nie przyjęła hasła z mariadb.env. Sprawdź docker logs blocky.' >&2
+        restore_config; docker restart blocky >/dev/null; exit 1
+    fi
+else
+    echo 'Kontrola gotowości Blocky pominięta: kontener był zatrzymany przed instalacją.' >&2
 fi
 
 retire blocky-prometheus
 docker run -d --name blocky-prometheus --label io.blockysetup.managed=true --restart unless-stopped --network host "${log_opts[@]}" \
+    --pids-limit 256 --security-opt no-new-privileges \
     --mount type=bind,src="$monitoring/prometheus.yml",dst=/etc/prometheus/prometheus.yml,readonly \
     --mount type=volume,src=blocky_prometheus_data,dst=/prometheus "$prom_image" \
     --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus \
     --storage.tsdb.retention.time=15d --storage.tsdb.retention.size=2GB --web.listen-address=127.0.0.1:9090 \
     || { recover blocky-prometheus; exit 1; }
+mark_replaced blocky-prometheus
 retire blocky-grafana
 docker run -d --name blocky-grafana --label io.blockysetup.managed=true --restart unless-stopped --network host "${log_opts[@]}" \
+    --pids-limit 512 --security-opt no-new-privileges \
     --env-file "$monitoring/grafana.env" -e GF_SERVER_HTTP_PORT=3001 -e GF_USERS_ALLOW_SIGN_UP=false \
     -e GF_SECURITY_COOKIE_SAMESITE=lax -e GF_AUTH_ANONYMOUS_ENABLED=false \
+    -e GF_ANALYTICS_REPORTING_ENABLED=false -e GF_ANALYTICS_CHECK_FOR_UPDATES=false \
+    -e GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false -e GF_ANALYTICS_FEEDBACK_LINKS_ENABLED=false \
     --mount type=volume,src=blocky_grafana_data,dst=/var/lib/grafana \
     --mount type=bind,src="$monitoring/grafana/provisioning",dst=/etc/grafana/provisioning,readonly \
     --mount type=bind,src="$monitoring/grafana/dashboards",dst=/var/lib/grafana/dashboards,readonly \
     "$grafana_image" || { recover blocky-grafana; exit 1; }
+mark_replaced blocky-grafana
 wait_http() {
     local url=$1 container=$2
     for ((attempt=0; attempt<60; attempt++)); do
@@ -309,9 +428,32 @@ wait_http() {
     docker logs --tail 40 "$container" >&2
     return 1
 }
-if ! wait_http http://127.0.0.1:9090/-/ready blocky-prometheus \
-    || ! wait_http http://127.0.0.1:3001/api/health blocky-grafana; then
-    echo "Poprzednie kontenery: blocky-prometheus-before-$stamp, blocky-grafana-before-$stamp" >&2
+prometheus_ready=true
+grafana_ready=true
+wait_http http://127.0.0.1:9090/-/ready blocky-prometheus || prometheus_ready=false
+wait_http http://127.0.0.1:3001/api/health blocky-grafana || grafana_ready=false
+if ! $prometheus_ready || ! $grafana_ready; then
+    # Nowy kontener nie przeszedł gotowości: wracamy do zachowanego, żeby monitoring działał.
+    # Nowy obraz mógł zapisać do wolumenu (Grafana migruje schemat bazy), więc po powrocie
+    # sprawdzamy gotowość i mówimy wprost, gdy poprzedni kontener nie wstał.
+    if ! $prometheus_ready; then
+        if docker inspect "blocky-prometheus-before-$stamp" >/dev/null 2>&1; then
+            recover blocky-prometheus
+            wait_http http://127.0.0.1:9090/-/ready blocky-prometheus ||
+                echo 'Poprzedni kontener blocky-prometheus nie wstał po powrocie; sprawdź docker logs blocky-prometheus.' >&2
+        else
+            echo 'Brak zachowanego kontenera blocky-prometheus; zostawiam nowy (nieprzechodzący gotowości) do wglądu: docker logs blocky-prometheus.' >&2
+        fi
+    fi
+    if ! $grafana_ready; then
+        if docker inspect "blocky-grafana-before-$stamp" >/dev/null 2>&1; then
+            recover blocky-grafana
+            wait_http http://127.0.0.1:3001/api/health blocky-grafana ||
+                echo "Poprzedni kontener blocky-grafana nie wstał po powrocie; nowy obraz mógł zmigrować wolumen blocky_grafana_data. Zachowany kontener: blocky-grafana-before-$stamp." >&2
+        else
+            echo 'Brak zachowanego kontenera blocky-grafana; zostawiam nowy (nieprzechodzący gotowości) do wglądu: docker logs blocky-grafana.' >&2
+        fi
+    fi
     exit 1
 fi
 
@@ -339,6 +481,9 @@ if backups or report["containers"]:
 PY
 fi
 
+if ! $blocky_was_running; then
+    echo 'Blocky pozostał zatrzymany: był zatrzymany przed instalacją (uruchom go ręcznie, jeśli ma działać).'
+fi
 echo 'Gotowe. Grafana: http://IP_RPI:3001 — login admin.'
 echo 'Nowa instalacja: hasło w /opt/blocky/monitoring/grafana.env (GF_SECURITY_ADMIN_PASSWORD).'
 echo 'Istniejąca Grafana: zachowano dotychczasowe hasło i dane.'

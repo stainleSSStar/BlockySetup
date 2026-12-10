@@ -12,6 +12,7 @@ spec = importlib.util.spec_from_file_location('migrate', Path(__file__).parents[
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 configure = m.load('configure')
+retention = m.load('retention')
 
 
 def container(name, image=None, running=True, network='host', volume=None,
@@ -48,8 +49,10 @@ class MigrateTests(unittest.TestCase):
         self.config_source = str(self.base / 'config.yml')
 
     @contextlib.contextmanager
-    def env(self, containers, volumes=(), retired=(), labels=None):
+    def env(self, containers, volumes=(), retired=(), labels=None, id_types=(), alter=0):
         labels = labels or {}
+        reads = list(id_types)
+        self.db_calls = []
 
         def fake_container_state(name):
             return containers.get(name)
@@ -61,6 +64,12 @@ class MigrateTests(unittest.TestCase):
                 return (0, '\n'.join(retired))
             if args[:2] == ('inspect', '--format'):
                 return labels.get(args[-1], (1, ''))
+            if args[:2] == ('exec', 'blocky-db'):
+                self.db_calls.append(args[-1])
+                if 'information_schema' in args[-1]:
+                    # Kolejne odczyty typu kolumny: detect(), potem weryfikacja w kroku.
+                    return (0, reads.pop(0)) if reads else (1, '')
+                return (alter, '')
             return (1, '')
 
         with patch.object(m, 'BASE', self.base), patch.object(m, 'MONITORING', self.monitoring), \
@@ -70,6 +79,19 @@ class MigrateTests(unittest.TestCase):
 
     def retired_db(self, name, password='secret', volume='blocky_db_data'):
         return container('blocky-db', volume=volume, env=[f'MARIADB_PASSWORD={password}'])
+
+    def hardened(self):
+        """Konfiguracja już utwardzona, żeby w planie zostało wyłącznie poszerzenie kolumny."""
+        (self.base / 'config.yml').write_text(
+            'ports: {dns: 53, http: 127.0.0.1:4000}\n'
+            'blocking: {loading: {strategy: fast}}\n'
+            'pprof: {enable: false}\n'
+            'queryLog: {type: mysql}\n')
+
+    def with_database(self):
+        return ({'blocky': container('blocky', config_source=self.config_source),
+                 'blocky-db': container('blocky-db', volume='blocky_db_data')},
+                ('blocky_cache', 'blocky_db_data'))
 
     def test_plans_hardening_for_legacy_configuration(self):
         with self.env({'blocky': container('blocky', config_source=self.config_source)}, volumes=('blocky_cache',)) as state:
@@ -95,11 +117,51 @@ class MigrateTests(unittest.TestCase):
         with self.env({'blocky': container('blocky', config_source=self.config_source)}, volumes=('blocky_cache',)) as state:
             self.assertEqual(m.plan(state), [])
 
+    def test_world_readable_base_directory_is_closed(self):
+        # config.yml niesie hasło bazy: katalog czytelny dla wszystkich lokalnych użytkowników
+        # wystarczy, żeby je przeczytali. Kontenery montują pliki po inode, więc im to nie szkodzi.
+        self.base.chmod(0o755)
+        with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                      volumes=('blocky_cache',)) as state:
+            self.assertEqual(m.blocking_issues(state), [])
+            steps = m.plan(state)
+            self.assertEqual(steps[0][0], 'harden-permissions')
+            steps[0][2]()
+        self.assertEqual(self.base.stat().st_mode & 0o777, 0o700)
+
     def test_retired_container_is_planned_for_recovery(self):
         name = 'blocky-db-before-20260101T000000000000Z'
         with self.env({name: self.retired_db(name)}, volumes=('blocky_db_data',), retired=(name,)) as state:
-            self.assertEqual(m.blocking_issues(state), [])
-            self.assertIn('recover-blocky-db', [step[0] for step in m.plan(state)])
+            self.assertEqual(m.blocking_issues(state, recover_data=True), [])
+            self.assertIn('recover-blocky-db',
+                          [step[0] for step in m.plan(state, recover_data=True)])
+
+    def test_data_recovery_requires_an_explicit_flag(self):
+        # Start starszego obrazu bazy albo Grafany na wolumenie, który zapisał już nowszy obraz,
+        # bywa nieodwracalny — bez --recover-data migracja odmawia, zamiast zgadywać.
+        name = 'blocky-db-before-20260101T000000000000Z'
+        with self.env({name: self.retired_db(name)}, volumes=('blocky_db_data',), retired=(name,)) as state:
+            self.assertTrue(any('--recover-data' in issue for issue in m.blocking_issues(state)))
+            self.assertNotIn('recover-blocky-db', [step[0] for step in m.plan(state)])
+
+    def test_grafana_recovery_requires_an_explicit_flag(self):
+        name = 'blocky-grafana-before-20260101T000000000000Z'
+        grafana = container('blocky-grafana', mounts=[{'Name': 'blocky_grafana_data',
+                                                       'Destination': '/var/lib/grafana'}])
+        with self.env({name: grafana}, retired=(name,)) as state:
+            self.assertTrue(any('--recover-data' in issue for issue in m.blocking_issues(state)))
+            self.assertEqual(m.blocking_issues(state, recover_data=True), [])
+            self.assertIn('recover-blocky-grafana',
+                          [step[0] for step in m.plan(state, recover_data=True)])
+
+    def test_blocky_recovery_stays_automatic(self):
+        # Blocky trzyma wyłącznie cache list: przywrócenie poprzedniego kontenera jest bezpieczne.
+        name = 'blocky-before-20260101T000000000000Z'
+        blocky = container('blocky', mounts=[{'Source': self.config_source, 'Destination': '/app/config.yml'},
+                                             {'Name': 'blocky_cache', 'Destination': '/app/cache'}])
+        with self.env({name: blocky}, retired=(name,)) as state:
+            self.assertFalse(any('--recover-data' in issue for issue in m.blocking_issues(state)))
+            self.assertIn('recover-blocky', [step[0] for step in m.plan(state)])
 
     def test_recovery_prefers_newest_retired_container(self):
         # Różna szerokość stempla: sortowanie po napisie wybrałoby krótszy (starszy) kontener.
@@ -107,8 +169,8 @@ class MigrateTests(unittest.TestCase):
         newer = 'blocky-db-before-20260101T000000123456Z'
         states = {older: self.retired_db(older), newer: self.retired_db(newer)}
         with self.env(states, volumes=('blocky_db_data',), retired=(older, newer)) as state:
-            self.assertEqual(m.blocking_issues(state), [])
-            steps = m.plan(state)
+            self.assertEqual(m.blocking_issues(state, recover_data=True), [])
+            steps = m.plan(state, recover_data=True)
             self.assertEqual(steps[0][0], 'recover-blocky-db')
             self.assertIn(newer, steps[0][1])
             with patch.object(m.subprocess, 'run') as run:
@@ -218,6 +280,28 @@ class MigrateTests(unittest.TestCase):
                                            config_source=self.config_source)}) as state:
             self.assertEqual([step[0] for step in m.plan(state)], ['harden-config'])
 
+    def test_existing_enabled_pprof_is_hardened(self):
+        # Sam brak pola to nie jedyne wejście w domyślnie włączony profiler: `enable: true`
+        # zostawione przez operatora też wymaga utwardzenia.
+        (self.base / 'config.yml').write_text(
+            'ports: {dns: 53, http: 4000}\n'
+            'blocking: {loading: {strategy: fast}}\n'
+            'pprof: {enable: true}\n'
+            'queryLog: {type: mysql}\n')
+        with self.env({'blocky': container('blocky', image='ghcr.io/0xerr0r/blocky:v0.38.0',
+                                           config_source=self.config_source)}) as state:
+            self.assertEqual([step[0] for step in m.plan(state)], ['harden-config'])
+
+    def test_pprof_must_be_a_mapping(self):
+        (self.base / 'config.yml').write_text(
+            'ports: {dns: 53, http: 4000}\n'
+            'blocking: {loading: {strategy: fast}}\n'
+            'pprof: true\n'
+            'queryLog: {type: mysql}\n')
+        with self.env({'blocky': container('blocky', image='ghcr.io/0xerr0r/blocky:v0.38.0',
+                                           config_source=self.config_source)}) as state:
+            self.assertTrue(any('pprof' in issue for issue in m.blocking_issues(state)))
+
     def test_version_label_is_used_for_digest_pinned_image(self):
         (self.base / 'config.yml').write_text(
             'ports: {dns: 53, http: 4000}\n'
@@ -301,6 +385,12 @@ class MigrateTests(unittest.TestCase):
         self.assertLess(m.retired_stamp('blocky-before-20260101T000000Z'),
                         m.retired_stamp('blocky-before-20260101T000000123456Z'))
 
+    def test_later_day_without_fraction_sorts_after_earlier_day_with_one(self):
+        # Porównanie wszystkich cyfr jako jednej liczby uznałoby dłuższy znacznik za nowszy
+        # niezależnie od daty i odzysk wskazałby kontener sprzed miesiąca.
+        self.assertLess(m.retired_stamp('blocky-before-20260101T000000000000Z'),
+                        m.retired_stamp('blocky-before-20260102T000000Z'))
+
     def test_stopped_container_is_planned_for_start(self):
         # Odzysk przerwany między zmianą nazwy a startem zostawia kontener zatrzymany
         # z --restart=no: bez tego kroku migrate wypisuje „brak zmian”, a baza leży.
@@ -330,6 +420,94 @@ class MigrateTests(unittest.TestCase):
         self.assertIn(('docker', 'start', 'blocky-db'), recorded)
         self.assertIn(('ready', 'blocky-db'), recorded)
 
+    def test_int_id_column_is_widened_to_bigint(self):
+        # Blocky tworzy log_entries.id jako INT AUTO_INCREMENT i nigdy go nie poszerza, a retencja
+        # kasuje wiersze bez resetowania licznika: po wyczerpaniu 2^31 zapisy zaczną padać.
+        self.hardened()
+        containers, volumes = self.with_database()
+        with self.env(containers, volumes=volumes, id_types=('int', 'int', 'bigint')) as state:
+            self.assertEqual(m.blocking_issues(state), [])
+            steps = m.plan(state)
+            self.assertEqual([step[0] for step in steps], ['widen-log-entries-id'])
+            steps[0][2]()
+        self.assertEqual(sum('information_schema' in call for call in self.db_calls), 3)
+        self.assertIn('ALTER TABLE log_entries MODIFY id BIGINT NOT NULL AUTO_INCREMENT', self.db_calls[2])
+
+    def test_bigint_id_column_is_not_planned(self):
+        self.hardened()
+        containers, volumes = self.with_database()
+        with self.env(containers, volumes=volumes, id_types=('bigint',)) as state:
+            self.assertEqual(m.plan(state), [])
+
+    def test_missing_table_is_not_planned(self):
+        # Blocky tworzy log_entries w tle po pierwszym starcie: pusta odpowiedź to nie błąd,
+        # a poszerzanie nieistniejącej kolumny byłoby zgadywaniem.
+        self.hardened()
+        containers, volumes = self.with_database()
+        with self.env(containers, volumes=volumes, id_types=('',)) as state:
+            self.assertIsNone(state['log_entries_id_type'])
+            self.assertEqual(m.plan(state), [])
+
+    def test_unreadable_type_is_not_planned(self):
+        # `docker exec` kończy się błędem i krok jest pomijany, nie wykonywany.
+        self.hardened()
+        containers, volumes = self.with_database()
+        with self.env(containers, volumes=volumes) as state:
+            self.assertIsNone(state['log_entries_id_type'])
+            self.assertEqual(m.plan(state), [])
+
+    def test_stopped_database_is_started_but_not_widened(self):
+        # Zatrzymana baza: typu kolumny nie da się odczytać przed startem, więc plan zawiera
+        # `start-blocky-db`, ale nie poszerzenie. Po uruchomieniu bazy trzeba powtórzyć migrację.
+        self.hardened()
+        containers, volumes = self.with_database()
+        containers['blocky-db'] = container('blocky-db', running=False, volume='blocky_db_data')
+        with self.env(containers, volumes=volumes) as state:
+            self.assertIsNone(state['log_entries_id_type'])
+            self.assertEqual([step[0] for step in m.plan(state)], ['start-blocky-db'])
+
+    def test_failed_alter_stops_the_migration(self):
+        self.hardened()
+        containers, volumes = self.with_database()
+        with self.env(containers, volumes=volumes, id_types=('int', 'int'), alter=1) as state:
+            action = m.plan(state)[0][2]
+            with self.assertRaises(ValueError) as caught:
+                action()
+        self.assertIn('ALTER TABLE', str(caught.exception))
+
+    def test_alter_without_effect_is_reported(self):
+        self.hardened()
+        containers, volumes = self.with_database()
+        with self.env(containers, volumes=volumes, id_types=('int', 'int', 'int')) as state:
+            action = m.plan(state)[0][2]
+            with self.assertRaises(ValueError) as caught:
+                action()
+        self.assertIn('BIGINT', str(caught.exception))
+
+    def test_unexpected_column_type_is_refused(self):
+        self.hardened()
+        containers, volumes = self.with_database()
+        with self.env(containers, volumes=volumes, id_types=('int', 'mediumint')) as state:
+            action = m.plan(state)[0][2]
+            with self.assertRaises(ValueError) as caught:
+                action()
+        self.assertIn('mediumint', str(caught.exception))
+
+    def test_action_is_idempotent_when_the_column_widened_meanwhile(self):
+        # Plan powstał z odczytu w detect(), ale między planem a wykonaniem ktoś poszerzył kolumnę.
+        self.hardened()
+        containers, volumes = self.with_database()
+        with self.env(containers, volumes=volumes, id_types=('int', 'bigint')) as state:
+            m.plan(state)[0][2]()
+        self.assertFalse(any('ALTER TABLE' in call for call in self.db_calls))
+
+    def test_widening_is_planned_after_the_configuration_hardening(self):
+        # Najpierw Blocky musi być uruchomiony i zdrowy: przebudowa tabeli blokuje zapisy.
+        containers, volumes = self.with_database()
+        with self.env(containers, volumes=volumes, id_types=('int',)) as state:
+            self.assertEqual([step[0] for step in m.plan(state)],
+                             ['harden-config', 'widen-log-entries-id'])
+
     def run_main(self, argv, lock=None, containers=None):
         recorded = []
         stub_update = types.SimpleNamespace(
@@ -337,7 +515,8 @@ class MigrateTests(unittest.TestCase):
                 ('clock', read_only, ensure_deps)),
             ready=lambda name: recorded.append(('ready', name)))
         stub_retention = types.SimpleNamespace(
-            acquire_lock=lambda: (recorded.append(('lock', 'acquired')) or lock))
+            acquire_lock=lambda: (recorded.append(('lock', 'acquired')) or lock),
+            stamp_key=retention.stamp_key)
         modules = {'configure': configure, 'update': stub_update, 'retention': stub_retention}
         containers = containers or {'blocky': container('blocky', config_source=self.config_source)}
 
@@ -362,7 +541,7 @@ class MigrateTests(unittest.TestCase):
         # Tryb podglądu nie może włączać usług NTP ani instalować pakietów.
         self.assertEqual(recorded, [('clock', True, False)])
 
-    def test_apply_checks_the_clock_before_changes_and_holds_the_lock(self):
+    def test_apply_takes_the_lock_before_reading_the_state(self):
         (self.base / 'config.yml').write_text(
             'ports: {dns: 53, http: 4000}\n'
             'blocking: {loading: {strategy: fast}}\n'
@@ -370,9 +549,11 @@ class MigrateTests(unittest.TestCase):
         lock = types.SimpleNamespace(close=lambda: None)
         result, recorded = self.run_main(('migrate.py', '--apply'), lock=lock)
         self.assertEqual(result, 0)
-        # `--apply` doinstalowuje pakiety zegara (dbus, systemd-timesyncd) przed pierwszą zmianą.
-        self.assertEqual(recorded[0], ('clock', False, True))
-        self.assertIn(('lock', 'acquired'), recorded)
+        # Blokada przed kontrolą zegara i odczytem stanu: inny proces nie może wymienić
+        # kontenerów między detect() a wykonaniem planu. `--apply` doinstalowuje pakiety zegara
+        # (dbus, systemd-timesyncd) — już pod blokadą.
+        self.assertEqual(recorded[0], ('lock', 'acquired'))
+        self.assertEqual(recorded[1], ('clock', False, True))
 
     def test_apply_refuses_when_another_update_holds_the_lock(self):
         (self.base / 'config.yml').write_text(

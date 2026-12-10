@@ -77,11 +77,19 @@ def inspect(kind, name):
         raise ValueError(f'Nie znaleziono {kind}: {name}') from None
 
 
+# Wydania bezpieczeństwa Grafany mają sufiks `+security-NN` w tagu GitHuba i `-security-NN`
+# w tagu obrazu (Docker nie dopuszcza `+`). `11.3.0+security-01` jest nowsze od `11.3.0`.
+VERSION_TAG = re.compile(r'v?(\d+)\.(\d+)\.(\d+)(?:[+-]security-(\d+))?')
+
+
 def version(tag):
-    match = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', tag)
+    match = VERSION_TAG.fullmatch(tag)
     if not match:
         raise ValueError(f'Nie jest to stabilna wersja: {tag}')
-    return tuple(map(int, match.groups()))
+    major, minor, patch, security = match.groups()
+    numbers = (int(major), int(minor), int(patch))
+    # Krotka ma 3 albo 4 elementy: porównania z krotkami 3-elementowymi działają bez zmian.
+    return numbers + ((int(security),) if security else ())
 
 
 def get_json(url, attempts=3):
@@ -164,6 +172,44 @@ def dump_database(output):
     return 'blocky-only'
 
 
+# Znaczniki zgodne z tym, czego pilnuje restore.sh: nagłówek zrzutu (albo DDL/DML) na początku
+# i znacznik końca zrzutu, który mariadb-dump dopisuje dopiero w write_footer().
+DUMP_HEADER = re.compile(
+    rb'^(?:USE |CREATE DATABASE|CREATE TABLE|INSERT INTO|-- MariaDB dump|-- MySQL dump)', re.MULTILINE)
+DUMP_FOOTER = re.compile(rb'^-- Dump completed on', re.MULTILINE)
+DUMP_HEAD_BYTES = 1 << 20
+DUMP_TAIL_BYTES = 1 << 16
+
+
+def verify_dump(path):
+    """Sprawdź treść zrzutu: sam rozmiar nie odróżnia pełnej kopii od uciętej.
+
+    Zrzut przerwany w połowie (np. przez pełny dysk) jest niepusty, ale nie ma znacznika końca
+    zrzutu. Nagłówka szukamy na początku pliku, znacznika końca w ostatnim fragmencie: zrzut
+    bywa duży, a host ma mało pamięci.
+    """
+    with open(path, 'rb') as stream:
+        head = stream.read(DUMP_HEAD_BYTES)
+        if not head:
+            raise ValueError(f'Pusta kopia bazy: {path}; aktualizacja przerwana')
+        if not DUMP_HEADER.search(head):
+            raise ValueError(f'Plik {path} nie wygląda na zrzut MariaDB; aktualizacja przerwana')
+        size = os.fstat(stream.fileno()).st_size
+        if size <= len(head):
+            tail = head
+        else:
+            offset = max(1, size - DUMP_TAIL_BYTES)
+            # Ostatni fragment może zaczynać się w środku wiersza: kotwica `^` na początku bufora
+            # dałaby fałszywe dopasowanie, więc taki początek ucinamy do pierwszej pełnej linii.
+            stream.seek(offset - 1)
+            tail = stream.read(size - offset + 1)
+            if not tail.startswith(b'\n'):
+                tail = tail.split(b'\n', 1)[1] if b'\n' in tail else b''
+    if not DUMP_FOOTER.search(tail):
+        raise ValueError(f'Zrzut bazy {path} jest niekompletny (brak znacznika końca zrzutu); '
+                         'aktualizacja przerwana')
+
+
 def data_size(name):
     """Size of a service's data directory in KiB, or None when it cannot be measured."""
     try:
@@ -210,15 +256,34 @@ def known_repositories(name):
     return (repo, *(BLOCKY_ALIASES if name == 'blocky' else ()))
 
 
+def repository_of(reference):
+    """Repozytorium z referencji obrazu: `repo:tag`, `repo@sha256:…` albo `rejestr:port/repo`."""
+    reference = reference.split('@', 1)[0]
+    head, separator, tail = reference.rpartition(':')
+    return head if separator and '/' not in tail else reference
+
+
+def image_repositories(image):
+    """Repozytoria, z których naprawdę pochodzi obraz (tagi i digesty z `docker image inspect`)."""
+    references = list(image.get('RepoTags') or []) + list(image.get('RepoDigests') or [])
+    return {repository_of(reference) for reference in references if reference}
+
+
 def validate_container(name, container):
     repo, target, volume = SERVICES[name]
     image = container['Config']['Image']
-    # Older installers recreated monitoring containers by local image ID.
-    managed = (container['Config'].get('Labels') or {}).get('io.blockysetup.managed') == 'true'
     allowed = tuple(f'{item}:' for item in known_repositories(name)) + tuple(
         f'{item}@' for item in known_repositories(name))
-    if not (image.startswith(allowed) or managed):
-        raise ValueError(f'{name}: nieoczekiwany obraz')
+    if not image.startswith(allowed):
+        # Starsze instalacje i nasz własny aktualizator tworzą kontenery z referencją po
+        # identyfikatorze obrazu, więc sama biała lista repozytoriów by je odrzuciła.
+        # Etykieta `managed` sama w sobie nie wystarczy — obraz z obcego repozytorium z tą
+        # etykietą też by przeszedł. Sprawdzamy więc, skąd obraz naprawdę pochodzi.
+        managed = (container['Config'].get('Labels') or {}).get('io.blockysetup.managed') == 'true'
+        if not managed:
+            raise ValueError(f'{name}: nieoczekiwany obraz')
+        if not image_repositories(inspect('image', container['Image'])) & set(known_repositories(name)):
+            raise ValueError(f'{name}: obraz spoza znanych repozytoriów (etykieta managed nie wystarczy)')
     if not container['State']['Running']:
         raise ValueError(f'{name}: kontener musi działać przed aktualizacją (docker start {name})')
     if not any(m.get('Name') == volume and m['Destination'] == target
@@ -261,18 +326,29 @@ def create_payload(container, old_image, new_image):
     config['Labels'] = config['Labels'] or {}
     config['Labels']['io.blockysetup.managed'] = 'true'
     host = copy.deepcopy(container['HostConfig'])
+    # Montowania z `--volumes-from` są już widoczne w `container['Mounts']` jako zwykłe wpisy
+    # i trafiają do payloadu jawnie. Sama referencja zostawiłaby zależność od kontenera,
+    # którego po sprzątaniu historii może już nie być.
+    inherited = host.pop('VolumesFrom', None)
+    if inherited:
+        print('Pomijam zależność --volumes-from (' + ', '.join(inherited) + '): '
+              'montowania zapisano jawnie.', file=sys.stderr, flush=True)
     # Reuse effective mounts, including local lists and anonymous volumes.
-    originals = {m['Target']: m for m in host.get('Mounts', [])}
+    # Demon zwraca `Mounts: null` dla kontenera bez własnych montowań.
+    originals = {m['Target']: m for m in (host.get('Mounts') or [])}
     mounts = []
     for mount in container['Mounts']:
         if mount['Type'] not in ('bind', 'volume'):
             raise ValueError('Nieobsługiwane montowanie: ' + mount['Type'])
-        item = copy.deepcopy(originals.get(mount['Destination'], {}))
+        item = copy.deepcopy(originals.get(mount['Destination']) or {})
         item.update(Type=mount['Type'], Target=mount['Destination'],
                     Source=mount.get('Name') if mount['Type'] == 'volume' else mount['Source'],
                     ReadOnly=not mount['RW'])
         if mount['Type'] == 'bind':
-            item.setdefault('BindOptions', {})['Propagation'] = mount.get('Propagation') or 'rprivate'
+            # `BindOptions` bywa `null` dla montowań bez opcji.
+            options = dict(item.get('BindOptions') or {})
+            options['Propagation'] = mount.get('Propagation') or 'rprivate'
+            item['BindOptions'] = options
         mounts.append(item)
     host['Binds'] = None
     host['Mounts'] = mounts
@@ -287,16 +363,44 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect('/var/run/docker.sock')
 
 
+SECRET_ENV = re.compile(r'(PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY)', re.IGNORECASE)
+
+
+def redact(text, payload):
+    """Treść błędu demona bez wartości sekretów z env kontenera i bez haseł w adresach."""
+    for value in payload.get('Env') or []:
+        key, separator, secret = value.partition('=')
+        if separator and secret and SECRET_ENV.search(key):
+            text = text.replace(secret, '***')
+    text = re.sub(r'(://[^:/@\s]+:)[^@\s]+@', r'\1***@', text)
+    return re.sub(r'\b([A-Za-z_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY)[A-Za-z_]*)=([^\s,;"]+)',
+                  r'\1=***', text)
+
+
 def create_container(name, payload, api):
     connection = UnixConnection('localhost', timeout=120)
     try:
         connection.request('POST', f'/v{api}/containers/create?name={urllib.parse.quote(name)}',
                            json.dumps(payload), {'Content-Type': 'application/json'})
         response = connection.getresponse()
-        body = json.loads(response.read())
+        raw = response.read()
         if response.status != 201:
-            # Do not echo daemon errors: a failed create can contain secrets.
-            raise RuntimeError(f'Docker create: HTTP {response.status}')
+            # Treść błędu bez kontekstu jest bezużyteczna na headless Pi, ale może zawierać
+            # sekrety z env kontenera — wypisujemy ją dopiero po redakcji.
+            detail = raw.decode('utf-8', 'replace').strip()
+            try:
+                detail = str(json.loads(detail).get('message', detail))
+            except ValueError:
+                pass
+            detail = redact(detail, payload).strip()
+            raise RuntimeError(f'Docker create: HTTP {response.status}'
+                               + (f': {detail[:300]}' if detail else ''))
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            raise RuntimeError('Docker create: odpowiedź demona nie jest JSON-em') from None
+        if not isinstance(body, dict) or 'Id' not in body:
+            raise RuntimeError('Docker create: odpowiedź demona bez identyfikatora kontenera')
         return body['Id']
     finally:
         connection.close()
@@ -392,11 +496,11 @@ def current_versions(name, container, image):
     candidates = [container['Config']['Image'], *(image.get('RepoTags') or [])]
     versions = [version(item.rsplit(':', 1)[1]) for item in candidates
                 if item.startswith(repos)
-                and re.fullmatch(r'v?\d+\.\d+\.\d+', item.rsplit(':', 1)[1])]
+                and VERSION_TAG.fullmatch(item.rsplit(':', 1)[1])]
     if not versions:
         labels = (image.get('Config') or {}).get('Labels') or {}
         tag = labels.get('org.opencontainers.image.version') or labels.get('version')
-        if tag and re.fullmatch(r'v?\d+\.\d+\.\d+', tag):
+        if tag and VERSION_TAG.fullmatch(tag):
             versions = [version(tag)]
     return versions
 
@@ -413,6 +517,66 @@ def check_major(name, old_versions, target, allow_major):
     wanted = version(target.rsplit(':', 1)[1])
     if wanted[0] > current[0] and not allow_major:
         raise ValueError(f'{name}: aktualizacja {current[0]}.x -> {wanted[0]}.x wymaga --allow-major')
+
+
+CONFIG_PATH = Path('/opt/blocky/config.yml')
+
+
+def dns_status():
+    """(działa, opis) — czy Blocky naprawdę rozwiązuje nazwę zewnętrzną, a nie tylko odpowiada."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import dnsprobe
+    return dnsprobe.resolve()
+
+
+def verify_dns(baseline):
+    """Po wymianie Blocky rozwiązywanie nazw musi działać tak samo jak przed nią.
+
+    `blocky healthcheck` sprawdza tylko, że lokalne zapytanie dostało odpowiedź. Gdy DNS nie
+    działał już przed aktualizacją (awaria upstreamu, brak łączności), nie jest to regresja
+    obrazu i nie wolno z tego powodu wycofywać kontenera.
+    """
+    ok, detail = dns_status()
+    if ok:
+        return
+    if baseline and baseline[0]:
+        raise RuntimeError(f'nowy Blocky nie rozwiązuje nazw ({detail}), choć przed aktualizacją działało')
+    print(f'Ostrzeżenie: Blocky nie rozwiązuje nazw ({detail}), ale nie działało to także przed '
+          'aktualizacją — nie wycofuję kontenera. Sprawdź upstreamy i łączność.',
+          file=sys.stderr, flush=True)
+
+
+def restore_config(backup, config_path=CONFIG_PATH):
+    """Wróć do treści sprzed utwardzenia; zapis w miejscu, bo kontener montuje plik po inode."""
+    config_path.write_text(backup.read_text())
+    print(f'Przywrócono konfigurację sprzed utwardzenia (kopia: {backup}).', file=sys.stderr, flush=True)
+
+
+def harden_pprof(target, image_id, config_path=CONFIG_PATH):
+    """Wyłącz profiler Go w żywym config.yml, zanim nowy obraz Blocky go wystawi.
+
+    Blocky ≥ v0.36 ma `pprof` domyślnie włączony i serwuje go pod /debug na porcie HTTP.
+    Migracja wyłącza go przy zmianie konfiguracji, ale sama aktualizacja obrazu konfiguracji
+    nie rusza — bez tego kroku podniesienie wersji mogłoby wystawić profiler w LAN.
+    Zwraca ścieżkę kopii albo None, gdy nic nie trzeba zmieniać.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import configure
+    except ImportError:
+        raise ValueError('Brak modułu PyYAML (python3-yaml): nie mogę utwardzić konfiguracji Blocky') from None
+    if version(target.rsplit(':', 1)[1]) < configure.PPROF_MIN_VERSION or not config_path.exists():
+        return None
+
+    def validate(path):
+        docker('run', '--rm', '--network', 'host',
+               '--mount', f'type=bind,src={path},dst=/app/config.yml,readonly',
+               '--entrypoint', '/app/blocky', image_id, 'validate', '--config', '/app/config.yml')
+
+    backup = configure.disable_pprof(config_path, validate)
+    if backup is not None:
+        print(f'Utwardzono konfigurację: pprof wyłączony (kopia: {backup}).', flush=True)
+    return backup
 
 
 def main():
@@ -474,7 +638,8 @@ def run_update(args):
             raise ValueError('Wydanie testowe: ' + repo)
         if name == 'blocky-grafana':
             tag = tag.removeprefix('v')
-        targets[name] = SERVICES[name][0] + ':' + tag
+        # Docker nie dopuszcza `+` w tagu: wydanie bezpieczeństwa ma w obrazie `-security-NN`.
+        targets[name] = SERVICES[name][0] + ':' + tag.replace('+', '-')
     old_images = {name: inspect('image', item['Image']) for name, item in containers.items()}
     for name, target in targets.items():
         if name == 'blocky-db':
@@ -499,11 +664,23 @@ def run_update(args):
         print('Wszystkie obrazy są aktualne. Nie restartowano usług.')
         return
     payloads = {name: create_payload(containers[name], old_images[name], new_images[name]) for name in changed}
+    pprof_backup = None
+    baseline = None
     if 'blocky' in changed:
-        # Validate against precisely the current mounts, including /root/blocky.
-        docker('run', '--rm', '--network', 'host', '--volumes-from', 'blocky:ro',
-               '--entrypoint', '/app/blocky', new_images['blocky']['Id'],
-               'validate', '--config', '/app/config.yml')
+        # Nowy obraz może mieć profiler Go domyślnie włączony: wyłączamy go w konfiguracji
+        # i walidujemy ją nowym obrazem, zanim cokolwiek zatrzymamy.
+        pprof_backup = harden_pprof(targets['blocky'], new_images['blocky']['Id'])
+        try:
+            # Validate against precisely the current mounts, including /root/blocky.
+            docker('run', '--rm', '--network', 'host', '--volumes-from', 'blocky:ro',
+                   '--entrypoint', '/app/blocky', new_images['blocky']['Id'],
+                   'validate', '--config', '/app/config.yml')
+        except BaseException:
+            if pprof_backup is not None:
+                restore_config(pprof_backup)
+            raise
+        # Stan DNS przed wymianą: bez niego nie odróżnimy regresji obrazu od awarii upstreamu.
+        baseline = dns_status()
     # Rozmiar katalogów danych mierzymy, zanim cokolwiek zatrzymamy.
     data_sizes = {name: data_size(name) for name in ('blocky-db', 'blocky-grafana') if name in changed}
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
@@ -526,8 +703,7 @@ def run_update(args):
     (backup / 'mariadb.sql.scope').write_text('incomplete\n')
     with (backup / 'mariadb.sql').open('wb') as output:
         scope = dump_database(output)
-    if not (backup / 'mariadb.sql').stat().st_size:
-        raise ValueError('Pusta kopia bazy; aktualizacja przerwana')
+    verify_dump(backup / 'mariadb.sql')
     # Zakres zapisujemy obok zrzutu: restore.sh nie może zgadywać, co zawiera kopia.
     (backup / 'mariadb.sql.scope').write_text(f'{scope}\n')
     api = docker('version', '--format', '{{.Server.APIVersion}}', capture_output=True, text=True).stdout.strip()
@@ -562,21 +738,34 @@ def run_update(args):
             created = create_container(name, payloads[name], api)
         except BaseException:
             # Nowy kontener nie zapisał do wolumenu: powrót do poprzedniego jest bezpieczny.
+            if name == 'blocky' and pprof_backup is not None:
+                # Poprzedni obraz może nie znać klucza pprof: wracamy do dawnej konfiguracji.
+                restore_config(pprof_backup)
             restore_previous(name, previous, policy, renamed)
             raise
+        stage = 'kontroli gotowości'
         try:
             docker('start', created)
             ready(name)
+            if name == 'blocky':
+                stage = 'rozwiązywania nazw'
+                verify_dns(baseline)
         except BaseException:
             if name == 'blocky':
+                if pprof_backup is not None:
+                    # Poprzedni obraz może nie znać klucza pprof: wracamy do dawnej konfiguracji.
+                    restore_config(pprof_backup)
                 try:
                     rollback_blocky(previous, created, name, policy)
                 except BaseException:
-                    print(f'Blocky nie przeszedł kontroli gotowości, a powrót do {previous} też się '
+                    print(f'Blocky nie przeszedł {stage}, a powrót do {previous} też się '
                           f'nie powiódł. Kopia: {backup}', file=sys.stderr)
                     raise
-                raise RuntimeError('Blocky nie przeszedł kontroli gotowości; przywrócono poprzedni '
-                                   f'kontener i DNS działa. Kopia: {backup}')
+                message = f'Blocky nie przeszedł {stage}; przywrócono poprzedni kontener'
+                if baseline is not None:
+                    ok, detail = dns_status()
+                    message += ' i DNS ' + ('znów działa' if ok else f'nadal nie działa ({detail})')
+                raise RuntimeError(message + f'. Kopia: {backup}')
             # A new DB/Grafana may have migrated its volume: never blindly start an old image.
             print(f'Przerwano. Poprzedni kontener: {previous}. Kopia: {backup}. '
                   f'Nie uruchamiaj starszej wersji na zmigrowanych danych.', file=sys.stderr)

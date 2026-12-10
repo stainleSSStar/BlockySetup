@@ -82,6 +82,40 @@ active_daemon() {
     return 1
 }
 
+# Demony czasu w Debianie wykluczają się nawzajem: systemd-timesyncd, chrony, ntpsec i ntp
+# dostarczają `time-daemon` i jednocześnie są z nim sprzeczne, więc instalacja jednego usuwa
+# drugi. Zatrzymana usługa nie znaczy „nie zainstalowana" — dlatego sprawdzamy pakiety, zanim
+# cokolwiek doinstalujemy.
+installed_daemon() {
+    local package
+    for package in chrony ntpsec ntp openntpd; do
+        if dpkg -s "$package" >/dev/null 2>&1; then
+            printf '%s\n' "$package"
+            return 0
+        fi
+    done
+    return 1
+}
+
+install_timesyncd() {
+    local other
+    if other=$(installed_daemon); then
+        echo "Zainstalowany jest pakiet $other, ale jego usługa nie działa." >&2
+        echo 'Nie instaluję systemd-timesyncd: pakiety demonów czasu wykluczają się nawzajem' >&2
+        echo "(Provides/Conflicts: time-daemon), więc APT usunąłby $other." >&2
+        echo "Uruchom tamtą usługę albo świadomie usuń pakiet $other i uruchom skrypt ponownie." >&2
+        return 1
+    fi
+    if ! dpkg -s systemd-timesyncd >/dev/null 2>&1; then
+        echo 'Brak pakietu systemd-timesyncd: instaluję.' >&2
+        apt_install systemd-timesyncd || {
+            echo 'Nie udało się zainstalować pakietu systemd-timesyncd — zegar nie będzie pilnowany po restarcie.' >&2
+            return 1
+        }
+    fi
+    return 0
+}
+
 report() {
     echo "Zegar hosta zsynchronizowany ($(date -u '+%Y-%m-%d %H:%M:%S UTC'), usługa: $1)."
 }
@@ -101,7 +135,8 @@ apt_refresh() {
 apt_install() {
     local package=$1
     apt_refresh
-    if ! apt-get install -y --no-install-recommends "$package"; then
+    # --no-remove: instalacja pakietu zegara nie może po cichu usunąć innego demona czasu.
+    if ! apt-get install -y --no-install-recommends --no-remove "$package"; then
         echo "Nie udało się zainstalować pakietu $package (brak uprawnień roota, brak sieci, przestarzałe listy pakietów albo błędny zegar, przy którym APT odmawia)." >&2
         return 1
     fi
@@ -132,13 +167,7 @@ ensure_dependencies() {
     if [[ -n $(active_daemon || true) ]]; then
         return 0
     fi
-    if ! dpkg -s systemd-timesyncd >/dev/null 2>&1; then
-        echo 'Brak pakietu systemd-timesyncd: instaluję.' >&2
-        apt_install systemd-timesyncd || {
-            echo 'Nie udało się zainstalować systemd-timesyncd — zegar nie będzie pilnowany po restarcie.' >&2
-            exit 1
-        }
-    fi
+    install_timesyncd || exit 1
     # `timedatectl set-ntp true` uruchamia usługę i utrwala ją na kolejne starty systemu.
     if ! timedatectl set-ntp true; then
         echo 'timedatectl set-ntp true nie powiodło się mimo zainstalowanego systemd-timesyncd.' >&2
@@ -171,6 +200,12 @@ fi
 if [[ -z $daemon ]]; then
     # Żadna usługa NTP nie działa: włączamy systemd-timesyncd (domyślna na Raspberry Pi OS
     # i DietPi). Działający chrony/ntpd/ntpsec jest wykrywany wyżej i zostaje bez zmian.
+    # Zainstalowany, ale zatrzymany pakiet innego demona czasu wyklucza drugi demon.
+    if other=$(installed_daemon); then
+        echo "Zainstalowany jest pakiet $other, ale jego usługa nie działa. Nie włączam drugiego" >&2
+        echo "demona czasu: uruchom tamtą usługę albo świadomie usuń pakiet $other." >&2
+        exit 1
+    fi
     if ! timedatectl set-ntp true; then
         echo 'timedatectl set-ntp true nie powiodło się — instaluję systemd-timesyncd.' >&2
         apt_install systemd-timesyncd || {

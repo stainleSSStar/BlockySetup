@@ -2,8 +2,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -35,12 +38,38 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(len(list(Path(tmp).glob("*.backup-*"))), 1)
 
     def test_replaces_existing_querylog_instead_of_adding_duplicate(self):
+        # Szablon ma już własną sekcję queryLog, więc dopisanie drugiej byłoby duplikatem klucza:
+        # sprawdzamy konfigurację z dokładnie jedną sekcją, ale z obcym `type`.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.yml"
-            path.write_text((ROOT / "config.yml").read_text() + "\nqueryLog:\n  type: console\n")
+            path.write_text("ports: {dns: 53, http: 4000}\nqueryLog:\n  type: console\n")
             configure.configure(path, "abc123")
             self.assertEqual(path.read_text().count("\nqueryLog:"), 1)
             self.assertEqual(yaml.safe_load(path.read_text())["queryLog"]["type"], "mysql")
+
+    def test_template_ships_rate_limit_privacy_and_sudn_filter(self):
+        template = yaml.safe_load((ROOT / "config.yml").read_text())
+        limit = template["rateLimit"]
+        self.assertIs(limit["enable"], True)
+        self.assertEqual(limit["rate"], 100)
+        self.assertEqual(limit["burst"], 200)
+        self.assertGreaterEqual(limit["burst"], limit["rate"])
+        # Healthcheck, sonda DNS w update.py i /api/query pytają z loopbacku.
+        self.assertIn("127.0.0.1/32", limit["allowlist"])
+        self.assertIs(template["log"]["privacy"], True)
+        self.assertIs(template["queryLog"]["ignore"]["sudn"], True)
+
+    def test_configure_keeps_the_template_hardening(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text((ROOT / "config.yml").read_text())
+            configure.configure(path, "abc123", "v0.38.0")
+            after = yaml.safe_load(path.read_text())
+            self.assertEqual(after["rateLimit"]["rate"], 100)
+            self.assertEqual(after["rateLimit"]["burst"], 200)
+            self.assertIs(after["log"]["privacy"], True)
+            self.assertIs(after["queryLog"]["ignore"]["sudn"], True)
+            self.assertEqual(after["queryLog"]["type"], "mysql")
 
     def test_duplicate_yaml_rejected_before_write(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,6 +166,164 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(configure.parse_version("0.36.1"), (0, 36, 1))
         self.assertIsNone(configure.parse_version("sha256:abc"))
         self.assertIsNone(configure.parse_version(None))
+
+    def test_merge_keys_are_resolved_and_explicit_keys_win(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text(
+                "defaults: &common\n  strategy: parallel_best\n  timeout: 5s\n"
+                "upstreams:\n  <<: *common\n  timeout: 2s\n"
+                "ports: {dns: 53, http: 4000}\n"
+            )
+            configure.configure(path, "abc123")
+            after = yaml.safe_load(path.read_text())
+            self.assertEqual(after["upstreams"], {"strategy": "parallel_best", "timeout": "2s"})
+
+    def test_explicit_duplicate_still_wins_over_merge_semantics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            original = "ports: {dns: 53, http: 4000}\nqueryLog: {}\nqueryLog: {}\n"
+            path.write_text(original)
+            with self.assertRaises(ValueError):
+                configure.configure(path, "abc123")
+            self.assertEqual(path.read_text(), original)
+
+    def test_empty_sections_are_treated_as_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("ports:\n  dns: 53\n  http: 4000\nprometheus:\nblocking:\n  loading:\n")
+            configure.configure(path, "abc123", "v0.38.0")
+            after = yaml.safe_load(path.read_text())
+            self.assertEqual(after["prometheus"], {"enable": True, "path": "/metrics"})
+            self.assertEqual(after["blocking"]["loading"]["strategy"], "fast")
+            self.assertEqual(after["blocking"]["loading"]["downloads"]["cachePath"], "/app/cache/lists")
+            self.assertEqual(after["pprof"], {"enable": False})
+
+    def test_section_that_is_not_a_mapping_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("ports: {dns: 53, http: 4000}\nblocking: true\n")
+            with self.assertRaises(ValueError) as caught:
+                configure.configure(path, "abc123")
+            self.assertIn("blocking musi być mapą YAML", str(caught.exception))
+
+    def test_missing_config_argument_is_a_usage_error(self):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/configure.py"), "config", "--directory", "/tmp"],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--config", result.stderr)
+
+    def test_junk_line_in_env_names_the_file_and_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mariadb.env"
+            path.write_text("MARIADB_DATABASE=blocky\n# komentarz\n\nto nie jest wpis\n")
+            with self.assertRaises(ValueError) as caught:
+                configure.read_env(path)
+            self.assertIn("mariadb.env", str(caught.exception))
+            self.assertIn("linia 4", str(caught.exception))
+
+    def test_empty_grafana_admin_password_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            configure.credentials(folder)
+            (folder / "grafana.env").write_text("GF_SECURITY_ADMIN_PASSWORD=\n")
+            with self.assertRaises(ValueError) as caught:
+                configure.credentials(folder)
+            self.assertIn("GF_SECURITY_ADMIN_PASSWORD", str(caught.exception))
+
+    def test_root_option_is_required_only_for_a_new_volume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "mariadb.env").write_text(
+                "MARIADB_DATABASE=blocky\nMARIADB_USER=blocky\nMARIADB_PASSWORD=old-secret\n")
+            self.assertEqual(configure.credentials(folder), "old-secret")
+            with self.assertRaises(ValueError) as caught:
+                configure.credentials(folder, require_root=True)
+            self.assertIn("hasła root", str(caught.exception))
+            (folder / "mariadb.env").write_text(
+                "MARIADB_DATABASE=blocky\nMARIADB_USER=blocky\nMARIADB_PASSWORD=old-secret\n"
+                "MARIADB_RANDOM_ROOT_PASSWORD=1\n")
+            self.assertEqual(configure.credentials(folder, require_root=True), "old-secret")
+
+    def test_querylog_keeps_operator_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text(
+                "ports: {dns: 53, http: 4000}\n"
+                "queryLog:\n  type: console\n  logRetentionDays: 3\n"
+                "  fields: [question, duration]\n  ignore:\n    sudn: true\n"
+            )
+            configure.configure(path, "abc123")
+            after = yaml.safe_load(path.read_text())["queryLog"]
+            self.assertEqual(after["type"], "mysql")
+            self.assertIn("blocky:abc123@tcp", after["target"])
+            self.assertEqual(after["logRetentionDays"], 3)
+            self.assertEqual(after["fields"], ["question", "duration"])
+            self.assertEqual(after["ignore"], {"sudn": True})
+
+    def test_port_lists_are_accepted_when_every_entry_uses_the_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("ports:\n  dns: [53, 192.168.1.5:53]\n  http: [127.0.0.1:4000]\n")
+            configure.configure(path, "abc123")
+            self.assertEqual(yaml.safe_load(path.read_text())["ports"]["dns"], [53, "192.168.1.5:53"])
+            other = Path(tmp) / "other.yml"
+            other.write_text("ports:\n  dns: [53, 5353]\n  http: 4000\n")
+            with self.assertRaises(ValueError):
+                configure.configure(other, "abc123")
+
+    def test_generated_config_keeps_a_header_with_the_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("ports: {dns: 53, http: 4000}\n")
+            configure.configure(path, "abc123")
+            self.assertTrue(path.read_text().startswith("# yaml-language-server:"))
+
+    def test_failed_env_write_leaves_the_previous_file_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "grafana.env"
+            path.write_text("GF_SECURITY_ADMIN_PASSWORD=stare-haslo\n")
+            with patch.object(configure.os, "replace", side_effect=OSError("dysk pełny")):
+                with self.assertRaises(OSError):
+                    configure.write_env(path, {"GF_SECURITY_ADMIN_PASSWORD": "nowe"})
+            self.assertEqual(path.read_text(), "GF_SECURITY_ADMIN_PASSWORD=stare-haslo\n")
+            self.assertEqual(list(folder.glob("*.tmp")), [])
+
+    def test_disable_pprof_changes_nothing_else(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            original = (
+                "ports: {dns: 53, http: 4000}\n"
+                "blocking: {loading: {strategy: failOnError}}\n"
+                "queryLog: {type: mysql, target: blocky:x@tcp(127.0.0.1:3307)/blocky, logRetentionDays: 3}\n"
+            )
+            path.write_text(original)
+            backup = configure.disable_pprof(path)
+            self.assertEqual(backup.read_text(), original)
+            after = yaml.safe_load(path.read_text())
+            self.assertEqual(after["pprof"], {"enable": False})
+            self.assertEqual(after["blocking"]["loading"]["strategy"], "failOnError")
+            self.assertEqual(after["queryLog"]["logRetentionDays"], 3)
+            self.assertIsNone(configure.disable_pprof(path))
+
+    def test_disable_pprof_restores_the_file_when_validation_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            original = "ports: {dns: 53, http: 4000}\npprof: {enable: true}\n"
+            path.write_text(original)
+            with self.assertRaises(RuntimeError):
+                configure.disable_pprof(path, validate=lambda _: (_ for _ in ()).throw(RuntimeError("zła konfiguracja")))
+            self.assertEqual(path.read_text(), original)
+            self.assertEqual(list(Path(tmp).glob("*.backup-*")), [])
+
+    def test_disable_pprof_rejects_a_scalar(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("ports: {dns: 53, http: 4000}\npprof: true\n")
+            with self.assertRaises(ValueError):
+                configure.disable_pprof(path)
 
 
 if __name__ == "__main__":

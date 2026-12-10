@@ -16,15 +16,28 @@ import sys
 from pathlib import Path
 
 STAMP = re.compile(r"^\d{8}T\d{6,18}Z$")
+# Klucz sortowania przyjmuje znacznik z literą Z i bez niej: nazwy katalogów kopii kończą się
+# na Z, a grupa w RETIRED migrate.py jej nie obejmuje.
+STAMP_KEY = re.compile(r"^(\d{8})T(\d{6})(\d{0,12})Z?$")
 RETIRED = re.compile(r"^(blocky|blocky-db|blocky-prometheus|blocky-grafana)-before-(\d{8}T\d{6,18}Z)$")
 # Ta sama blokada, którą trzyma update.py: sprzątanie nie może kasować kopii w trakcie zapisu.
 LOCK_PATH = "/run/blockysetup-update.lock"
 
 
 def stamp_key(stamp):
-    """Numeric value of a UTC stamp; mixed widths (6-18 time digits) still sort chronologically."""
-    digits = stamp.replace("T", "").replace("Z", "")
-    return int(digits) if digits.isdigit() else -1
+    """Chronological sort key of a UTC stamp.
+
+    The time part is 6-18 digits wide: `20260101T000000Z` and `20260101T000000123456Z` are the
+    same second with and without a fraction. Comparing every digit as one number ranks the
+    longer stamp higher regardless of the date, so `20260101T000000000000Z` would sort after
+    `20260102T000000Z` and the retention would drop the newer entry. Padding the fraction to a
+    fixed width keeps the order chronological.
+    """
+    match = STAMP_KEY.match(stamp or '')
+    if not match:
+        return (-1, -1, -1)
+    date, time, fraction = match.groups()
+    return (int(date), int(time), int(fraction.ljust(12, '0')))
 
 
 def acquire_lock(path=LOCK_PATH):

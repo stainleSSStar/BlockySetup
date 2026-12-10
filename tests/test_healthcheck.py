@@ -11,7 +11,9 @@ class HealthcheckTests(unittest.TestCase):
     def test_healthcheck_executes_binary_in_scratch_container(self):
         script = (ROOT / "install.sh").read_text()
         start = script.index("ready=false", script.index("backup=$("))
-        end = script.index("\nif ! $ready", start)
+        # Pętla gotowości jest teraz wewnątrz `if $blocky_was_running`, więc kotwicą jest
+        # koniec pętli, a nie początek `if ! $ready`.
+        end = script.index("\n    done", start) + len("\n    done")
         check = script[start:end] + "\n$ready\n"
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

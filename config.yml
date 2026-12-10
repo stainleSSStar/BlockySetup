@@ -88,6 +88,24 @@ specialUseDomains:
 dnssec:
   validate: true
 
+# Limit zapytań na klienta (token bucket). Resolver jest dostępny z całej sieci LAN, a po
+# przekierowaniu portu 53 na routerze stałby się otwartym resolverem do amplifikacji.
+# Zapytania ponad limit Blocky odrzuca po cichu (bez odpowiedzi UDP i bez błędu DNS), więc
+# współczynnik amplifikacji wynosi zero; w logach pojawia się ostrzeżenie
+# "rate-limiting: dropped query". `rate` to zapytań na sekundę na klienta, `burst` to pojemność
+# wiadra i musi być >= `rate`. Domyślnie osobnym klientem jest każdy adres IPv4 (/32) i każda
+# podsieć IPv6 (/64). 100/200 przepuszcza typowe ładowanie strony (30-80 zapytań naraz);
+# podnieś wartości, jeśli w logach zobaczysz odrzucone zapytania.
+rateLimit:
+  enable: true
+  rate: 100
+  burst: 200
+  # Loopback bez limitu: healthcheck, sonda DNS w update.py i /api/query pytają z 127.0.0.1,
+  # a odrzucony healthcheck oznaczałby restart kontenera.
+  allowlist:
+    - 127.0.0.1/32
+    - ::1/128
+
 ports:
   dns: 53
   # API REST, metryki i DoH tylko na loopbacku: każdy host w LAN mógłby wyłączyć
@@ -108,7 +126,16 @@ log:
   level: info
   format: text
   timestamp: true
-  privacy: false
+  # Bez tego w docker logs trafiają pełne nazwy domen i adresy IP klientów (rotacja 3×10 MB).
+  privacy: true
+
+# Dziennik zapytań w bazie MariaDB (kontener blocky-db). `type` i `target` z hasłem bazy
+# dopisuje scripts/configure.py podczas instalacji — nie wpisuj ich tutaj.
+# `ignore.sudn` pomija zapytania o domeny specjalne (np. *.local, *.arpa, onion): nie niosą
+# informacji o ruchu użytkowników, a zajmują miejsce w bazie i zaśmiecają wykresy.
+queryLog:
+  ignore:
+    sudn: true
 
 # Przykład: własne nazwy dla urządzeń w LAN (odkomentuj i dostosuj):
 #customDNS:

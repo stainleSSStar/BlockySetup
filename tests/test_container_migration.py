@@ -10,19 +10,26 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class MigrationTests(unittest.TestCase):
-    def run_guard(self, image="mariadb:11.4", volume="blocky_db_data", password="original", labels=None):
+    def run_guard(self, image="mariadb:11.4", volume="blocky_db_data", password="original", labels=None,
+                  image_tags=("mariadb:11.4",)):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             (folder / "mariadb.env").write_text("MARIADB_PASSWORD=original\n")
             container = {"Config": {"Image": image, "Labels": labels,
                                       "Env": ["MARIADB_PASSWORD=" + password]},
+                         "Image": "sha256:abc",
                          "Mounts": [{"Type": "volume", "Name": volume, "Destination": "/var/lib/mysql"}]}
             (folder / "container.json").write_text(json.dumps([container]))
+            (folder / "image.json").write_text(json.dumps([{"Id": "sha256:abc", "RepoTags": list(image_tags),
+                                                            "RepoDigests": []}]))
             docker = folder / "docker"
-            docker.write_text("#!/bin/sh\n[ \"$2\" = blocky-db ] || exit 1\ncat \"$FIXTURE\"\n")
+            docker.write_text("#!/bin/sh\n"
+                              'if [ "$1" = image ] && [ "$2" = inspect ]; then cat "$IMAGE_FIXTURE"; exit 0; fi\n'
+                              '[ "$2" = blocky-db ] || exit 1\ncat "$FIXTURE"\n')
             docker.chmod(0o755)
             env = dict(os.environ, PATH=str(folder) + ":" + os.environ["PATH"],
-                       FIXTURE=str(folder / "container.json"))
+                       FIXTURE=str(folder / "container.json"),
+                       IMAGE_FIXTURE=str(folder / "image.json"))
             return subprocess.run([sys.executable, str(ROOT / "scripts/check-containers.py"), str(folder)],
                                   env=env, capture_output=True, text=True)
 
@@ -40,3 +47,9 @@ class MigrationTests(unittest.TestCase):
 
     def test_rerun_accepts_installer_image_id(self):
         self.assertEqual(self.run_guard(image="sha256:abc", labels={"io.blockysetup.managed": "true"}).returncode, 0)
+
+    def test_rerun_rejects_foreign_image_with_managed_label(self):
+        # Sama etykieta nie wystarcza: obraz musi naprawdę pochodzić ze znanego repozytorium.
+        result = self.run_guard(image="sha256:abc", labels={"io.blockysetup.managed": "true"},
+                                image_tags=("evil/mariadb:latest",))
+        self.assertNotEqual(result.returncode, 0)

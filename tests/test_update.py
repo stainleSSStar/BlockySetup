@@ -15,6 +15,12 @@ spec = importlib.util.spec_from_file_location('updater', Path(__file__).parents[
 u = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(u)
 
+# Zrzut z nagłówkiem i znacznikiem końca: update.py nie uznaje już samego rozmiaru pliku.
+REAL_DUMP = (b'-- MariaDB dump 11.4.13-MariaDB\n'
+             b'CREATE DATABASE IF NOT EXISTS `blocky`;\n'
+             b'USE `blocky`;\n'
+             b'-- Dump completed on 2026-12-10 12:00:00\n')
+
 
 def container(name):
     repo, target, volume = u.SERVICES[name]
@@ -86,7 +92,224 @@ class UpdateTests(unittest.TestCase):
         c = container('blocky-db')
         c['Config']['Image'] = 'sha256:123'
         c['Config']['Labels'] = {'io.blockysetup.managed': 'true'}
-        u.validate_container('blocky-db', c)
+        image = {'RepoTags': [], 'RepoDigests': ['mariadb@sha256:abc']}
+        with patch.object(u, 'inspect', return_value=image):
+            u.validate_container('blocky-db', c)
+        # Tag zniknie, gdy nowszy obraz zajmie jego miejsce; digest zostaje.
+        with patch.object(u, 'inspect', return_value={'RepoTags': [], 'RepoDigests': ['registry:5000/mariadb@sha256:abc']}):
+            with self.assertRaises(ValueError):
+                u.validate_container('blocky-db', c)
+
+    def test_managed_label_does_not_admit_a_foreign_image(self):
+        c = container('blocky-grafana')
+        c['Config']['Image'] = 'sha256:123'
+        c['Config']['Labels'] = {'io.blockysetup.managed': 'true'}
+        foreign = {'RepoTags': ['evil/grafana:13.4.0'], 'RepoDigests': ['evil/grafana@sha256:abc']}
+        with patch.object(u, 'inspect', return_value=foreign):
+            with self.assertRaises(ValueError) as caught:
+                u.validate_container('blocky-grafana', c)
+        self.assertIn('spoza znanych repozytoriów', str(caught.exception))
+        dangling = {'RepoTags': [], 'RepoDigests': []}
+        with patch.object(u, 'inspect', return_value=dangling):
+            with self.assertRaises(ValueError):
+                u.validate_container('blocky-grafana', c)
+
+    def test_volumes_from_is_dropped_and_its_mounts_become_explicit(self):
+        c = container('blocky-grafana')
+        c['HostConfig']['VolumesFrom'] = ['blocky-grafana-old-20261210-084913']
+        c['Mounts'].append({'Type': 'volume', 'Name': 'shared_data', 'Source': '/docker/shared_data',
+                            'Destination': '/shared', 'RW': True})
+        with patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+            payload = u.create_payload(c, {'Config': {}}, {'Id': 'new', 'Config': {}})
+        self.assertNotIn('VolumesFrom', payload['HostConfig'])
+        mounts = {m['Target']: m for m in payload['HostConfig']['Mounts']}
+        self.assertEqual(mounts['/shared']['Source'], 'shared_data')
+        self.assertEqual(mounts['/var/lib/grafana']['Source'], 'blocky_grafana_data')
+        self.assertIn('blocky-grafana-old-20261210-084913', stderr.getvalue())
+
+    def test_null_mount_lists_from_the_daemon_do_not_crash(self):
+        c = container('blocky')
+        c['HostConfig']['Mounts'] = None
+        payload = u.create_payload(c, {'Config': {}}, {'Id': 'new', 'Config': {}})
+        self.assertEqual({m['Target'] for m in payload['HostConfig']['Mounts']},
+                         {'/app/cache', '/app/config.yml', '/app/lists'})
+        c = container('blocky')
+        c['HostConfig']['Mounts'] = [{'Target': '/app/config.yml', 'BindOptions': None}]
+        payload = u.create_payload(c, {'Config': {}}, {'Id': 'new', 'Config': {}})
+        options = {m['Target']: m['BindOptions'] for m in payload['HostConfig']['Mounts'] if m['Type'] == 'bind'}
+        self.assertEqual(options['/app/config.yml'], {'Propagation': 'rprivate'})
+
+    def test_create_reports_the_status_and_redacts_secrets(self):
+        class Response:
+            status = 500
+
+            def read(self):
+                return json.dumps({'message': 'port is already allocated; MARIADB_PASSWORD=sekret'}).encode()
+
+        class Connection:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return Response()
+
+            def close(self):
+                pass
+
+        payload = {'Env': ['MARIADB_PASSWORD=sekret', 'TZ=Europe/Warsaw']}
+        with patch.object(u, 'UnixConnection', Connection):
+            with self.assertRaises(RuntimeError) as caught:
+                u.create_container('blocky', payload, '1.51')
+        message = str(caught.exception)
+        self.assertIn('HTTP 500', message)
+        self.assertIn('port is already allocated', message)
+        self.assertNotIn('sekret', message)
+
+    def test_non_json_answers_are_reported_instead_of_crashing(self):
+        class Response:
+            def __init__(self, status, body):
+                self.status = status
+                self.body = body
+
+            def read(self):
+                return self.body
+
+        class Connection:
+            answer = Response(500, b'docker daemon: no space left on device')
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return Connection.answer
+
+            def close(self):
+                pass
+
+        with patch.object(u, 'UnixConnection', Connection):
+            with self.assertRaises(RuntimeError) as caught:
+                u.create_container('blocky', {'Env': []}, '1.51')
+            self.assertIn('HTTP 500', str(caught.exception))
+            self.assertIn('no space left', str(caught.exception))
+            Connection.answer = Response(201, b'not json')
+            with self.assertRaises(RuntimeError) as caught:
+                u.create_container('blocky', {'Env': []}, '1.51')
+            self.assertIn('nie jest JSON-em', str(caught.exception))
+
+    def test_security_release_tags_are_accepted_and_ordered(self):
+        self.assertEqual(u.version('v11.3.0'), (11, 3, 0))
+        self.assertEqual(u.version('v11.3.0+security-01'), (11, 3, 0, 1))
+        self.assertEqual(u.version('11.3.0-security-01'), (11, 3, 0, 1))
+        self.assertGreater(u.version('v11.3.0+security-01'), u.version('v11.3.0'))
+        self.assertLess(u.version('v11.2.9'), u.version('v11.3.0+security-01'))
+        with self.assertRaises(ValueError):
+            u.version('v1.2.3-rc1')
+        c = container('blocky-grafana')
+        c['Config']['Image'] = 'grafana/grafana:11.3.0-security-01'
+        self.assertEqual(u.current_versions('blocky-grafana', c, {'RepoTags': []}), [(11, 3, 0, 1)])
+
+    def test_security_release_is_pulled_under_a_valid_docker_tag(self):
+        calls = self.simulate(allow_major=True,
+                              releases={'blocky': 'v1.2.4', 'prometheus': 'v1.2.4', 'grafana': 'v11.3.0+security-01'})
+        self.assertIn(('pull', 'grafana/grafana:11.3.0-security-01'), calls)
+
+    def test_dns_regression_rolls_back_blocky(self):
+        calls = self.simulate(dns_after=(False, 'SERVFAIL dla example.com'), expect_failure=True)
+        renames = [call for call in calls if call[0] == 'rename']
+        self.assertEqual(renames[-1][-1], 'blocky')
+        self.assertIn(('start', 'blocky'), calls)
+        self.assertIn('rozwiązywania nazw', str(self.last_error))
+        self.assertIn('nadal nie działa', str(self.last_error))
+
+    def test_dns_broken_before_the_update_does_not_roll_back(self):
+        with patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+            calls = self.simulate(dns=(False, 'brak odpowiedzi'), dns_after=(False, 'brak odpowiedzi'))
+        renames = [call for call in calls if call[0] == 'rename']
+        self.assertEqual(renames[-1][1], 'blocky-grafana')
+        self.assertNotIn(('start', 'blocky'), calls)
+        self.assertIn('nie wycofuję kontenera', stderr.getvalue())
+
+    def test_working_dns_after_the_update_changes_nothing(self):
+        calls = self.simulate()
+        self.assertEqual(len([call for call in calls if call[0] == 'rename' and call[1] == 'blocky']), 1)
+
+    def test_pprof_hardening_is_undone_before_rolling_back(self):
+        marker = Path('/tmp/config.yml.backup-test')
+        self.simulate(ready_failure_for='blocky', pprof_backup=marker)
+        self.assertEqual(self.restored, [marker])
+        self.restored = []
+        self.simulate(create_failure_for='blocky', pprof_backup=marker, expect_failure=True)
+        self.assertEqual(self.restored, [marker])
+        self.restored = []
+        self.simulate(pprof_backup=marker)
+        self.assertEqual(self.restored, [])
+
+
+    def test_harden_pprof_disables_the_profiler_for_the_new_image(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'config.yml'
+            original = 'ports: {dns: 53, http: 4000}\nblocking: {loading: {strategy: failOnError}}\n'
+            path.write_text(original)
+            calls = []
+
+            def fake_docker(*args, **kwargs):
+                calls.append(args)
+                return types.SimpleNamespace(stdout='')
+
+            with patch.object(u, 'docker', side_effect=fake_docker):
+                backup = u.harden_pprof('ghcr.io/0xerr0r/blocky:v0.38.0', 'sha256:new', config_path=path)
+            after = yaml.safe_load(path.read_text())
+            self.assertEqual(after['pprof'], {'enable': False})
+            self.assertEqual(after['blocking']['loading']['strategy'], 'failOnError')
+            self.assertEqual(backup.read_text(), original)
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(calls[0][:2], ('run', '--rm'))
+            self.assertIn('sha256:new', calls[0])
+            # Drugie uruchomienie nic nie zmienia i nie waliduje ponownie.
+            with patch.object(u, 'docker', side_effect=fake_docker):
+                self.assertIsNone(u.harden_pprof('ghcr.io/0xerr0r/blocky:v0.38.0', 'sha256:new', config_path=path))
+            self.assertEqual(len(calls), 1)
+
+    def test_harden_pprof_leaves_old_images_and_missing_files_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'config.yml'
+            original = 'ports: {dns: 53, http: 4000}\n'
+            path.write_text(original)
+            with patch.object(u, 'docker') as docker:
+                self.assertIsNone(u.harden_pprof('ghcr.io/0xerr0r/blocky:v0.35.0', 'sha256:old', config_path=path))
+                self.assertIsNone(u.harden_pprof('ghcr.io/0xerr0r/blocky:v0.38.0', 'sha256:new',
+                                                 config_path=Path(tmp) / 'nie-ma-mnie.yml'))
+            self.assertEqual(path.read_text(), original)
+            docker.assert_not_called()
+
+    def test_harden_pprof_restores_the_file_when_validation_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'config.yml'
+            original = 'ports: {dns: 53, http: 4000}\npprof: {enable: true}\n'
+            path.write_text(original)
+            with patch.object(u, 'docker', side_effect=subprocess.CalledProcessError(1, ['docker'])):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    u.harden_pprof('ghcr.io/0xerr0r/blocky:v0.38.0', 'sha256:new', config_path=path)
+            self.assertEqual(path.read_text(), original)
+            self.assertEqual(list(Path(tmp).glob('*.backup-*')), [])
+
+    def test_verify_dns_raises_only_on_a_regression(self):
+        with patch.object(u, 'dns_status', return_value=(False, 'SERVFAIL dla example.com')):
+            with self.assertRaises(RuntimeError) as caught:
+                u.verify_dns((True, 'example.com: 1 rekord(ów) w odpowiedzi'))
+            self.assertIn('SERVFAIL', str(caught.exception))
+            with patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+                u.verify_dns((False, 'brak odpowiedzi'))
+            self.assertIn('nie wycofuję kontenera', stderr.getvalue())
+        with patch.object(u, 'dns_status', return_value=(True, 'example.com: 1 rekord(ów) w odpowiedzi')):
+            u.verify_dns((False, 'brak odpowiedzi'))
 
     def test_database_stays_in_series_and_ignores_rc(self):
         pages = [{'results': [{'name': '11.4.9'}, {'name': '11.4.14-rc'}, {'name': '12.1.1'}],
@@ -160,11 +383,27 @@ class UpdateTests(unittest.TestCase):
     def simulate(self, backup_failure=False, validate_failure=False, create_failure=False,
                  ready_failure=False, ready_failure_for=None, unchanged=False, allow_major=False,
                  releases=None, expect_failure=False, rename_failure=False, policy_failure=False,
-                 rollback_failure=False, return_scope=False):
+                 rollback_failure=False, return_scope=False,
+                 dns=(True, 'example.com: 1 rekord(ów) w odpowiedzi'), dns_after=None, pprof_backup=None,
+                 create_failure_for=None, dump_content=None):
         calls = []
         containers = {name: container(name) for name in u.SERVICES}
         failed = set()
         self.last_error = None
+        self.restored = []
+        # Pierwsze wywołanie to stan przed wymianą, drugie po niej, kolejne po ewentualnym powrocie.
+        dns_results = [dns, dns_after or dns]
+
+        def fake_dns_status():
+            return dns_results.pop(0) if len(dns_results) > 1 else dns_results[0]
+
+        def fake_restore_config(backup, *args, **kwargs):
+            self.restored.append(backup)
+
+        def fake_create(name, payload, api):
+            if create_failure or create_failure_for == name:
+                raise RuntimeError('create failed')
+            return 'new-id'
 
         def fake_inspect(kind, name):
             if kind == 'container':
@@ -183,7 +422,7 @@ class UpdateTests(unittest.TestCase):
             if args[:3] == ('exec', 'blocky-db', 'sh'):
                 if backup_failure:
                     raise subprocess.CalledProcessError(1, args)
-                kwargs['stdout'].write(b'-- SQL backup')
+                kwargs['stdout'].write(REAL_DUMP if dump_content is None else dump_content)
             # Zmiana nazwy w przód (`name` -> `name-before-STAMP`) i powrót (`name-before-STAMP` -> `name`).
             if rename_failure and args[0] == 'rename' and args[2].startswith(args[1] + '-before-'):
                 raise subprocess.CalledProcessError(1, args)
@@ -215,12 +454,15 @@ class UpdateTests(unittest.TestCase):
                  patch.object(u, 'database_tag', return_value='11.4.13'), patch.object(u, 'get_json', side_effect=fake_json), \
                  patch.object(u, 'Path', side_effect=fake_path), patch.object(u.shutil, 'copytree'), patch.object(u.shutil, 'copy2'), \
                  patch.object(u, 'require_free_space'), patch.object(u, 'prune_history'), \
-                 patch.object(u, 'create_container', return_value='new-id', side_effect=RuntimeError('create failed') if create_failure else None), \
-                 patch.object(u, 'ready', side_effect=fake_ready):
+                 patch.object(u, 'create_container', side_effect=fake_create), \
+                 patch.object(u, 'ready', side_effect=fake_ready), \
+                 patch.object(u, 'dns_status', side_effect=fake_dns_status), \
+                 patch.object(u, 'harden_pprof', return_value=pprof_backup), \
+                 patch.object(u, 'restore_config', side_effect=fake_restore_config):
                 args = types.SimpleNamespace(check=False, allow_major=allow_major)
-                if (backup_failure or validate_failure or create_failure or ready_failure
-                        or ready_failure_for or expect_failure or rename_failure or policy_failure
-                        or rollback_failure):
+                if (backup_failure or validate_failure or create_failure or create_failure_for
+                        or ready_failure or ready_failure_for or expect_failure or rename_failure
+                        or policy_failure or rollback_failure):
                     with self.assertRaises((subprocess.CalledProcessError, RuntimeError, ValueError)) as caught:
                         u.run_update(args)
                     self.last_error = caught.exception
@@ -272,6 +514,61 @@ class UpdateTests(unittest.TestCase):
     def test_successful_dump_records_the_scope(self):
         _, scope = self.simulate(return_scope=True)
         self.assertEqual(scope, 'blocky-only')
+
+    def test_truncated_dump_is_refused_before_stopping_services(self):
+        calls, scope = self.simulate(
+            expect_failure=True, return_scope=True,
+            dump_content=b'-- MariaDB dump 11.4.13-MariaDB\nUSE `blocky`;\nCREATE TABLE `log_entries` (\n')
+        self.assertFalse(any(c[0] in ('stop', 'rename', 'start') for c in calls))
+        self.assertEqual(scope, 'incomplete')
+        self.assertIsInstance(self.last_error, ValueError)
+        self.assertIn('niekompletny', str(self.last_error))
+
+    def test_foreign_file_instead_of_a_dump_is_refused_before_stopping_services(self):
+        calls, scope = self.simulate(expect_failure=True, return_scope=True,
+                                     dump_content=b'<html>502 Bad Gateway</html>\n')
+        self.assertFalse(any(c[0] in ('stop', 'rename', 'start') for c in calls))
+        self.assertEqual(scope, 'incomplete')
+        self.assertIn('nie wygląda na zrzut', str(self.last_error))
+
+    def test_empty_dump_is_refused_before_stopping_services(self):
+        calls, scope = self.simulate(expect_failure=True, return_scope=True, dump_content=b'')
+        self.assertFalse(any(c[0] in ('stop', 'rename', 'start') for c in calls))
+        self.assertEqual(scope, 'incomplete')
+        self.assertIn('Pusta kopia', str(self.last_error))
+
+    def test_verify_dump_checks_header_and_completion_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'mariadb.sql'
+            for content in (b'',
+                            b'-- MariaDB dump 11.4.13-MariaDB\nUSE `blocky`;\n',
+                            b'<html>502 Bad Gateway</html>\n-- Dump completed on 2026-12-10 12:00:00\n'):
+                path.write_bytes(content)
+                with self.assertRaises(ValueError):
+                    u.verify_dump(path)
+            path.write_bytes(REAL_DUMP)
+            u.verify_dump(path)
+
+    def test_verify_dump_reads_the_end_of_a_large_dump(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'mariadb.sql'
+            body = b'-- MariaDB dump 11.4.13-MariaDB\n' + b'INSERT INTO `log_entries` VALUES (1);\n' * 20000
+            path.write_bytes(body + b'-- Dump completed on 2026-12-10 12:00:00\n')
+            u.verify_dump(path)
+            # Ucięty w połowie: znacznik końca zrzutu istnieje tylko w kompletnym pliku.
+            path.write_bytes(body)
+            with self.assertRaises(ValueError):
+                u.verify_dump(path)
+
+    def test_verify_dump_ignores_marker_text_that_is_not_at_a_line_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'mariadb.sql'
+            header = b'-- MariaDB dump 11.4.13-MariaDB\n'
+            footer = b'-- Dump completed on 2026-12-10 12:00:00\n'
+            # Ostatni fragment zaczyna się w środku wiersza, a tekst znacznika stoi na końcu tego wiersza.
+            path.write_bytes(header + b'x' * (u.DUMP_TAIL_BYTES + 16) + footer)
+            with self.assertRaises(ValueError):
+                u.verify_dump(path)
 
     def test_data_copy_preserves_file_ownership(self):
         # Bez -a kopia jest własnością roota i odtworzony wolumen nie wstaje pod UID obrazu.

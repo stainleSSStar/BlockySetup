@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import secrets
 import sys
+import tempfile
+
 import yaml
 
 # `pprof` exists in Blocky since v0.36.0; older releases reject the unknown key.
@@ -19,6 +21,25 @@ API_LOCALHOST = "127.0.0.1:4000"
 # error, never opens the DNS port and Docker restarts the container in a loop, so the whole LAN
 # loses DNS. A single unreachable source next to a working one is only logged. Measured on v0.38.0.
 LOADING_STRATEGY = "fast"
+# Ustawienia `queryLog`, których instalator nie narzuca: operator może mieć własną retencję,
+# interwał zapisu albo listę `ignore`. `type` i `target` muszą pochodzić od nas — `target`
+# niesie aktualne hasło bazy.
+QUERY_LOG_DEFAULTS = {
+    "logRetentionDays": 7,
+    "flushInterval": "10s",
+    "creationAttempts": 10,
+    "creationCooldown": "3s",
+}
+# MariaDB na pustym wolumenie wymaga jednej z tych opcji; na zainicjowanym wolumenie są ignorowane.
+ROOT_OPTIONS = ("MARIADB_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD_FILE", "MARIADB_RANDOM_ROOT_PASSWORD",
+                "MARIADB_ALLOW_EMPTY_ROOT_PASSWORD")
+# `yaml.safe_dump` gubi komentarze z szablonu, więc zostawiamy nagłówek ze schematem i wskazówką,
+# gdzie szukać oryginału. Plik zawiera hasło bazy w `queryLog` — nie trafia do publicznego repo.
+CONFIG_HEADER = (
+    "# yaml-language-server: $schema=https://raw.githubusercontent.com/0xERR0R/blocky/main/docs/config.schema.json\n"
+    "# Plik wygenerowany przez scripts/configure.py — komentarze z szablonu repozytorium (config.yml)\n"
+    "# nie są zachowywane. Zawiera hasło bazy w queryLog: nie dodawaj go do publicznego repo.\n"
+)
 
 
 class UniqueLoader(yaml.SafeLoader):
@@ -26,12 +47,18 @@ class UniqueLoader(yaml.SafeLoader):
 
 
 def unique_mapping(loader, node):
+    # Jawne duplikaty to błąd: poprzedni zapis po cichu by je nadpisał. Klucze z `<<` mogą być
+    # nadpisane przez jawne wpisy (to normalna semantyka merge), więc sprawdzamy je zanim
+    # `flatten_mapping` wstawi odziedziczone pary na początek listy.
+    explicit = [loader.construct_object(key_node) for key_node, _ in node.value
+                if key_node.tag != "tag:yaml.org,2002:merge"]
+    duplicates = {key for key in explicit if explicit.count(key) > 1}
+    if duplicates:
+        raise ValueError(f"Powtórzony klucz YAML: {sorted(duplicates, key=str)[0]}")
+    loader.flatten_mapping(node)
     result = {}
     for key_node, value_node in node.value:
-        key = loader.construct_object(key_node)
-        if key in result:
-            raise ValueError(f"Powtórzony klucz YAML: {key}")
-        result[key] = loader.construct_object(value_node)
+        result[loader.construct_object(key_node)] = loader.construct_object(value_node)
     return result
 
 
@@ -39,8 +66,16 @@ UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, uni
 
 
 def read_env(path):
-    return dict(line.split("=", 1) for line in path.read_text().splitlines()
-                if line and not line.startswith("#"))
+    """Plik `ZMIENNA=wartość` jako słownik; śmieciowa linia podaje nazwę pliku i numer."""
+    values = {}
+    for number, line in enumerate(path.read_text().splitlines(), start=1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, separator, value = line.partition("=")
+        if not separator or not key or any(char.isspace() for char in key):
+            raise ValueError(f"{path.name}: linia {number} nie jest wpisem ZMIENNA=wartość")
+        values[key] = value
+    return values
 
 
 def validated_password(path):
@@ -52,14 +87,27 @@ def validated_password(path):
 
 
 def write_env(path, values):
+    """Zapis atomowy: przerwany zapis nie może obciąć sekretów ani usunąć hasła admina.
+
+    Pliki env nie są montowane po inode, więc `os.replace` jest bezpieczny. `mkstemp` tworzy
+    plik z trybem 0600, a `fsync` przed podmianą gwarantuje, że nowa nazwa wskazuje kompletną treść.
+    """
     # Credentials never go into the git checkout or stdout.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w") as stream:
-        stream.write("".join(f"{key}={value}\n" for key, value in values.items()))
+    content = "".join(f"{key}={value}\n" for key, value in values.items())
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
 
-def credentials(directory):
+def credentials(directory, require_root=False):
     directory.mkdir(parents=True, exist_ok=True)
     db_path = directory / "mariadb.env"
     if db_path.exists():
@@ -67,6 +115,10 @@ def credentials(directory):
         if db.get("MARIADB_DATABASE") != "blocky" or db.get("MARIADB_USER") != "blocky":
             raise ValueError("Istniejący mariadb.env musi wskazywać bazę i użytkownika blocky")
         password = validated_password(db_path)
+        if require_root and not any(db.get(option) for option in ROOT_OPTIONS):
+            raise ValueError("mariadb.env nie ma opcji hasła root (MARIADB_ROOT_PASSWORD, "
+                             "MARIADB_RANDOM_ROOT_PASSWORD albo MARIADB_ALLOW_EMPTY_ROOT_PASSWORD); "
+                             "nowy kontener na pustym wolumenie zakończy start błędem")
         os.chmod(db_path, 0o600)
     else:
         password = secrets.token_hex(24)
@@ -75,6 +127,9 @@ def credentials(directory):
                            "MARIADB_ROOT_PASSWORD": secrets.token_hex(32)})
     grafana_path = directory / "grafana.env"
     grafana = read_env(grafana_path) if grafana_path.exists() else {}
+    if "GF_SECURITY_ADMIN_PASSWORD" in grafana and not grafana["GF_SECURITY_ADMIN_PASSWORD"]:
+        raise ValueError("grafana.env ma puste GF_SECURITY_ADMIN_PASSWORD — ustaw hasło "
+                         "albo usuń wpis, żeby wygenerować nowe")
     grafana.setdefault("GF_SECURITY_ADMIN_PASSWORD", secrets.token_hex(16))
     grafana["BLOCKY_DB_PASSWORD"] = password
     write_env(grafana_path, grafana)
@@ -96,43 +151,114 @@ def port_of(value):
     return int(match.group(1)) if match else None
 
 
-def configure(path, password, blocky_version=None, bind_api_local=False):
-    original = path.read_text()
-    config = yaml.load(original, Loader=UniqueLoader)
+def ports_of(value):
+    """Wszystkie porty wpisu `ports.*`; schemat Blocky dopuszcza też listę adresów."""
+    items = value if isinstance(value, list) else [value]
+    ports = [port_of(item) for item in items]
+    return ports if ports and all(port is not None for port in ports) else None
+
+
+def load_config(text):
+    """Parsuje konfigurację Blocky; duplikaty kluczy i nie-mapę zgłasza jako ValueError."""
+    config = yaml.load(text, Loader=UniqueLoader)
     if not isinstance(config, dict):
         raise ValueError("Konfiguracja Blocky musi być mapą YAML")
-    ports = config.get("ports") or {}
-    if port_of(ports.get("dns")) != 53 or port_of(ports.get("http")) != 4000:
-        raise ValueError("Instalator wymaga ports.dns: 53 i ports.http: 4000")
-    before = yaml.load(original, Loader=UniqueLoader)
-    config.setdefault("prometheus", {}).update(enable=True, path="/metrics")
-    loading = config.setdefault("blocking", {}).setdefault("loading", {})
-    loading.setdefault("downloads", {})["cachePath"] = "/app/cache/lists"
-    loading["strategy"] = LOADING_STRATEGY
-    version = parse_version(blocky_version)
-    if version is not None and version >= PPROF_MIN_VERSION:
-        config.setdefault("pprof", {})["enable"] = False
-    # Existing installations keep their current listener unless the operator asks
-    # for the change: binding the API to loopback removes LAN access to it.
-    if bind_api_local:
-        config.setdefault("ports", {})["http"] = API_LOCALHOST
-    config["queryLog"] = {
-        "type": "mysql",
-        "target": f"blocky:{password}@tcp(127.0.0.1:3307)/blocky?charset=utf8mb4&parseTime=True&loc=UTC&timeout=15s",
-        "logRetentionDays": 7, "flushInterval": "10s",
-        "creationAttempts": 10, "creationCooldown": "3s",
-    }
-    if config == before:
-        return None
+    return config
+
+
+def section(config, name):
+    """Sekcja jako mapa YAML. Pusta sekcja (`name:`) to brak mapy, a nie błąd."""
+    value = config.get(name)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} musi być mapą YAML")
+    return value
+
+
+def dump_config(config):
+    return CONFIG_HEADER + yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
+
+
+def write_with_backup(path, original, config):
+    """Zapisuje konfigurację w miejscu (kontener montuje ten plik po inode) z kopią 0600."""
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     backup = path.with_name(f"{path.name}.backup-{stamp}")
     # Kopia zawiera DSN z hasłem bazy: tworzymy ją od razu jako 0600, bez okna na 0644.
-    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as stream:
+    descriptor = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w") as stream:
         stream.write(original)
     os.chmod(backup, 0o600)
     # Keep the inode: running Docker containers bind-mount this single file.
-    path.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True))
+    path.write_text(dump_config(config))
+    return backup
+
+
+def configure(path, password, blocky_version=None, bind_api_local=False):
+    original = path.read_text()
+    config = load_config(original)
+    ports = section(config, "ports")
+    dns_ports = ports_of(ports.get("dns"))
+    http_ports = ports_of(ports.get("http"))
+    if not dns_ports or set(dns_ports) != {53} or not http_ports or set(http_ports) != {4000}:
+        raise ValueError("Instalator wymaga ports.dns: 53 i ports.http: 4000")
+    before = load_config(original)
+    config["prometheus"] = section(config, "prometheus")
+    config["prometheus"].update(enable=True, path="/metrics")
+    blocking = section(config, "blocking")
+    loading = section(blocking, "loading")
+    downloads = section(loading, "downloads")
+    downloads["cachePath"] = "/app/cache/lists"
+    loading["downloads"] = downloads
+    loading["strategy"] = LOADING_STRATEGY
+    blocking["loading"] = loading
+    config["blocking"] = blocking
+    version = parse_version(blocky_version)
+    if version is not None and version >= PPROF_MIN_VERSION:
+        config["pprof"] = section(config, "pprof")
+        config["pprof"]["enable"] = False
+    # Existing installations keep their current listener unless the operator asks
+    # for the change: binding the API to loopback removes LAN access to it.
+    if bind_api_local:
+        ports["http"] = API_LOCALHOST
+    config["ports"] = ports
+    query_log = section(config, "queryLog")
+    query_log.update(
+        type="mysql",
+        target=f"blocky:{password}@tcp(127.0.0.1:3307)/blocky?charset=utf8mb4&parseTime=True&loc=UTC&timeout=15s",
+    )
+    for key, value in QUERY_LOG_DEFAULTS.items():
+        query_log.setdefault(key, value)
+    config["queryLog"] = query_log
+    if config == before:
+        return None
+    return write_with_backup(path, original, config)
+
+
+def disable_pprof(path, validate=None):
+    """Ustaw `pprof.enable: false` w istniejącej konfiguracji; zwraca kopię albo None.
+
+    Wąska zmiana dla aktualizatora obrazów: nie rusza strategii ładowania list, `queryLog` ani
+    powiązania API, więc świadome ustawienia operatora zostają. `validate` dostaje ścieżkę pliku
+    i ma rzucić wyjątkiem, gdy nowa treść jest niepoprawna — wtedy poprzednia treść wraca na
+    swoje miejsce, a kopia jest usuwana.
+    """
+    original = path.read_text()
+    config = load_config(original)
+    pprof = config.get("pprof")
+    if isinstance(pprof, dict) and pprof.get("enable") is False:
+        return None
+    if pprof is not None and not isinstance(pprof, dict):
+        raise ValueError("pprof musi być mapą YAML")
+    config["pprof"] = {"enable": False}
+    backup = write_with_backup(path, original, config)
+    if validate is not None:
+        try:
+            validate(path)
+        except BaseException:
+            path.write_text(original)
+            backup.unlink(missing_ok=True)
+            raise
     return backup
 
 
@@ -141,17 +267,21 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=["credentials", "config"])
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--require-root", action="store_true",
+                        help="Wymagaj opcji hasła root w mariadb.env (nowy kontener na pustym wolumenie)")
     parser.add_argument("--blocky-version",
                         help="Wersja obrazu Blocky, który będzie używał tej konfiguracji")
     parser.add_argument("--bind-api-local", action="store_true",
                         help="Zwiąż API HTTP Blocky z 127.0.0.1 (domyślnie zachowujemy obecne ustawienie)")
     args = parser.parse_args()
+    if args.mode == "config" and args.config is None:
+        parser.error("tryb config wymaga --config")
     try:
-        password = credentials(args.directory)
+        password = credentials(args.directory, args.require_root)
         if args.mode == "config":
             backup = configure(args.config, password, args.blocky_version, args.bind_api_local)
             print(backup or "")
-    except (OSError, ValueError, yaml.YAMLError) as error:
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
         # YAML parser errors may contain a DSN/password; do not print their excerpts.
         print("Błąd przygotowania konfiguracji: " + (str(error) if isinstance(error, ValueError)
               and not isinstance(error, yaml.YAMLError) else type(error).__name__), file=sys.stderr)

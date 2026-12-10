@@ -41,6 +41,13 @@ Blocky zapisuje daty do MariaDB w UTC (`loc=UTC`); źródło MySQL w Grafanie u�
 Retencja historii: 7 dni. `queryLog.flushInterval`: 10 sekund.
 Logi uruchomienia/błędów kontenerów pozostają dostępne przez `docker logs`; panel historii dotyczy zapytań DNS.
 
+Szablon `config.yml` ma `queryLog.ignore.sudn: true`, więc zapytania o domeny specjalne
+(np. `*.local`, `*.arpa`, `onion`) nie trafiają do `log_entries` i nie zobaczysz ich w panelu historii.
+`log.privacy: true` oznacza z kolei, że w `docker logs blocky` nie ma pełnych nazw domen ani adresów
+IP klientów — panel historii czerpie je z bazy, więc działa bez zmian. Kolumnę `log_entries.id`
+poszerza do `BIGINT` krok `widen-log-entries-id` w `migrate.sh` (opis: „Migracja istniejącego
+serwera” w README).
+
 ## Pliki i dane
 
 | Lokalizacja | Zawartość |
@@ -58,6 +65,34 @@ Logi uruchomienia/błędów kontenerów pozostają dostępne przez `docker logs`
 Hasła i konfiguracja produkcyjna powstają poza checkoutem repozytorium.
 Ponowna instalacja zachowuje hasła oraz wolumeny. Zmiana `GF_SECURITY_ADMIN_PASSWORD` w env nie resetuje
 hasła już istniejącego użytkownika w bazie Grafany.
+
+## Kontenery monitoringu
+
+`install.sh` tworzy `blocky-db`, `blocky-prometheus` i `blocky-grafana` z `--pids-limit`
+(1024 / 256 / 512) i `--security-opt no-new-privileges`, a Grafanie wyłącza telemetrię
+(`GF_ANALYTICS_REPORTING_ENABLED`, `GF_ANALYTICS_CHECK_FOR_UPDATES`,
+`GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES`, `GF_ANALYTICS_FEEDBACK_LINKS_ENABLED` — wszystkie `false`).
+Limity procesów to wartości startowe, niezmierzone na docelowym sprzęcie; zbyt niski limit widać
+w `docker logs` jako `can't create thread` albo `fork: Resource temporarily unavailable`. Podnieś go
+bez odtwarzania kontenera: `docker update --pids-limit 2048 blocky-db`. Flagi kontenera `blocky`
+i zachowanie istniejącej instalacji opisuje sekcja „Utwardzenie kontenerów” w README.
+
+## Limit zapytań na klienta
+
+Szablon `config.yml` włącza `rateLimit`: 100 zapytań na sekundę na klienta z burstem 200, osobno dla
+każdego adresu IPv4 (/32) i każdej podsieci IPv6 (/64); loopback jest na liście wyjątków. Zapytania
+ponad limit Blocky odrzuca po cichu (bez odpowiedzi UDP), więc klient widzi timeout, a w logach
+pojawia się ostrzeżenie `rate-limiting: dropped query`.
+
+| Metryka | Znaczenie |
+|---|---|
+| `blocky_rate_limit_drops_total` (etykieta `protocol`) | liczba odrzuconych zapytań |
+| `blocky_rate_limit_cap_exhausted_total` | odrzucenia nowego klienta, gdy skończyła się pamięć na wiadra |
+| `blocky_rate_limit_active_buckets` | liczba aktywnych wiader, czyli klientów |
+
+Limit nie jest ochroną przed DDoS — do tego służy zapora albo `fail2ban`; ogranicza natomiast
+amplifikację z otwartego resolvera i rozbiegane skrypty. Na istniejącym serwerze ustawienie dodaje się
+ręcznie (opis: „Konfiguracja DNS” w README).
 
 ## API i metryki Blocky
 

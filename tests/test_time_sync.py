@@ -65,6 +65,11 @@ case "$2" in
   dbus) [ -f "$STATE/dbus" ] && exit 0 || exit 1 ;;
   systemd-timesyncd) [ -f "$STATE/timesyncd" ] && exit 0 || exit 1 ;;
 esac
+# Pakiety zainstalowane, ale niekoniecznie uruchomione: `dpkg -s` zwraca 0 także dla
+# zatrzymanej usługi, więc skrypt sprawdza pakiety, a nie tylko `systemctl is-active`.
+for package in $FAKE_INSTALLED; do
+  [ "$2" = "$package" ] && exit 0
+done
 exit 1
 """
 
@@ -107,7 +112,8 @@ class TimeSyncTests(unittest.TestCase):
 
     def run_helper(self, *args, **overrides):
         env = {'PATH': str(self.bin), 'LOG': str(self.log), 'STATE': str(self.state),
-               'FAKE_SETNTP': 'ok', 'FAKE_APT': 'ok', 'FAKE_ACTIVE': '', 'FAKE_SYNC_AFTER': '1'}
+               'FAKE_SETNTP': 'ok', 'FAKE_APT': 'ok', 'FAKE_ACTIVE': '', 'FAKE_SYNC_AFTER': '1',
+               'FAKE_INSTALLED': ''}
         env.update(overrides)
         result = subprocess.run([BASH, str(HELPER), *args], env=env,
                                 capture_output=True, text=True)
@@ -134,7 +140,7 @@ class TimeSyncTests(unittest.TestCase):
     def test_installs_timesyncd_when_ntp_is_unsupported(self):
         result, calls = self.run_helper(FAKE_SETNTP='fail')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('apt-get install -y --no-install-recommends systemd-timesyncd', calls)
+        self.assertIn('apt-get install -y --no-install-recommends --no-remove systemd-timesyncd', calls)
         self.assertEqual(len([call for call in calls if 'set-ntp' in call]), 2)
 
     def test_package_install_refreshes_apt_lists_first(self):
@@ -144,7 +150,7 @@ class TimeSyncTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('apt-get update', calls)
         self.assertLess(calls.index('apt-get update'),
-                        calls.index('apt-get install -y --no-install-recommends systemd-timesyncd'))
+                        calls.index('apt-get install -y --no-install-recommends --no-remove systemd-timesyncd'))
 
     def test_check_mode_reports_unsynchronised_clock_without_changing_anything(self):
         result, calls = self.run_helper('--check')
@@ -231,8 +237,13 @@ class TimeSyncTests(unittest.TestCase):
     def test_restore_checks_time_before_touching_containers(self):
         script = (ROOT / 'restore.sh').read_text()
         self.assertIn('time-sync.sh', script)
-        self.assertLess(script.index('time-sync.sh'), script.index('docker inspect blocky'))
-        self.assertLess(script.index('time-sync.sh'), script.index('stamp=$(date -u'))
+        # Kontrola wstępna tylko czyta stan (inspect, próba hasła, właściciel obrazu, resztki
+        # w wolumenie). Pierwsza zmiana — zatrzymanie usług, zrzut bazy, podmiana wolumenu —
+        # musi wypaść po kontroli zegara.
+        clock = script.index('bash "$repo/scripts/time-sync.sh" --ensure-deps')
+        for mutation in ('docker stop blocky', 'docker restart blocky', 'mariadb-dump',
+                         'blockysetup:swap', 'stamp=$(date -u'):
+            self.assertLess(clock, script.index(mutation), mutation)
 
     def test_update_checks_time_before_the_first_docker_call(self):
         source = (ROOT / 'scripts' / 'update.py').read_text()
@@ -260,7 +271,7 @@ class TimeSyncTests(unittest.TestCase):
         # nie odczyta stanu zegara, więc instalator i migracja muszą go doinstalować same.
         result, calls = self.run_helper('--ensure-deps')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('apt-get install -y --no-install-recommends dbus', calls)
+        self.assertIn('apt-get install -y --no-install-recommends --no-remove dbus', calls)
         self.assertEqual(len([call for call in calls if call.startswith('systemctl start dbus.service')]), 2)
 
     def test_ensure_deps_leaves_a_running_bus_alone(self):
@@ -285,7 +296,7 @@ class TimeSyncTests(unittest.TestCase):
         (self.state / 'sync').write_text('yes\n')
         result, calls = self.run_helper('--ensure-deps')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('apt-get install -y --no-install-recommends systemd-timesyncd', calls)
+        self.assertIn('apt-get install -y --no-install-recommends --no-remove systemd-timesyncd', calls)
         self.assertIn('timedatectl set-ntp true', calls)
         self.assertIn('systemd-timesyncd', result.stdout)
 
@@ -319,6 +330,33 @@ class TimeSyncTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn('Pominięto kontrolę czasu', result.stderr)
         self.assertEqual(calls, [])
+
+    def test_installed_but_stopped_daemon_blocks_a_second_time_daemon(self):
+        # Zatrzymana usługa nie znaczy „nie zainstalowana": pakiety demonów czasu w Debianie
+        # dostarczają `time-daemon` i jednocześnie są z nim sprzeczne, więc instalacja
+        # systemd-timesyncd usunęłaby chrony.
+        result, calls = self.run_helper(FAKE_INSTALLED='chrony')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('chrony', result.stderr)
+        self.assertFalse(any(call.startswith('apt-get') for call in calls))
+        self.assertFalse(any('set-ntp' in call for call in calls))
+
+    def test_ensure_deps_refuses_to_install_timesyncd_over_another_daemon(self):
+        result, calls = self.run_helper('--ensure-deps', FAKE_ACTIVE='dbus.service',
+                                        FAKE_INSTALLED='ntpsec')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('ntpsec', result.stderr)
+        self.assertIn('time-daemon', result.stderr)
+        self.assertFalse(any(call.startswith('apt-get') for call in calls))
+
+    def test_package_install_never_removes_another_package(self):
+        # `apt-get install` bez --no-remove potrafi po cichu usunąć konfliktujący pakiet.
+        result, calls = self.run_helper(FAKE_SETNTP='fail')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        installs = [call for call in calls if call.startswith('apt-get install')]
+        self.assertTrue(installs)
+        for call in installs:
+            self.assertIn('--no-remove', call)
 
 
 if __name__ == '__main__':

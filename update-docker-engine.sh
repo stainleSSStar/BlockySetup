@@ -35,6 +35,25 @@ installed_version docker-ce >/dev/null || {
 systemctl is-active --quiet docker || { echo 'Docker musi działać przed aktualizacją.' >&2; exit 1; }
 docker info >/dev/null
 
+# Kandydata wybieramy wyłącznie z gałęzi i architektury tego systemu: przy mieszanych źródłach
+# (np. bookworm i trixie) samo „stable” wskazałoby pakiet z innej gałęzi.
+arch=$(dpkg --print-architecture)
+[[ $arch =~ ^[a-z0-9]+$ ]] || { echo "Nieoczekiwana architektura z dpkg: $arch" >&2; exit 1; }
+codename=''
+if [[ -r /etc/os-release ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line == VERSION_CODENAME=* ]]; then
+            codename=${line#VERSION_CODENAME=}
+            codename=${codename//\"/}
+            codename=${codename//\'/}
+        fi
+    done < /etc/os-release
+fi
+[[ $codename =~ ^[a-z0-9]+$ ]] || {
+    echo 'Nie udało się ustalić codename systemu z /etc/os-release (VERSION_CODENAME).' >&2
+    exit 1
+}
+
 apt-get -o APT::Update::Error-Mode=any update
 packages=()
 targets=()
@@ -43,11 +62,19 @@ held=$(apt-mark showhold)
 for package in docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras; do
     current=$(installed_version "$package") || continue
     # Select only versions published in Docker's official stable Debian channel.
-    candidate=$(apt-cache madison "$package" | awk -F '|' '
-        !found && $3 ~ /https:\/\/download[.]docker[.]com\/linux\/debian/ && $3 ~ /\/stable[[:space:]]/ {
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; found=1
+    # Pole repozytorium ma postać: <adres> <codename>/stable [komponenty] <arch> Packages.
+    candidate=$(apt-cache madison "$package" | awk -F '|' -v codename="$codename" -v arch="$arch" '
+        !found {
+            repo = $3
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", repo)
+            fields = split(repo, f, "[[:space:]]+")
+            if (fields >= 4 && f[1] == "https://download.docker.com/linux/debian" &&
+                f[2] == codename "/stable" && f[fields - 1] == arch && f[fields] == "Packages") {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; found=1
+            }
         }')
-    [[ -n $candidate ]] || { echo "Brak $package w oficjalnym kanale stable. Przerwano." >&2; exit 1; }
+    [[ -n $candidate ]] ||
+        { echo "Brak $package w oficjalnym kanale stable dla $codename/$arch. Przerwano." >&2; exit 1; }
     packages+=("$package")
     versions+=("$package=$current")
     echo "$package: $current -> $candidate"
@@ -93,7 +120,8 @@ if ! apt-get -y --no-remove --no-install-recommends install --only-upgrade "${ta
     $ready || echo 'Docker nadal nie odpowiada. Sprawdź journalctl -u docker.' >&2
     exit 1
 fi
-systemctl start docker
+# Nieudany start nie może przerwać skryptu: pętla poniżej oceni demona i wypisze właściwy komunikat.
+systemctl start docker || true
 ready=false
 for ((attempt=0; attempt<60; attempt++)); do
     if timeout 5 docker info >/dev/null 2>&1; then ready=true; break; fi

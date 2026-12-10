@@ -53,7 +53,12 @@ i wolumenu `blocky_cache` w `/app/cache`. Porty DNS i HTTP w konfiguracji muszą
 Zachowuje upstreamy, listy i grupy klientów. Włącza eksport metryk oraz historię do MariaDB,
 ustawia cache na `/app/cache/lists`, a przed zmianą zapisuje kopię `/opt/blocky/config.yml.backup-*`.
 Istniejącą sekcję `queryLog` zastępuje, zamiast dopisywać powtórzony klucz YAML.
-Waliduje konfigurację i sprawdza DNS; przy nieudanym starcie przywraca poprzednią konfigurację.
+Konfigurację waliduje obraz Blocky, który będzie jej używał, i czeka na `blocky healthcheck`.
+Healthcheck potwierdza tylko, że lokalne zapytanie TCP dostało odpowiedź — **nie sprawdza kodu
+odpowiedzi DNS ani rozwiązywania nazw zewnętrznych**. Funkcjonalną sondę DNS
+(`scripts/dnsprobe.py`: RCODE=0 i co najmniej jeden rekord w odpowiedzi) wykonuje `update.sh`
+przed i po wymianie kontenera Blocky. Przy nieudanym starcie instalator przywraca poprzednią
+konfigurację.
 
 Kontenery monitoringu o nazwach `blocky-db`, `blocky-prometheus` i `blocky-grafana` są odtwarzane
 z zachowaniem ich wolumenów i istniejących obrazów. Dotychczasowe hasło Grafany pozostaje aktywne.
@@ -90,6 +95,71 @@ blokowanie wraca natychmiast. Przy `fast` Blocky wstaje i rozwiązuje nazwy nawe
 wszystkie źródła list są niedostępne. Jeśli wolisz zachować `failOnError`, przywróć tę wartość
 w `/opt/blocky/config.yml` po migracji — pamiętaj, że awaria wszystkich źródeł w grupie zatrzymuje
 wtedy cały DNS.
+
+## Utwardzenie kontenerów
+
+Flagi ustawia `install.sh` w chwili tworzenia kontenera.
+
+| Kontener | `--pids-limit` | `no-new-privileges` | Capability |
+|---|---|---|---|
+| `blocky` | 512 | **nie** | `--cap-drop ALL --cap-add NET_BIND_SERVICE` |
+| `blocky-db` | 1024 | tak | domyślne |
+| `blocky-prometheus` | 256 | tak | domyślne |
+| `blocky-grafana` | 512 | tak | domyślne |
+
+Blocky nie dostaje `no-new-privileges`, bo obraz to `scratch` z `USER 100`, a port 53 wiąże przez
+file-caps na binarce. Jądro honoruje file-caps tylko wtedy, gdy `NET_BIND_SERVICE` jest w zbiorze
+ograniczającym — dlatego po `--cap-drop ALL` zostaje `--cap-add NET_BIND_SERVICE` — a sama flaga
+`no-new-privileges` wyłącza file-caps całkowicie: `bind()` na 53 kończy się `EPERM` i cała sieć
+traci DNS. Blocky ma więc obcięte capability, ale nie tę flagę; pozostałe kontenery mają i jedno,
+i drugie.
+
+Limity procesów to wartości startowe, **nie zmierzone** na docelowym sprzęcie. Limit liczy procesy
+i wątki w kontenerze; zbyt niski objawia się wpisami `can't create thread` albo
+`fork: Resource temporarily unavailable` w `docker logs`. Podnieś go bez odtwarzania kontenera:
+
+```bash
+docker update --pids-limit 2048 blocky-db
+```
+
+Grafana dostaje też wyłączoną telemetrię: `GF_ANALYTICS_REPORTING_ENABLED`,
+`GF_ANALYTICS_CHECK_FOR_UPDATES`, `GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES`
+i `GF_ANALYTICS_FEEDBACK_LINKS_ENABLED` — wszystkie `false`.
+
+**Istniejąca instalacja.** `install.sh` odtwarza `blocky-db`, `blocky-prometheus` i `blocky-grafana`
+przy każdym uruchomieniu, więc te trzy dostają flagi przy najbliższym `bash install.sh`
+(krótka przerwa w historii DNS i w monitoringu). `update.sh` ich nie dodaje: aktualizator zachowuje
+`HostConfig` starego kontenera. Kontener `blocky` instalator tworzy wyłącznie wtedy, gdy go nie ma —
+istniejący dostaje tylko restart. Aby utwardzić go bez ruszania reszty stosu, odtwórz go ręcznie
+w oknie serwisowym (DNS nie odpowiada na czas podmiany), zachowując poprzedni kontener:
+
+```bash
+stamp=$(date -u +%Y%m%dT%H%M%S%6NZ)
+image=$(docker inspect --format '{{.Image}}' blocky)
+docker stop --timeout 60 blocky && docker rename blocky "blocky-before-$stamp"
+docker update --restart=no "blocky-before-$stamp"
+docker run -d --name blocky --label io.blockysetup.managed=true --restart unless-stopped --network host \
+  --cap-drop ALL --cap-add NET_BIND_SERVICE --pids-limit 512 -e TZ=Europe/Warsaw \
+  --mount type=bind,src=/opt/blocky/config.yml,dst=/app/config.yml,readonly \
+  --mount type=volume,src=blocky_cache,dst=/app/cache "$image"
+docker exec blocky /app/blocky healthcheck
+dig @127.0.0.1 example.com +short    # dig pochodzi z pakietu dnsutils, instalator go nie dostarcza
+```
+
+Etykieta `io.blockysetup.managed` i referencja po identyfikatorze obrazu są akceptowane przez
+`update.sh`, `migrate.sh` i `check-containers.py`. Polecenie pomija `--log-driver`, więc kontener
+zachowuje domyślny sterownik logów hosta (na DietPi `journald`); `install.sh` dla nowego kontenera
+ustawia `json-file` z rotacją 3×10 MB.
+
+Sprawdzenie flag na żywym kontenerze:
+
+```bash
+docker inspect --format '{{.HostConfig.PidsLimit}} {{.HostConfig.SecurityOpt}} {{.HostConfig.CapDrop}} {{.HostConfig.CapAdd}}' blocky
+```
+
+**Nie sprawdziliśmy na żywo** dwóch rzeczy: czy `no-new-privileges` nie przeszkadza entrypointowi
+MariaDB (obraz opuszcza uprawnienia przez `gosu`, więc nie powinien) ani czy limity procesów nie są
+za niskie dla Twojego ruchu. Pierwsze uruchomienie z nowymi flagami zrób z dostępem do konsoli.
 
 ## Panel WWW
 
@@ -137,10 +207,28 @@ Sam `doubleclick.net` lub `ad.doubleclick.net` nie jest wiarygodnym testem tych 
 - upstreamy DoH: Cloudflare, Google, Quad9, CZ.NIC i Digitale Gesellschaft; `parallel_best`;
 - OISD big, HaGezi Pro i TIF; HaGezi Gambling jest zdefiniowana, ale nieprzypisana do klientów;
 - DNSSEC, ochronę przed DNS rebinding, cache z prefetchingiem;
-- metryki Prometheus i dyskowy cache list.
+- metryki Prometheus i dyskowy cache list;
+- limit zapytań na klienta: `rateLimit` — 100 zapytań na sekundę z burstem 200, osobno dla każdego
+  adresu IPv4 (/32) i każdej podsieci IPv6 (/64); loopback (`127.0.0.1/32`, `::1/128`) bez limitu;
+- `log.privacy: true` — w `docker logs` nie ma pełnych nazw domen ani adresów IP klientów;
+- `queryLog.ignore.sudn: true` — zapytania o domeny specjalne nie trafiają do historii DNS.
 
 Nie gwarantujemy, że konkretny upstream będzie najszybszy w każdej sieci.
 Definicja nieaktywnej listy może nadal powodować jej pobranie i zużycie pamięci.
+
+Te trzy ustawienia pochodzą z szablonu `config.yml` i dostają je **nowe instalacje**.
+`install.sh` ani `migrate.sh` nie dopisują ich do istniejącej konfiguracji — na działającym serwerze
+dodaj je ręcznie (`ignore` dopisz do istniejącej sekcji `queryLog`, nie jako drugą sekcję: powtórzony
+klucz YAML jest odrzucany), a potem:
+
+```bash
+docker exec blocky /app/blocky validate --config /app/config.yml && docker restart blocky
+```
+
+Zapytania ponad limit Blocky odrzuca **po cichu** — bez odpowiedzi UDP i bez błędu DNS, więc klient
+widzi timeout, a nie `REFUSED`. W logach pojawia się ostrzeżenie `rate-limiting: dropped query`,
+a w metrykach liczniki `blocky_rate_limit_drops_total`, `blocky_rate_limit_cap_exhausted_total`
+i `blocky_rate_limit_active_buckets`.
 
 Po instalacji edytuj **aktywny** plik:
 
@@ -152,9 +240,12 @@ docker exec blocky /app/blocky validate --config /app/config.yml && docker resta
 Skrypt generuje dane dostępowe lokalnie w `/opt/blocky/monitoring`, poza repozytorium.
 Nie dodawaj aktywnej konfiguracji zawierającej hasło bazy do publicznego repo.
 `/opt/blocky/config.yml` ma tryb 0644, bo kontener Blocky czyta ten plik jako nieuprzywilejowany
-użytkownik obrazu (UID 100) — zawężenie uprawnień do 0600 zatrzymałoby start DNS. Hasło bazy
-w DSN jest więc czytelne dla lokalnych kont na hoście; sama baza jest wystawiona tylko na
-`127.0.0.1:3307`. Pliki z hasłami (`mariadb.env`, `grafana.env`) mają tryb 0600.
+użytkownik obrazu (UID 100) — zawężenie uprawnień do 0600 zatrzymałoby start DNS. Dlatego katalog
+`/opt/blocky` dostaje tryb **0700**: `install.sh` ustawia go od razu, a `migrate.sh` planuje krok
+`harden-permissions`, gdy katalog jest czytelny dla innych. Kontenery montują pliki po inode, więc
+zamknięcie katalogu nadrzędnego im nie szkodzi, a inne lokalne konta nie wejdą do środka i nie
+przeczytają hasła bazy z DSN. Sama baza jest wystawiona tylko na `127.0.0.1:3307`. Pliki z hasłami
+(`mariadb.env`, `grafana.env`) mają tryb 0600.
 
 ## Migracja istniejącego serwera
 
@@ -180,6 +271,22 @@ Plan zawiera też krok `start-NAZWA` dla kontenera, który istnieje, ale nie dzi
 przerwany między zmianą nazwy a startem, z `--restart=no`). `--apply` uruchamia go, przywraca
 autostart `unless-stopped` i czeka na gotowość. Jeśli kontener zatrzymałeś celowo, sprawdź plan
 przed wykonaniem.
+
+Krok `widen-log-entries-id` poszerza kolumnę `log_entries.id` z `INT` do `BIGINT`. Blocky tworzy ją
+jako `INT AUTO_INCREMENT` i sam nigdy jej nie poszerza, a retencja kasuje wiersze bez resetowania
+licznika — przy rzędu 50-100 zapytań na sekundę licznik 2^31 wyczerpie się po miesiącach i zapisy
+historii zaczną padać. Krok wykonuje `ALTER TABLE log_entries MODIFY id BIGINT NOT NULL
+AUTO_INCREMENT` **tylko dla typu `int`** i po zmianie sprawdza, że typ to `bigint`; ponowne
+uruchomienie nic nie robi. `ALTER` przebudowuje tabelę i na ten czas blokuje zapisy — zaplanuj go
+w oknie serwisowym. DNS działa dalej: Blocky ponawia zapisy w tle (`creationAttempts`,
+`creationCooldown`), a własne `ALTER TABLE … ADD id` Blocky kończy się błędem 1060, który ignoruje,
+więc poszerzenia nie cofa. Krok jest pomijany, gdy typu nie da się odczytać (baza zatrzymana albo
+tabela `log_entries` jeszcze nie istnieje) — uruchom `migrate.sh` ponownie, gdy baza działa.
+Ręczna kontrola:
+
+```bash
+docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SHOW COLUMNS FROM log_entries"'
+```
 
 Skrypt **odmawia** automatycznej zmiany przy nieznanym stanie (obcy obraz Blocky, inna sieć,
 brak wolumenu `blocky_cache`, wolumen bazy bez kontenera i bez zachowanego kontenera, hasło
@@ -291,7 +398,9 @@ zrzucie zostaje nadpisany właściwym zakresem: przerwany zrzut zostawia w katal
 `incomplete`, a `restore.sh` takiej kopii nie odtworzy.
 Kopie i stare kontenery `NAZWA-before-DATA` nie są automatycznie usuwane po jednej
 aktualizacji; sprzątanie zachowuje ostatnie N wpisów. Kopie zawierają hasła i historię DNS:
-katalog dostępny tylko dla roota.
+katalog konkretnej kopii (`/opt/blocky-backups/DATA/`) ma tryb 0700. Katalog nadrzędny
+`/opt/blocky-backups` może mieć tryb 0755 — inne lokalne konta zobaczą wtedy nazwy kopii,
+ale nie ich zawartość.
 
 Aktualizacja powoduje krótkie przerwy w usługach; DNS podczas wymiany Blocky, zapis historii
 podczas wymiany MariaDB. Grafana może potrzebować kilku minut na migrację bazy; skrypt czeka
@@ -398,10 +507,20 @@ i czy schemat ma tabele; przy pustym schemacie wypisuje ostrzeżenie, przy złym
 błędem. Kopia katalogu danych `blocky-db-data` nie jest używana przez `restore.sh` — to surowa
 kopia na wypadek ręcznego odzysku (opis: „Aktualizacja istniejącego środowiska”);
 `blocky-grafana-data` jest używana przez `--grafana`.
-Odtworzenie wolumenu Grafany jest dwuetapowe (kopia do katalogu tymczasowego, potem podmiana),
-a właściciela plików skrypt ustala z obrazu kontenera i nadaje go po podmianie — dzięki temu
-działają też kopie zrobione `docker cp` bez `-a`. Skrypt kończy się błędem, jeśli Grafana po
-odtworzeniu nie odpowie na `/api/health`.
+
+Przed importem bazy skrypt zatrzymuje Blocky i wykonuje **zrzut bezpieczeństwa** bieżącego stanu
+do `/opt/blocky-backups/pre-restore-DATA/` (katalog 0700; `mariadb.sql.scope` powstaje najpierw jako
+`incomplete`). Nieudany zrzut albo brak znacznika `-- Dump completed on` kończy pracę bez importu
+i z uruchomionym Blocky. **Nieudany import zostawia Blocky zatrzymany** — baza może być częściowo
+odtworzona, a start na niepełnych tabelach utrudniłby powrót; skrypt wypisuje wtedy ścieżkę zrzutu
+bezpieczeństwa i polecenie powrotu
+(`bash restore.sh --backup /opt/blocky-backups/pre-restore-DATA --database --yes`).
+Odtworzenie wolumenu Grafany ma cztery kroki: kopia trafia do `.restore-tmp` i tam dostaje
+właściciela z obrazu kontenera (dzięki temu działają też kopie zrobione `docker cp` bez `-a`), stare
+dane jadą do `.restore-old`, nowe zajmują ich miejsce samymi `rename`, a Grafana startuje — dopiero
+potwierdzone `/api/health` pozwala usunąć `.restore-old`. Jeśli Grafana nie wstanie albo podmiana
+się wyłoży, skrypt wraca do `.restore-old`. Pozostałości `.restore-old` albo `.restore-tmp`
+z przerwanego odtwarzania zatrzymują kolejną próbę: mogą być jedyną ocalałą kopią danych.
 
 Odtworzenie konfiguracji przywraca również DSN `queryLog` z chwili kopii. Jeśli od tamtej pory
 hasło w `mariadb.env` się zmieniło, Blocky wstanie, ale historia DNS przestanie się zapisywać —
@@ -524,18 +643,46 @@ Naprawienie zegara nie przenosi danych zapisanych wcześniej z błędnym czasem:
 sprzed naprawy zostają w przeszłości, więc w panelach mogą być przerwy za tamten okres. Nowe dane
 trafiają już we właściwe miejsce.
 
+**Zanik prądu a start stosu.** Kontrolę zegara wykonują tylko uruchamiane ręcznie skrypty. Po zaniku
+prądu kontenery wstają same, przez `--restart unless-stopped`, zanim NTP zdąży zsynchronizować
+zegar — na Raspberry Pi bez baterii RTC system startuje z czasem sprzed przerwy. Przez ten czas
+upstreamy DoH nie przechodzą walidacji certyfikatu, listy się nie pobierają, a próbki Prometheusa
+mają zły czas. `blocky.service` (wariant systemd, nieużywany przez instalator) ma
+`After=time-sync.target`, ale sam target bez usługi opóźniającej jego osiągnięcie synchronizacji nie
+gwarantuje. Po dłuższej przerwie w zasilaniu sprawdź `timedatectl status`
+i `dig @127.0.0.1 example.com`, zanim uznasz, że stos wstał poprawnie.
+
 ## Pilnowanie usług po zaniku prądu
 
 `--with-watchdog` instaluje `/usr/local/sbin/blockysetup-watchdog` oraz timer systemd uruchamiany
-co 5 minut. Skrypt restartuje wyłącznie kontenery, które **działają** i zgłosiły co najmniej trzy
-kolejne nieudane kontrole healthcheck (Docker sam nie restartuje kontenera „unhealthy”).
-Nie uruchamia ani nie restartuje kontenerów zatrzymanych celowo przez administratora — Docker
-zachowuje ostatni status zdrowia na zatrzymanym kontenerze, więc „unhealthy i zatrzymany” nie
-oznacza awarii. Za restart po awarii odpowiada `--restart unless-stopped`.
-Kolejne restarty bez poprawy są liczone w `/run/blockysetup-watchdog`; od trzeciego wpis trafia
-do journala z priorytetem `user.err`, a obserwacja zdrowego kontenera zeruje licznik. Licznik żyje
-w `/run` (tmpfs), więc restart hosta zeruje eskalację — po ponownym uruchomieniu watchdog znów
-zaczyna liczyć od zera.
+co 5 minut. Skrypt bierze tę samą blokadę co `update.sh`, `migrate.sh`, `restore.sh`
+i `update-docker-engine.sh` (`/run/blockysetup-update.lock`): gdy trwa inna operacja BlockySetup,
+pomija kontrolę z wpisem w journalu, zamiast restartować kontener w trakcie wymiany. Bez dostępu do
+blokady również kończy bez zmian.
+
+Powód restartu może być dwojaki:
+
+| Powód | Kiedy |
+|---|---|
+| `unhealthy` | kontener zgłosił co najmniej trzy kolejne nieudane kontrole healthcheck (Docker sam nie restartuje kontenera „unhealthy”) |
+| sonda hosta | MariaDB, Prometheus albo Grafana nie odpowiedziały w dwóch kolejnych kontrolach (przy timerze co 5 minut ok. 10 minut) |
+
+Obrazy MariaDB, Prometheusa i Grafany nie mają własnego `HEALTHCHECK`, więc Docker zgłasza je jako
+`running` nawet wtedy, gdy usługa w środku się zacięła. Watchdog sonduje je z hosta:
+`docker exec blocky-db healthcheck.sh --connect --innodb_initialized`,
+`curl http://127.0.0.1:9090/-/ready` i `curl http://127.0.0.1:3001/api/health` — każdą trzy razy
+co 5 sekund, żeby chwilowe potknięcie (np. zapis na karcie SD) nie wywołało restartu. Bez `curl`
+sondy Prometheusa i Grafany są pomijane.
+
+Skrypt restartuje wyłącznie kontenery, które **działają**. Nie uruchamia ani nie restartuje
+kontenerów zatrzymanych celowo przez administratora — Docker zachowuje ostatni status zdrowia na
+zatrzymanym kontenerze, więc „unhealthy i zatrzymany” nie oznacza awarii. Za restart po awarii
+odpowiada `--restart unless-stopped`.
+
+Liczniki żyją w `/run/blockysetup-watchdog`: `NAZWA` liczy restarty bez poprawy, `NAZWA.probe` —
+nieudane sondy. Od trzeciego restartu wpis trafia do journala z priorytetem `user.err`, obserwacja
+zdrowego kontenera zeruje oba liczniki, a restart zeruje licznik sond. `/run` jest tmpfs, więc
+restart hosta zeruje eskalację — po ponownym uruchomieniu watchdog znów zaczyna liczyć od zera.
 `--with-update-timer` włącza cotygodniowe `update.sh --check`, które tylko raportuje dostępne wersje
 i nie zmienia hosta (zegar sprawdza w trybie tylko do odczytu).
 Na działającym serwerze jednostki zainstalujesz bez odtwarzania kontenerów:

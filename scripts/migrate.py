@@ -25,6 +25,17 @@ DATA_VOLUME = {'blocky': 'blocky_cache', 'blocky-db': 'blocky_db_data',
 RETIRED = re.compile(r'^(blocky|blocky-db|blocky-prometheus|blocky-grafana)-before-(\d{8}T\d{6,18})Z$')
 BLOCKY_IMAGES = ('ghcr.io/0xerr0r/blocky', 'ghcr.io/0xERR0R/blocky', 'spx01/blocky')
 PRIVATE_MODES = (0o600, 0o400)
+# Odzysk tych dwóch usług wymaga jawnej zgody (`--recover-data`): ich katalogi danych mogły już
+# zapisać nowsze obrazy, a start starszego silnika bazy albo Grafany na zmigrowanym wolumenie
+# bywa nieodwracalny. Blocky trzyma tylko cache list, a Prometheus nie migruje danych.
+DATA_SERVICES = ('blocky-db', 'blocky-grafana')
+# Blocky tworzy `log_entries.id` jako INT AUTO_INCREMENT i sam go nigdy nie poszerza, a retencja
+# kasuje wiersze bez resetowania licznika: przy rzędu 50-100 zapytań na sekundę licznik 2^31
+# wyczerpie się po miesiącach i zapisy zaczną padać. Krok jest idempotentny — wykonuje się tylko
+# dla typu `int`. ALTER przebudowuje tabelę i na ten czas blokuje zapisy.
+ID_TYPE_SQL = ("SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+               "AND TABLE_NAME = 'log_entries' AND COLUMN_NAME = 'id'")
+WIDEN_ID_SQL = 'ALTER TABLE log_entries MODIFY id BIGINT NOT NULL AUTO_INCREMENT'
 
 
 def load(name):
@@ -68,16 +79,37 @@ def running_version(container):
 
 
 def retired_stamp(name):
-    """Numeric UTC stamp of a NAZWA-before-DATA container; mixed widths still sort chronologically."""
+    """Chronological key of a NAZWA-before-DATA container; mixed widths: retention.stamp_key."""
     match = RETIRED.match(name)
-    return int(match.group(2).replace('T', '')) if match else -1
+    return load('retention').stamp_key(match.group(2)) if match else (-1, -1, -1)
+
+
+def db_query(sql):
+    """Zapytanie w kontenerze bazy na poświadczeniach z mariadb.env; zwraca (kod, wyjście)."""
+    script = ('MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky '
+              f'-N -B -e "{sql}"')
+    return run('exec', 'blocky-db', 'sh', '-c', script)
+
+
+def log_entries_id_type():
+    """Typ kolumny `log_entries.id` ('int', 'bigint', ...) albo None, gdy nie da się go ustalić.
+
+    Brak tabeli (Blocky tworzy ją w tle po pierwszym starcie) i niedostępna baza dają ten sam
+    wynik — krok poszerzenia jest wtedy pomijany, a nie wykonywany na ślepo.
+    """
+    code, output = db_query(ID_TYPE_SQL)
+    if code != 0:
+        return None
+    return output.strip().lower() or None
 
 
 def detect():
     state = {'containers': {}, 'volumes': {}, 'files': {}, 'retired': [], 'retired_containers': {},
-             'config': None, 'config_error': None}
+             'config': None, 'config_error': None, 'base_mode': None, 'log_entries_id_type': None}
     for name in SERVICES:
         state['containers'][name] = container_state(name)
+    if state['containers']['blocky-db'] is not None:
+        state['log_entries_id_type'] = log_entries_id_type()
     for name in VOLUMES:
         code, _ = run('volume', 'inspect', name)
         state['volumes'][name] = code == 0
@@ -88,6 +120,9 @@ def detect():
         state['retired_containers'][name] = container_state(name)
     for path in (BASE / 'config.yml', MONITORING / 'mariadb.env', MONITORING / 'grafana.env'):
         state['files'][str(path)] = path.stat().st_mode & 0o777 if path.exists() else None
+    # config.yml niesie hasło bazy w DSN, więc tryb samego katalogu decyduje, czy inni
+    # lokalni użytkownicy je przeczytają.
+    state['base_mode'] = BASE.stat().st_mode & 0o777 if BASE.exists() else None
     config_path = BASE / 'config.yml'
     if config_path.exists():
         configure = load('configure')
@@ -143,7 +178,12 @@ def known_image(container):
     return (config.get('Labels') or {}).get('io.blockysetup.managed') == 'true'
 
 
-def blocking_issues(state):
+def pprof_disabled(value):
+    """True only when pprof is a mapping with an explicit `enable: false`."""
+    return isinstance(value, dict) and value.get('enable') is False
+
+
+def blocking_issues(state, recover_data=False):
     """Return the reasons why the deployment must not be touched automatically."""
     issues = []
     blocky = state['containers']['blocky']
@@ -183,14 +223,28 @@ def blocking_issues(state):
         issues.append('grafana.env: zbyt szerokie uprawnienia')
     elif grafana_env is None and state['containers']['blocky-grafana'] is not None:
         issues.append('grafana.env: brak pliku z hasłem istniejącej Grafany')
+    config = state.get('config')
+    if config is not None and config['pprof'] is not None and not isinstance(config['pprof'], dict):
+        issues.append('config.yml: pprof musi być mapą YAML')
+    for name in DATA_SERVICES:
+        if state['containers'][name] is None and not recover_data:
+            retired = [item for item in state['retired'] if item.startswith(f'{name}-before-')]
+            if retired:
+                issues.append(f'{name}: brak kontenera; zachowany jest {retired[-1]}, ale automatyczny '
+                             'odzysk wymaga --recover-data (starszy obraz na zmigrowanym wolumenie)')
     if state.get('config_error'):
         issues.append(state['config_error'])
     return issues
 
 
-def plan(state, bind_api_local=False):
+def plan(state, bind_api_local=False, recover_data=False):
     """Return the ordered steps; each step is (id, description, callable or None)."""
     steps = []
+    base_mode = state.get('base_mode')
+    if base_mode is not None and base_mode & 0o077:
+        steps.append(('harden-permissions',
+                      f'ogranicz dostęp do {BASE} do roota (0700; teraz {base_mode:04o})',
+                      _harden_permissions()))
     live = {name for name in SERVICES if state['containers'][name] is not None}
     for name in SERVICES:
         container = state['containers'][name]
@@ -204,7 +258,7 @@ def plan(state, bind_api_local=False):
         if name in live:
             continue
         retired = [item for item in state['retired'] if item.startswith(f'{name}-before-')]
-        if retired:
+        if retired and (recover_data or name not in DATA_SERVICES):
             # Najnowszy zachowany kontener jest ostatnim, który pracował na wolumenie.
             newest = retired[-1]
             steps.append((f'recover-{name}',
@@ -217,9 +271,10 @@ def plan(state, bind_api_local=False):
         version = running_version(blocky) if blocky else None
         parsed = configure.parse_version(version)
         # Starszy obraz odrzuciłby klucz pprof — nie planujemy go dla niego,
-        # inaczej plan nigdy nie byłby pusty.
+        # inaczej plan nigdy nie byłby pusty. Obecne `pprof: {enable: true}` też wymaga
+        # utwardzenia: sam brak pola to nie jedyne wejście w domyślnie włączony profiler.
         needs_pprof = (parsed is not None and parsed >= configure.PPROF_MIN_VERSION
-                       and config['pprof'] is None)
+                       and not pprof_disabled(config['pprof']))
         needs = (config['loading_strategy'] != 'fast'
                  or needs_pprof
                  or config['ports'] is None
@@ -231,6 +286,14 @@ def plan(state, bind_api_local=False):
                           + (', API na loopbacku' if bind_api_local else '')
                           + ') z kopią w /opt/blocky',
                           _harden(version, bind_api_local)))
+    # Po utwardzeniu konfiguracji Blocky jest już uruchomiony i zdrowy, więc przebudowa tabeli
+    # nie koliduje z restartem kontenera.
+    if state.get('log_entries_id_type') == 'int':
+        steps.append(('widen-log-entries-id',
+                      'poszerz kolumnę log_entries.id z INT do BIGINT (licznik AUTO_INCREMENT nie '
+                      'cofa się przy kasowaniu wierszy przez retencję; ALTER przebudowuje tabelę '
+                      'i blokuje zapisy na czas przebudowy)',
+                      _widen_log_entries_id()))
     return steps
 
 
@@ -264,6 +327,19 @@ def _start(name):
     return action
 
 
+def _harden_permissions():
+    def action():
+        # Kontenery czytają zamontowane pliki po inode, więc zamknięcie katalogu nadrzędnego
+        # dla innych użytkowników hosta niczego im nie odbiera.
+        mode = BASE.stat().st_mode & 0o777
+        if mode & 0o077:
+            BASE.chmod(0o700)
+            print(f'  {BASE}: {mode:04o} -> 0700')
+        else:
+            print('  uprawnienia katalogu bez zmian')
+    return action
+
+
 def _harden(version, bind_api_local=False):
     def action():
         configure = load('configure')
@@ -292,6 +368,26 @@ def _harden(version, bind_api_local=False):
     return action
 
 
+def _widen_log_entries_id():
+    def action():
+        current = log_entries_id_type()
+        if current is None:
+            raise ValueError('nie udało się odczytać typu log_entries.id; nic nie zmieniono')
+        if current == 'bigint':
+            print('  log_entries.id jest już BIGINT')
+            return
+        if current != 'int':
+            raise ValueError(f'log_entries.id ma nieoczekiwany typ {current}; nie zmieniam')
+        code, _ = db_query(WIDEN_ID_SQL)
+        if code != 0:
+            raise ValueError('ALTER TABLE log_entries MODIFY id BIGINT nie powiódł się; '
+                             'sprawdź docker logs blocky-db')
+        if log_entries_id_type() != 'bigint':
+            raise ValueError('log_entries.id nadal nie jest BIGINT po ALTER TABLE; sprawdź bazę')
+        print('  log_entries.id: int -> bigint')
+    return action
+
+
 def report(state, steps, issues):
     print('== Wykryty stan ==')
     for name in SERVICES:
@@ -302,11 +398,20 @@ def report(state, steps, issues):
         image = container['Config']['Image']
         print(f'  {name}: {image} ({"działa" if container["State"]["Running"] else "zatrzymany"})')
     print(f'  wolumeny: {", ".join(name for name, exists in state["volumes"].items() if exists) or "brak"}')
+    base_mode = state.get('base_mode')
+    print(f'  katalog {BASE}: {base_mode:04o}' if base_mode is not None else f'  katalog {BASE}: brak')
     print(f'  zachowane kontenery: {", ".join(state["retired"]) or "brak"}')
     if state['config']:
         config = state['config']
         print(f'  konfiguracja: strategy={config["loading_strategy"]}, pprof={config["pprof"]}, '
               f'ports={config["ports"]}, queryLog={config["query_log"]}')
+    if state['containers']['blocky-db'] is not None:
+        id_type = state.get('log_entries_id_type')
+        if id_type:
+            print(f'  log_entries.id: {id_type}')
+        else:
+            print('  log_entries.id: nie udało się odczytać typu (baza zatrzymana albo tabela '
+                  'log_entries jeszcze nie istnieje) — krok poszerzenia pominięty')
     blocky = state['containers']['blocky']
     if blocky is not None:
         current = running_version(blocky)
@@ -329,36 +434,43 @@ def main():
     parser.add_argument('--apply', action='store_true', help='Wykonaj bezpieczne kroki planu')
     parser.add_argument('--bind-api-local', action='store_true',
                         help='Zwiąż API HTTP Blocky z 127.0.0.1 (domyślnie zachowujemy obecne ustawienie)')
+    parser.add_argument('--recover-data', action='store_true',
+                        help='Zezwól na automatyczne przywrócenie zachowanego kontenera blocky-db '
+                             'albo blocky-grafana (ryzyko starszego obrazu na zmigrowanym wolumenie)')
     parser.add_argument('--update', action='store_true',
                         help='Po migracji uruchom update.sh (aktualizacja obrazów)')
     args = parser.parse_args()
-    # Tryb podglądu niczego nie zmienia, więc zegar tylko raportujemy; przed --apply musi być
-    # zsynchronizowany, bo błędny czas psuje DoH, pobieranie list i wykresy Grafany.
-    # `--apply` doinstalowuje też pakiety zegara (dbus, systemd-timesyncd), których minimalna
-    # instalacja Debiana nie ma — bez nich kontrola zegara nie ma jak zadziałać.
-    load('update').check_clock(read_only=not args.apply, ensure_deps=args.apply)
-    if not (BASE / 'config.yml').exists():
-        raise ValueError('Brak /opt/blocky/config.yml — to nie jest instalacja BlockySetup')
-    state = detect()
-    issues = blocking_issues(state)
-    steps = plan(state, args.bind_api_local)
-    report(state, steps, issues)
-    if not args.apply:
-        print('Tryb podglądu. Użyj --apply, aby wykonać plan.')
-        return 1 if issues else 0
-    if issues:
-        raise ValueError('Wykryto nieznany stan; nic nie zmieniono')
-    # Wspólna blokada z update.py, retention.py i update-docker-engine.sh: plan nie może
-    # trafić w trwającą aktualizację ani w sprzątanie historii.
-    lock = load('retention').acquire_lock()
-    if lock is None:
-        raise ValueError('Inna aktualizacja BlockySetup już działa; nic nie zmieniono')
+    # Blokada przed odczytem stanu: plan zbudowany przed jej przejęciem mógłby dotyczyć
+    # kontenerów, które inny proces zdążył wymienić, a kontrola zegara zmieniałaby hosta
+    # w trakcie cudzej aktualizacji. Podgląd niczego nie zmienia, więc blokady nie bierze.
+    lock = None
+    if args.apply:
+        lock = load('retention').acquire_lock()
+        if lock is None:
+            raise ValueError('Inna aktualizacja BlockySetup już działa; nic nie zmieniono')
     try:
+        # Tryb podglądu niczego nie zmienia, więc zegar tylko raportujemy; przed --apply musi być
+        # zsynchronizowany, bo błędny czas psuje DoH, pobieranie list i wykresy Grafany.
+        # `--apply` doinstalowuje też pakiety zegara (dbus, systemd-timesyncd), których minimalna
+        # instalacja Debiana nie ma — bez nich kontrola zegara nie ma jak zadziałać.
+        load('update').check_clock(read_only=not args.apply, ensure_deps=args.apply)
+        if not (BASE / 'config.yml').exists():
+            raise ValueError('Brak /opt/blocky/config.yml — to nie jest instalacja BlockySetup')
+        state = detect()
+        issues = blocking_issues(state, args.recover_data)
+        steps = plan(state, args.bind_api_local, args.recover_data)
+        report(state, steps, issues)
+        if not args.apply:
+            print('Tryb podglądu. Użyj --apply, aby wykonać plan.')
+            return 1 if issues else 0
+        if issues:
+            raise ValueError('Wykryto nieznany stan; nic nie zmieniono')
         for step_id, description, action in steps:
             print(f'== {step_id}: {description}')
             action()
     finally:
-        lock.close()
+        if lock is not None:
+            lock.close()
     if args.update:
         # update.sh bierze tę samą blokadę, więc musi być już zwolniona.
         subprocess.run([str(ROOT / 'update.sh')], check=True)

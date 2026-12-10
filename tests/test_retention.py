@@ -45,6 +45,23 @@ class RetentionTests(unittest.TestCase):
                                        str(root / '20260101T000000Z')])
             self.assertTrue((root / '20260102T000000000000Z').exists())
 
+    def test_later_day_without_fraction_beats_earlier_day_with_one(self):
+        # Porównanie wszystkich cyfr jako jednej liczby uznałoby dłuższy znacznik za nowszy
+        # niezależnie od daty: sprzątanie skasowałoby kopię z 2 stycznia, zostawiając 1 stycznia.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for stamp in ('20260101T000000000000Z', '20260102T000000Z'):
+                (root / stamp).mkdir()
+            removed = r.prune_directories(root, 1)
+            self.assertEqual(removed, [str(root / '20260101T000000000000Z')])
+            self.assertTrue((root / '20260102T000000Z').exists())
+
+    def test_stamp_key_orders_mixed_widths_by_instant(self):
+        self.assertLess(r.stamp_key('20260101T000000000000Z'), r.stamp_key('20260102T000000Z'))
+        self.assertLess(r.stamp_key('20260101T000000Z'), r.stamp_key('20260101T000000123456Z'))
+        self.assertEqual(r.stamp_key('20260101T000000Z'), r.stamp_key('20260101T000000000000Z'))
+        self.assertEqual(r.stamp_key('20260101T000000123456'), r.stamp_key('20260101T000000123456Z'))
+
     def test_cleanup_lock_is_shared_with_the_updater(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'lock'
@@ -129,6 +146,21 @@ class RetentionTests(unittest.TestCase):
             removed = r.prune_containers(1)
         self.assertEqual(removed, ['blocky-before-20260101T000000000000Z'])
         self.assertIn(['docker', 'rm', 'blocky-before-20260101T000000000000Z'], calls)
+
+    def test_containers_keep_the_later_date_over_the_longer_stamp(self):
+        listing = '\n'.join([
+            'blocky-before-20260101T000000000000Z\texited',
+            'blocky-before-20260102T000000Z\texited',
+        ])
+
+        def fake_run(args, **kwargs):
+            if args[:2] == ['docker', 'ps']:
+                return types.SimpleNamespace(stdout=listing)
+            return types.SimpleNamespace(stdout='')
+
+        with patch.object(r.subprocess, 'run', side_effect=fake_run):
+            removed = r.prune_containers(1)
+        self.assertEqual(removed, ['blocky-before-20260101T000000000000Z'])
 
 
 if __name__ == '__main__':
