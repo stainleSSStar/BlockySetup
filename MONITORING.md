@@ -62,6 +62,10 @@ serwera” w README).
 | wolumen `blocky_grafana_data` | użytkownicy i ustawienia Grafany |
 | wolumen `blocky_cache` | pobrane listy blokowania |
 
+`/opt/blocky/monitoring/prometheus.yml` powstaje z szablonu repo, ale cel zadania `blocky`
+instalator renderuje z `ports.http` aktywnej konfiguracji — dlatego wdrożony plik może różnić się
+od repozytoryjnego adresem celu.
+
 Hasła i konfiguracja produkcyjna powstają poza checkoutem repozytorium.
 Ponowna instalacja zachowuje hasła oraz wolumeny. Zmiana `GF_SECURITY_ADMIN_PASSWORD` w env nie resetuje
 hasła już istniejącego użytkownika w bazie Grafany.
@@ -76,6 +80,11 @@ Limity procesów to wartości startowe, niezmierzone na docelowym sprzęcie; zby
 w `docker logs` jako `can't create thread` albo `fork: Resource temporarily unavailable`. Podnieś go
 bez odtwarzania kontenera: `docker update --pids-limit 2048 blocky-db`. Flagi kontenera `blocky`
 i zachowanie istniejącej instalacji opisuje sekcja „Utwardzenie kontenerów” w README.
+
+Grafana działa po **zwykłym HTTP na `0.0.0.0:3001`** — bez TLS, bez `GF_SERVER_ROOT_URL` i bez
+`secure` na ciasteczkach. Każdy host w LAN widzi panel i może zgadywać hasło, a logowanie przesyła
+dane otwartym tekstem. Dostęp spoza zaufanej sieci wymaga reverse proxy z TLS albo ograniczenia
+zaporą.
 
 ## Limit zapytań na klienta
 
@@ -103,6 +112,16 @@ oba działają niezależnie od tego ustawienia. Profiler Go (`pprof`) jest wył�
 
 Na istniejącym serwerze skrypty **nie zmieniają** powiązania API, dopóki nie podasz `--bind-api-local`
 (`install.sh` lub `migrate.sh`). Aby wrócić do dostępu z LAN: `ports.http: 4000` w aktywnej konfiguracji.
+
+Cel zadania `blocky` w `prometheus.yml` instalator renderuje z `ports.http`: przy
+`ports.http: 192.168.x.x:4000` Prometheus zbiera metryki z tego adresu, a nie ze sztywnego
+`127.0.0.1:4000`. Gdy adres zmienisz później ręcznie, `update.sh` ostrzeże o rozjazdzie — metryki
+znikają bez błędu, więc sprawdź `up{job="blocky"}`.
+
+Nie włączaj `prometheus.enableClientLabel` na instalacji, której `ports.http` jest dostępny z LAN:
+`{clientID}` z DoH podaje klient i nikt go nie uwierzytelnia, więc każdy host w sieci może tworzyć
+nowe serie metryk aż do wyczerpania pamięci i dysku Prometheusa. Na instalacji z API związanym
+z loopbackiem problem nie występuje.
 
 Niedostępna baza historii nie zatrzymuje Blocky: zapisywanie jest ponawiane w tle
 (`queryLog.creationAttempts`, `creationCooldown`).
@@ -148,11 +167,11 @@ Po naprawie zegara nowe próbki trafiają we właściwe miejsce; próbki zapisan
 zostają w przeszłości, więc w panelach mogą być przerwy za tamten okres. Zegar przed pierwszą
 zmianą sprawdzają `install.sh`, `migrate.sh --apply`, `update.sh` i `restore.sh`; tryby tylko do
 odczytu (`migrate.sh` bez `--apply`, `update.sh --check`) jedynie raportują jego stan, a
-`update-docker-engine.sh` kontroli nie wykonuje (opis: „Synchronizacja czasu” w README).
+`update-docker-engine.sh` kontroluje zegar przed `apt-get update` (opis: „Synchronizacja czasu” w README).
 Wszystkie tryby zapisu (`install.sh`, `migrate.sh --apply`, `update.sh` bez `--check`,
 `restore.sh`) doinstalowują też pakiety `dbus` i `systemd-timesyncd`, gdy na hoście ich
 brakuje, i włączają NTP na stałe — chyba że zegar pilnuje już inny demon (`chrony`, `ntp`,
-`ntpsec`), którego nie ruszają.
+`ntpsec`, `openntpd`), którego nie ruszają.
 
 ## Błędy w starszej instrukcji
 
