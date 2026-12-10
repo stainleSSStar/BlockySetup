@@ -30,6 +30,31 @@ RestrictRealtime=true
 RestrictNamespaces=true
 MemoryDenyWriteExecute=true
 LimitNPROC=64
+# Wartości do dostrajania: przy zbyt szczelnym filtrze albo zbyt małym limicie
+# usługa nie wstanie (albo nie obsłuży tylu połączeń DNS, ile potrzebuje klientów).
+# LimitNOFILE: gniazda DNS dla klientów sieci lokalnej; 65536 to wartość zapasowa.
+LimitNOFILE=65536
+# SystemCallFilter: @system-service to bezpieczna podstawa dla usługi systemowej.
+# Jawnie dokładamy grupę @resources (runtime Go używa sched_getaffinity) oraz wywołania
+# clone3 i rseq, których nie każda wersja systemd umieszcza w grupach — bez clone3 Go
+# nie tworzy wątku i Blocky nie wstanie.
+SystemCallFilter=@system-service @resources clone3 rseq
+# Sieci: DNS po UDP i TCP oraz gniazda lokalne. Wariant z cgo/netlink wymagałby
+# dopisania AF_NETLINK — wartość do tuningu.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Procesy innych użytkowników mają być niewidoczne (usługa działa jako użytkownik
+# blocky, nie jako root). Wymaga jądra 5.8+; na starszym jądrze ustawienie jest
+# ignorowane przez systemd.
+ProtectProc=invisible
+# ProtectProc= włącza MountAPIVFS=, więc /run w jednostce jest pustym tmpfs. Resolver
+# systemowy musi zostać widoczny, inaczej /etc/resolv.conf będzie wisiał na pustym
+# /run i Blocky nie rozwiąże nazw upstreamów DoH. Obie ścieżki są opcjonalne („-”),
+# a gdy resolver leży gdzie indziej, trzeba dopisać jego katalog.
+BindReadOnlyPaths=-/run/systemd/resolve -/etc/resolv.conf
+# Zegar systemowy nietykalny dla usługi (wymaga systemd 249+ i jądra 5.6+).
+ProtectClock=true
+# Pliki tworzone przez usługę (cache list blokujących) tylko dla użytkownika blocky.
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

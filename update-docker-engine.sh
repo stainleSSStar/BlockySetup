@@ -54,6 +54,26 @@ fi
     exit 1
 }
 
+# Zegar hosta musi być poprawny, zanim pójdziemy po HTTPS: po zaniku prądu zegar potrafi
+# wskazywać czas sprzed resetu, a wtedy walidacja certyfikatów wywraca całą aktualizację.
+# Kontrolę robi ten sam skrypt, którego używają install.sh, restore.sh i update.sh.
+repo=$(dirname "$(readlink -f "$0")")
+clock_helper="$repo/scripts/time-sync.sh"
+[[ -f $clock_helper ]] || { echo "Brak skryptu kontroli zegara: $clock_helper" >&2; exit 1; }
+if $check; then
+    # Podgląd nie zmienia hosta: raportujemy tylko stan zegara.
+    if ! bash "$clock_helper" --check; then
+        echo 'Zegar hosta nie jest zsynchronizowany — odświeżenie list APT po HTTPS może się nie powieść.' >&2
+        exit 1
+    fi
+else
+    # Tryb zapisu: tak jak install.sh i update.sh doinstalowują zależności zegara.
+    if ! bash "$clock_helper" --ensure-deps; then
+        echo 'Zegar hosta nie jest zsynchronizowany — aktualizacja APT po HTTPS nie powinna ruszać.' >&2
+        exit 1
+    fi
+fi
+
 apt-get -o APT::Update::Error-Mode=any update
 packages=()
 targets=()
@@ -130,11 +150,12 @@ done
 $ready || { echo "Docker nie odpowiada. Sprawdź journalctl -u docker. Kopia: $backup" >&2; exit 1; }
 
 # Restart only the four known services if they were running before the upgrade.
-for name in blocky-db blocky blocky-prometheus blocky-grafana; do
+blocky_services=(blocky-db blocky blocky-prometheus blocky-grafana)
+for name in "${blocky_services[@]}"; do
     grep -Fxq "$name" "$backup/running-before.txt" || continue
     running=$(docker inspect --format '{{.State.Running}}' "$name")
     [[ $running == true ]] || docker start "$name" >/dev/null
-    python3 - "$name" "$(dirname "$(readlink -f "$0")")/scripts" <<'PY'
+    python3 - "$name" "$repo/scripts" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[2])
 from update import ready
@@ -145,12 +166,16 @@ docker version > "$backup/docker-version-after.txt"
 dpkg-query -W -f='${Package}\t${Version}\n' "${packages[@]}" > "$backup/packages-after.txt"
 docker ps --format '{{.Names}}' > "$backup/running-after.txt"
 missing=false
-while IFS= read -r name; do
+# Kontrolujemy wyłącznie cztery usługi BlockySetup: skrypt ich nie rusza, a cudze
+# kontenery (np. uruchomione ręcznie z --restart=no) mogą zniknąć z `docker ps`
+# z przyczyn niezależnych od tej aktualizacji.
+for name in "${blocky_services[@]}"; do
+    grep -Fxq "$name" "$backup/running-before.txt" || continue
     if ! grep -Fxq "$name" "$backup/running-after.txt"; then
         echo "Kontener nie wrócił do działania: $name" >&2
         missing=true
     fi
-done < "$backup/running-before.txt"
+done
 $missing && exit 1
-echo 'Docker Engine zaktualizowany. Kontenery wcześniej uruchomione działają.'
+echo 'Docker Engine zaktualizowany. Usługi BlockySetup wcześniej uruchomione działają.'
 docker version --format 'Engine: {{.Server.Version}} | CLI: {{.Client.Version}}'

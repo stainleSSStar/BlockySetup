@@ -7,8 +7,10 @@ interrupted run and hardening the Blocky configuration). Image upgrades stay in
 `update.py`, which can be started right afterwards with `--update`.
 """
 import argparse
+import datetime
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -22,6 +24,13 @@ SERVICES = ('blocky', 'blocky-db', 'blocky-prometheus', 'blocky-grafana')
 VOLUMES = ('blocky_cache', 'blocky_db_data', 'blocky_prometheus_data', 'blocky_grafana_data')
 DATA_VOLUME = {'blocky': 'blocky_cache', 'blocky-db': 'blocky_db_data',
                'blocky-prometheus': 'blocky_prometheus_data', 'blocky-grafana': 'blocky_grafana_data'}
+# Punkt montowania wolumenu danych każdej usługi: sama nazwa wolumenu nie wystarczy, bo ten sam
+# wolumen pod inną ścieżką nie jest katalogiem danych, na którym pracuje obraz.
+DATA_TARGET = {'blocky': '/app/cache', 'blocky-db': '/var/lib/mysql',
+               'blocky-prometheus': '/prometheus', 'blocky-grafana': '/var/lib/grafana'}
+# Zrzut bezpieczeństwa przed ALTER trzymamy obok kopii z update.py, poza wzorcem znacznika
+# czasu: retention.py obejmuje go regułą `pre-migrate-*`, a restore.sh przyjmie jako `--backup`.
+BACKUP_ROOT = Path('/opt/blocky-backups')
 RETIRED = re.compile(r'^(blocky|blocky-db|blocky-prometheus|blocky-grafana)-before-(\d{8}T\d{6,18})Z$')
 BLOCKY_IMAGES = ('ghcr.io/0xerr0r/blocky', 'ghcr.io/0xERR0R/blocky', 'spx01/blocky')
 PRIVATE_MODES = (0o600, 0o400)
@@ -48,6 +57,23 @@ def load(name):
 def run(*args):
     proc = subprocess.run(['docker', *args], capture_output=True, text=True)
     return proc.returncode, proc.stdout
+
+
+def require_local_docker():
+    """Migracja zmienia lokalne /opt/blocky, więc nie może sterować zdalnym demonem.
+
+    Przy zdalnym daemonie `docker inspect` opisuje inny host, a zapis konfiguracji i uprawnień
+    dotyczy tej maszyny: plan wyglądałby na sensowny, a zmiany trafiałyby w dwa różne systemy.
+    """
+    if os.environ.get('DOCKER_HOST') or os.environ.get('DOCKER_CONTEXT'):
+        raise ValueError('Migracja obsługuje tylko lokalny Docker '
+                         '(ustawione DOCKER_HOST albo DOCKER_CONTEXT)')
+    code, output = run('context', 'show')
+    if code != 0:
+        raise ValueError('Nie udało się ustalić kontekstu Dockera; migracja wymaga lokalnego demona')
+    code, output = run('context', 'inspect', '--format', '{{.Endpoints.docker.Host}}', output.strip())
+    if code != 0 or output.strip() != 'unix:///var/run/docker.sock':
+        raise ValueError('Migracja wymaga lokalnego /var/run/docker.sock')
 
 
 def container_state(name):
@@ -164,18 +190,40 @@ def _password_matches(container):
     return actual == expected
 
 
+def _repository_of(reference):
+    """Repozytorium z referencji obrazu: `repo:tag`, `repo@sha256:…` albo `rejestr:port/repo`."""
+    reference = reference.split('@', 1)[0]
+    head, separator, tail = reference.rpartition(':')
+    return head if separator and '/' not in tail else reference
+
+
+def image_repositories(image_id):
+    """Repozytoria, z których naprawdę pochodzi obraz (tagi i digesty z `docker image inspect`)."""
+    code, output = run('image', 'inspect', image_id)
+    if code != 0:
+        return set()
+    try:
+        image = json.loads(output)[0]
+    except (ValueError, IndexError, TypeError):
+        return set()
+    references = list(image.get('RepoTags') or []) + list(image.get('RepoDigests') or [])
+    return {_repository_of(reference) for reference in references if reference}
+
+
 def known_image(container):
     """Czy kontener powstał z obrazu Blocky.
 
     `update.py` tworzy kontenery z referencją po identyfikatorze obrazu i oznacza je etykietą
     `io.blockysetup.managed`, więc sama biała lista repozytoriów odrzuciłaby kontener z naszego
-    własnego aktualizatora. Obce obrazy bez tej etykiety nadal są odrzucane — tak samo jak
-    w `update.py` i `check-containers.py`.
+    własnego aktualizatora. Etykieta sama w sobie nie wystarcza — obraz z obcego repozytorium
+    z tą etykietą też by przeszedł — więc sprawdzamy, skąd obraz naprawdę pochodzi.
     """
     config = container.get('Config') or {}
     if (config.get('Image') or '').startswith(BLOCKY_IMAGES):
         return True
-    return (config.get('Labels') or {}).get('io.blockysetup.managed') == 'true'
+    if (config.get('Labels') or {}).get('io.blockysetup.managed') != 'true':
+        return False
+    return bool(image_repositories(container.get('Image')) & set(BLOCKY_IMAGES))
 
 
 def pprof_disabled(value):
@@ -202,7 +250,9 @@ def blocking_issues(state, recover_data=False):
             # byłby nietrwały, a na starszym obrazie wręcz niedostępny.
             issues.append('blocky: brak wolumenu blocky_cache w /app/cache')
     db = state['containers']['blocky-db']
-    if db is not None and not any(m.get('Name') == 'blocky_db_data' for m in db['Mounts']):
+    if db is not None and not any(m.get('Name') == 'blocky_db_data'
+                                  and m.get('Destination') == DATA_TARGET['blocky-db']
+                                  for m in db['Mounts']):
         issues.append('blocky-db: nieoczekiwany wolumen danych')
     if state['volumes']['blocky_db_data'] and db is None:
         retired = [name for name in state['retired'] if name.startswith('blocky-db-before-')]
@@ -245,6 +295,16 @@ def plan(state, bind_api_local=False, recover_data=False):
         steps.append(('harden-permissions',
                       f'ogranicz dostęp do {BASE} do roota (0700; teraz {base_mode:04o})',
                       _harden_permissions()))
+    config_mode = state['files'][str(BASE / 'config.yml')]
+    config_mode_target = load('configure').CONFIG_MODE
+    if config_mode is not None and config_mode != config_mode_target:
+        # Blocky w kontenerze działa jako UID 100: config.yml z trybem 0600 jest dla niego
+        # nieczytelny i kontener nie wstaje. Katalog nadrzędny zamyka `harden-permissions`,
+        # więc 0644 nie wystawia hasła z DSN innym lokalnym użytkownikom.
+        steps.append(('normalize-config-mode',
+                      f'ustaw tryb {BASE / "config.yml"} na {config_mode_target:04o} '
+                      f'(teraz {config_mode:04o}; UID 100 w kontenerze musi go odczytać)',
+                      _normalize_config_mode(config_mode_target)))
     live = {name for name in SERVICES if state['containers'][name] is not None}
     for name in SERVICES:
         container = state['containers'][name]
@@ -302,7 +362,9 @@ def _recover(retired, name):
         container = container_state(retired)
         if container is None:
             raise ValueError(f'{retired}: kontener zniknął; nic nie zmieniono')
-        if not any(mount.get('Name') == DATA_VOLUME[name] for mount in container['Mounts']):
+        if not any(mount.get('Name') == DATA_VOLUME[name]
+                   and mount.get('Destination') == DATA_TARGET[name]
+                   for mount in container['Mounts']):
             raise ValueError(f'{retired}: nieoczekiwany wolumen danych; nie odtwarzam')
         if name == 'blocky-db' and not _password_matches(container):
             raise ValueError(f'{retired}: hasło bazy różni się od mariadb.env; nie odtwarzam')
@@ -311,10 +373,15 @@ def _recover(retired, name):
             # Archiwalne kontenery mają --restart=no; odtworzone musi wstać po zaniku prądu.
             subprocess.run(['docker', 'update', '--restart=unless-stopped', name], check=True)
             subprocess.run(['docker', 'start', name], check=True)
-        except subprocess.CalledProcessError:
+        except BaseException:
             # Zostawiamy stan jak zastany, żeby kolejne uruchomienie znów zaplanowało odzysk.
+            # Archiwalny kontener musi wrócić z --restart=no: z `unless-stopped` wstałby sam po
+            # restarcie hosta, zanim operator rozstrzygnie, co zrobić z odzyskiem.
+            subprocess.run(['docker', 'update', '--restart=no', name], check=False)
             subprocess.run(['docker', 'rename', name, retired], check=False)
             raise
+        # Start bez błędu nie znaczy zdrowa usługa: ten sam test gotowości co w `_start`.
+        load('update').ready(name)
     return action
 
 
@@ -324,6 +391,18 @@ def _start(name):
         subprocess.run(['docker', 'update', '--restart=unless-stopped', name], check=True)
         subprocess.run(['docker', 'start', name], check=True)
         load('update').ready(name)
+    return action
+
+
+def _normalize_config_mode(target):
+    def action():
+        path = BASE / 'config.yml'
+        mode = path.stat().st_mode & 0o777
+        if mode == target:
+            print(f'  {path}: tryb bez zmian ({mode:04o})')
+            return
+        path.chmod(target)
+        print(f'  {path}: {mode:04o} -> {target:04o}')
     return action
 
 
@@ -340,10 +419,33 @@ def _harden_permissions():
     return action
 
 
+def db_password_works(password):
+    """Sprawdź hasło z mariadb.env względem żywej bazy.
+
+    Hasło podajemy przez stdin: w argv procesu `docker` byłoby widoczne dla innych lokalnych
+    użytkowników, a w shellu wymagałoby cytowania znaków specjalnych.
+    """
+    script = ('read -r MYSQL_PWD && export MYSQL_PWD && '
+              'exec mariadb --user=blocky --database=blocky -N -B -e "SELECT 1"')
+    proc = subprocess.run(['docker', 'exec', '-i', 'blocky-db', 'sh', '-c', script],
+                          input=password + '\n', capture_output=True, text=True)
+    return proc.returncode == 0
+
+
 def _harden(version, bind_api_local=False):
     def action():
         configure = load('configure')
         password = configure.validated_password(MONITORING / 'mariadb.env')
+        db = container_state('blocky-db')
+        if db is not None and db.get('State', {}).get('Running'):
+            # DSN w config.yml niesie hasło z mariadb.env: błędne hasło przeszłoby migrację
+            # jako „udaną”, a historia DNS po cichu przestałaby działać.
+            if not db_password_works(password):
+                raise ValueError('Hasło z mariadb.env nie działa w działającej bazie; nie przepisuję '
+                                 'DSN w config.yml (historia DNS przestałaby działać po cichu)')
+        else:
+            print('  ostrzeżenie: brak działającej bazy — hasła z mariadb.env nie da się zweryfikować',
+                  file=sys.stderr)
         backup = configure.configure(BASE / 'config.yml', password, version, bind_api_local)
         print(f'  kopia konfiguracji: {backup}' if backup else '  konfiguracja bez zmian')
         blocky = container_state('blocky')
@@ -356,16 +458,45 @@ def _harden(version, bind_api_local=False):
                             image, 'validate', '--config', '/app/config.yml'], check=True)
             subprocess.run(['docker', 'restart', 'blocky'], check=True)
             load('update').ready('blocky')
-        except Exception:
+        except BaseException:
             if backup is not None:
-                # Zapis w miejscu: kontener montuje ten plik po inode.
-                (BASE / 'config.yml').write_text(backup.read_text())
-                subprocess.run(['docker', 'restart', 'blocky'], check=False)
-                # Treść wróciła do config.yml; kopia z hasłem bazy nie jest już potrzebna.
-                backup.unlink(missing_ok=True)
-                print('  przywrócono poprzednią konfigurację Blocky', file=sys.stderr)
+                # Zapis w miejscu: kontener montuje ten plik po inode. `write_in_place` dokłada
+                # fsync i kontrolę odczytu, więc przerwany powrót nie zostawi uciętej konfiguracji.
+                try:
+                    configure.write_in_place(BASE / 'config.yml', backup.read_text())
+                    subprocess.run(['docker', 'restart', 'blocky'], check=False)
+                    # Treść wróciła do config.yml; kopia z hasłem bazy nie jest już potrzebna.
+                    backup.unlink(missing_ok=True)
+                    print('  przywrócono poprzednią konfigurację Blocky', file=sys.stderr)
+                except BaseException as error:  # noqa: BLE001 - kopia musi zostać dla operatora
+                    print(f'  nie udało się przywrócić konfiguracji ({type(error).__name__}); '
+                          f'kopia: {backup}', file=sys.stderr)
             raise
     return action
+
+
+def _safety_dump():
+    """Zrzut bazy przed ALTER: wzorzec z restore.sh (znacznik zakresu + kontrola końca zrzutu).
+
+    ALTER przebudowuje tabelę i blokuje zapisy; bez kopii nie ma jak wrócić, gdyby zabrakło
+    miejsca albo baza padła w połowie. Katalog dostaje nazwę `pre-migrate-…`, żeby retention.py
+    traktował go jak zrzut bezpieczeństwa, a restore.sh przyjął jako `--backup`.
+    """
+    update = load('update')
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
+    os.chmod(BACKUP_ROOT, 0o700)
+    directory = BACKUP_ROOT / f'pre-migrate-{stamp}'
+    directory.mkdir(mode=0o700)
+    dump = directory / 'mariadb.sql'
+    # Znacznik zakresu piszemy przed zrzutem: przerwany zrzut zostawi katalog, który sam
+    # restore.sh rozpozna jako niekompletną kopię i odmówi użycia go do odtworzenia.
+    (directory / 'mariadb.sql.scope').write_text('incomplete\n')
+    with dump.open('wb') as output:
+        scope = update.dump_database(output)
+    update.verify_dump(dump)
+    (directory / 'mariadb.sql.scope').write_text(f'{scope}\n')
+    return dump
 
 
 def _widen_log_entries_id():
@@ -378,12 +509,15 @@ def _widen_log_entries_id():
             return
         if current != 'int':
             raise ValueError(f'log_entries.id ma nieoczekiwany typ {current}; nie zmieniam')
+        dump = _safety_dump()
+        print(f'  zrzut bezpieczeństwa przed ALTER: {dump}')
         code, _ = db_query(WIDEN_ID_SQL)
         if code != 0:
             raise ValueError('ALTER TABLE log_entries MODIFY id BIGINT nie powiódł się; '
-                             'sprawdź docker logs blocky-db')
+                             f'sprawdź docker logs blocky-db. Zrzut sprzed zmiany: {dump}')
         if log_entries_id_type() != 'bigint':
-            raise ValueError('log_entries.id nadal nie jest BIGINT po ALTER TABLE; sprawdź bazę')
+            raise ValueError('log_entries.id nadal nie jest BIGINT po ALTER TABLE; sprawdź bazę. '
+                             f'Zrzut sprzed zmiany: {dump}')
         print('  log_entries.id: int -> bigint')
     return action
 
@@ -400,6 +534,8 @@ def report(state, steps, issues):
     print(f'  wolumeny: {", ".join(name for name, exists in state["volumes"].items() if exists) or "brak"}')
     base_mode = state.get('base_mode')
     print(f'  katalog {BASE}: {base_mode:04o}' if base_mode is not None else f'  katalog {BASE}: brak')
+    config_mode = state['files'][str(BASE / 'config.yml')]
+    print(f'  config.yml: {config_mode:04o}' if config_mode is not None else '  config.yml: brak')
     print(f'  zachowane kontenery: {", ".join(state["retired"]) or "brak"}')
     if state['config']:
         config = state['config']
@@ -449,6 +585,9 @@ def main():
         if lock is None:
             raise ValueError('Inna aktualizacja BlockySetup już działa; nic nie zmieniono')
     try:
+        # Zdalny demon sprawdzamy przed kontrolą zegara: `--ensure-deps` potrafi doinstalować
+        # pakiety, a hosta nie wolno zmieniać, jeśli w ogóle nie sterujemy tą maszyną.
+        require_local_docker()
         # Tryb podglądu niczego nie zmienia, więc zegar tylko raportujemy; przed --apply musi być
         # zsynchronizowany, bo błędny czas psuje DoH, pobieranie list i wykresy Grafany.
         # `--apply` doinstalowuje też pakiety zegara (dbus, systemd-timesyncd), których minimalna

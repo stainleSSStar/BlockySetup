@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 import socket
 import struct
+import tempfile
 import threading
 import unittest
 
@@ -102,6 +103,38 @@ class DnsProbeTests(unittest.TestCase):
 
     def test_usage_error(self):
         self.assertEqual(dnsprobe.main(['a', 'b']), 2)
+
+
+class ListenerTests(unittest.TestCase):
+    """listener_from_config: adres z ports.* zamiast sztywnego loopbacku."""
+
+    def config(self, text):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / 'config.yml'
+        path.write_text(text)
+        return path
+
+    def test_lan_address_is_used(self):
+        path = self.config('ports:\n  dns: 192.168.1.5:53\n')
+        self.assertEqual(dnsprobe.listener_from_config(path), ('192.168.1.5', 53))
+
+    def test_all_interfaces_fall_back_to_loopback(self):
+        path = self.config('ports:\n  dns: 0.0.0.0:53\n')
+        self.assertEqual(dnsprobe.listener_from_config(path), ('127.0.0.1', 53))
+
+    def test_other_entry_and_default(self):
+        path = self.config('ports:\n  http: 192.168.1.5:4000\n')
+        self.assertEqual(
+            dnsprobe.listener_from_config(path, key='http', default=('127.0.0.1', 4000)),
+            ('192.168.1.5', 4000))
+
+    def test_missing_file_uses_the_default(self):
+        missing = Path('/nie-ma-mnie.yml')
+        self.assertEqual(dnsprobe.listener_from_config(missing), ('127.0.0.1', 53))
+        self.assertEqual(
+            dnsprobe.listener_from_config(missing, key='http', default=('127.0.0.1', 4000)),
+            ('127.0.0.1', 4000))
 
 
 if __name__ == '__main__':

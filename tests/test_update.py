@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -385,12 +386,15 @@ class UpdateTests(unittest.TestCase):
                  releases=None, expect_failure=False, rename_failure=False, policy_failure=False,
                  rollback_failure=False, return_scope=False,
                  dns=(True, 'example.com: 1 rekord(ów) w odpowiedzi'), dns_after=None, pprof_backup=None,
-                 create_failure_for=None, dump_content=None):
+                 create_failure_for=None, dump_content=None, restore_config_failure=False,
+                 cp_failure_for=None, return_markers=False):
         calls = []
         containers = {name: container(name) for name in u.SERVICES}
         failed = set()
         self.last_error = None
         self.restored = []
+        events = []
+        self.events = events
         # Pierwsze wywołanie to stan przed wymianą, drugie po niej, kolejne po ewentualnym powrocie.
         dns_results = [dns, dns_after or dns]
 
@@ -399,6 +403,8 @@ class UpdateTests(unittest.TestCase):
 
         def fake_restore_config(backup, *args, **kwargs):
             self.restored.append(backup)
+            if restore_config_failure:
+                raise OSError('restore failed')
 
         def fake_create(name, payload, api):
             if create_failure or create_failure_for == name:
@@ -423,6 +429,8 @@ class UpdateTests(unittest.TestCase):
                 if backup_failure:
                     raise subprocess.CalledProcessError(1, args)
                 kwargs['stdout'].write(REAL_DUMP if dump_content is None else dump_content)
+            if cp_failure_for and args[0] == 'cp' and args[2].startswith(cp_failure_for + ':'):
+                raise subprocess.CalledProcessError(1, args)
             # Zmiana nazwy w przód (`name` -> `name-before-STAMP`) i powrót (`name-before-STAMP` -> `name`).
             if rename_failure and args[0] == 'rename' and args[2].startswith(args[1] + '-before-'):
                 raise subprocess.CalledProcessError(1, args)
@@ -444,6 +452,10 @@ class UpdateTests(unittest.TestCase):
             repo = url.split('/')[-3]
             return {'tag_name': tags[repo], 'prerelease': False, 'draft': False}
 
+        def fake_harden_pprof(*args, **kwargs):
+            events.append('harden')
+            return pprof_backup
+
         with tempfile.TemporaryDirectory() as directory:
             real_path = Path
 
@@ -452,28 +464,32 @@ class UpdateTests(unittest.TestCase):
 
             with patch.object(u, 'inspect', side_effect=fake_inspect), patch.object(u, 'docker', side_effect=fake_docker), \
                  patch.object(u, 'database_tag', return_value='11.4.13'), patch.object(u, 'get_json', side_effect=fake_json), \
-                 patch.object(u, 'Path', side_effect=fake_path), patch.object(u.shutil, 'copytree'), patch.object(u.shutil, 'copy2'), \
+                 patch.object(u, 'Path', side_effect=fake_path), patch.object(u.shutil, 'copytree', side_effect=lambda *a, **k: events.append('copytree')), \
+                 patch.object(u.shutil, 'copy2'), \
                  patch.object(u, 'require_free_space'), patch.object(u, 'prune_history'), \
                  patch.object(u, 'create_container', side_effect=fake_create), \
                  patch.object(u, 'ready', side_effect=fake_ready), \
                  patch.object(u, 'dns_status', side_effect=fake_dns_status), \
-                 patch.object(u, 'harden_pprof', return_value=pprof_backup), \
+                 patch.object(u, 'harden_pprof', side_effect=fake_harden_pprof), \
                  patch.object(u, 'restore_config', side_effect=fake_restore_config):
                 args = types.SimpleNamespace(check=False, allow_major=allow_major)
                 if (backup_failure or validate_failure or create_failure or create_failure_for
                         or ready_failure or ready_failure_for or expect_failure or rename_failure
-                        or policy_failure or rollback_failure):
+                        or policy_failure or rollback_failure or cp_failure_for
+                        or restore_config_failure):
                     with self.assertRaises((subprocess.CalledProcessError, RuntimeError, ValueError)) as caught:
                         u.run_update(args)
                     self.last_error = caught.exception
                 else:
                     u.run_update(args)
             # Katalog tymczasowy ginie przy wyjściu z bloku, więc znacznik czytamy od razu.
-            scope_value = None
-            if return_scope:
-                backup_path = next((path for path in Path(directory).iterdir() if path.is_dir()), None)
-                if backup_path is not None:
-                    scope_value = (backup_path / 'mariadb.sql.scope').read_text().strip()
+            markers = {}
+            backup_path = next((path for path in Path(directory).iterdir() if path.is_dir()), None)
+            if backup_path is not None:
+                markers = {item.name: item.read_text().strip() for item in backup_path.glob('*.scope')}
+            scope_value = markers.get('mariadb.sql.scope')
+        if return_markers:
+            return calls, markers
         return (calls, scope_value) if return_scope else calls
 
     def test_create_failure_restores_previous_container(self):
@@ -694,7 +710,7 @@ class UpdateTests(unittest.TestCase):
         with patch.object(u, 'docker', side_effect=fake_docker), \
                 patch.object(u, 'has_root_password', return_value=False), \
                 patch.object(u.sys, 'stderr'):
-            self.assertEqual(u.dump_database(io.BytesIO()), 'blocky-only')
+            self.assertEqual(u.dump_database(io.BytesIO()), u.SCOPE_OWNER)
         dump = next(call for call in commands if 'mariadb-dump' in call[-1])
         self.assertIn('-u blocky', dump[-1])
         self.assertNotIn('--databases', dump[-1])
@@ -702,10 +718,235 @@ class UpdateTests(unittest.TestCase):
         commands.clear()
         with patch.object(u, 'docker', side_effect=fake_docker), \
                 patch.object(u, 'has_root_password', return_value=True):
-            self.assertEqual(u.dump_database(io.BytesIO()), 'blocky-only')
+            self.assertEqual(u.dump_database(io.BytesIO()), u.SCOPE_ROOT)
         dump = next(call for call in commands if 'mariadb-dump' in call[-1])
         self.assertIn('--databases blocky', dump[-1])
         self.assertNotIn('--all-databases', dump[-1])
+
+    def test_root_dump_failure_falls_back_to_the_owner_and_rewinds_the_file(self):
+        commands = []
+        output = io.BytesIO()
+
+        def fake_docker(*args, **kwargs):
+            commands.append(args)
+            if '-u root' in args[-1]:
+                # Zrzut przez root zapisuje część danych i dopiero potem pada (złe hasło w wolumenie).
+                kwargs['stdout'].write(b'-- MariaDB dump\npartial\n')
+                raise subprocess.CalledProcessError(1, args)
+            kwargs['stdout'].write(REAL_DUMP)
+            return types.SimpleNamespace(stdout='')
+
+        with patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u, 'has_root_password', return_value=True), \
+                patch.object(u.sys, 'stderr'):
+            self.assertEqual(u.dump_database(output), u.SCOPE_OWNER)
+        self.assertEqual([('-u root' in call[-1]) for call in commands if 'mariadb-dump' in call[-1]],
+                         [True, False])
+        # Częściowy zrzut root musi zniknąć: w pliku zostaje wyłącznie zrzut właściciela.
+        self.assertEqual(output.getvalue(), REAL_DUMP)
+
+    def test_backup_of_the_configuration_precedes_hardening(self):
+        self.simulate(pprof_backup=Path('/opt/blocky/config.yml.backup-1'))
+        self.assertLess(self.events.index('copytree'), self.events.index('harden'))
+
+    def test_config_is_restored_when_the_dump_fails_before_any_service_stops(self):
+        backup = Path('/opt/blocky/config.yml.backup-1')
+        calls = self.simulate(backup_failure=True, pprof_backup=backup)
+        self.assertEqual(self.restored, [backup])
+        self.assertFalse(any(c[0] in ('stop', 'rename', 'start') for c in calls))
+
+    def test_config_is_restored_when_the_database_fails_before_blocky_is_replaced(self):
+        backup = Path('/opt/blocky/config.yml.backup-1')
+        self.simulate(ready_failure_for='blocky-db', pprof_backup=backup)
+        self.assertEqual(self.restored, [backup])
+
+    def test_config_stays_hardened_when_a_later_service_fails(self):
+        # Nowy Blocky już działa na utwardzonej konfiguracji: powrót do starej byłby regresją.
+        backup = Path('/opt/blocky/config.yml.backup-1')
+        self.simulate(ready_failure_for='blocky-grafana', pprof_backup=backup)
+        self.assertEqual(self.restored, [])
+
+    def test_failed_config_restore_does_not_stop_container_recovery(self):
+        backup = Path('/opt/blocky/config.yml.backup-1')
+        with patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+            calls = self.simulate(create_failure=True, pprof_backup=backup, restore_config_failure=True)
+        self.assertEqual(self.restored, [backup])
+        self.assertIn(('start', 'blocky-db'), calls)
+        renames = [c for c in calls if c[0] == 'rename']
+        self.assertEqual(renames[-1][-1], 'blocky-db')
+        self.assertIn('Nie udało się przywrócić konfiguracji', stderr.getvalue())
+
+    def test_data_copies_get_a_completeness_marker(self):
+        _, markers = self.simulate(return_markers=True)
+        self.assertEqual(markers.get('blocky-db-data.scope'), 'complete')
+        self.assertEqual(markers.get('blocky-grafana-data.scope'), 'complete')
+
+    def test_interrupted_data_copy_leaves_an_incomplete_marker_and_restarts_the_service(self):
+        calls, markers = self.simulate(cp_failure_for='blocky-grafana', return_markers=True)
+        self.assertEqual(markers.get('blocky-db-data.scope'), 'complete')
+        self.assertEqual(markers.get('blocky-grafana-data.scope'), 'incomplete')
+        self.assertIn(('start', 'blocky-grafana'), calls)
+
+    def test_retention_below_one_is_refused(self):
+        for flag, value in (('keep_backups', 0), ('keep_containers', -1)):
+            with self.assertRaises(ValueError):
+                u.validate_retention(types.SimpleNamespace(**{flag: value}))
+        u.validate_retention(types.SimpleNamespace())
+
+    def test_main_refuses_zero_retention_before_touching_the_host(self):
+        calls = []
+
+        def fake_docker(*args, **kwargs):
+            calls.append(args)
+            return types.SimpleNamespace(stdout='')
+
+        with patch.object(u.os, 'geteuid', return_value=0), \
+                patch.object(u, 'check_clock') as clock, \
+                patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u, 'open', mock_open()), \
+                patch.object(u.fcntl, 'flock'), \
+                patch.object(u.sys, 'argv', ['update.py', '--keep-backups', '0']):
+            with self.assertRaises(ValueError):
+                u.main()
+        clock.assert_not_called()
+        self.assertEqual(calls, [])
+
+    def test_lock_precedes_the_clock_check_and_reports_a_running_update(self):
+        order = []
+
+        def fake_docker(*args, **kwargs):
+            if args[:2] == ('context', 'show'):
+                return types.SimpleNamespace(stdout='default')
+            if args[:2] == ('context', 'inspect'):
+                return types.SimpleNamespace(stdout='unix:///var/run/docker.sock')
+            return types.SimpleNamespace(stdout='')
+
+        umask = os.umask(0)
+        try:
+            with patch.object(u.os, 'geteuid', return_value=0), \
+                    patch.object(u, 'check_clock', side_effect=lambda **kwargs: order.append('clock')), \
+                    patch.object(u, 'docker', side_effect=fake_docker), \
+                    patch.object(u, 'run_update', side_effect=lambda args: order.append('update')), \
+                    patch.object(u, 'open', mock_open()), \
+                    patch.object(u.fcntl, 'flock', side_effect=lambda *a, **k: order.append('flock')), \
+                    patch.object(u.sys, 'argv', ['update.py', '--check']):
+                u.main()
+            self.assertEqual(order, ['flock', 'clock', 'update'])
+
+            with patch.object(u.os, 'geteuid', return_value=0), \
+                    patch.object(u, 'check_clock') as clock, \
+                    patch.object(u, 'docker', side_effect=fake_docker), \
+                    patch.object(u, 'run_update') as run, \
+                    patch.object(u, 'open', mock_open()), \
+                    patch.object(u.fcntl, 'flock', side_effect=BlockingIOError()), \
+                    patch.object(u.sys, 'argv', ['update.py']):
+                with self.assertRaises(ValueError) as caught:
+                    u.main()
+            self.assertIn('Inna operacja BlockySetup', str(caught.exception))
+            clock.assert_not_called()
+            run.assert_not_called()
+        finally:
+            os.umask(umask)
+
+    def test_monitoring_drift_reports_missing_changed_and_stale_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo_root = Path(directory) / 'repo'
+            repo = repo_root / 'monitoring'
+            live = Path(directory) / 'live'
+            for root in (repo, live):
+                (root / 'grafana/provisioning/datasources').mkdir(parents=True)
+                (root / 'grafana/dashboards').mkdir(parents=True)
+                (root / 'prometheus.yml').write_text('scrape_configs: []\n')
+                (root / 'grafana/provisioning/datasources/blocky.yml').write_text('apiVersion: 1\n')
+                (root / 'grafana/dashboards/history.json').write_text('{"title": "history"}\n')
+            # Plik generowany na hoście (hasło): nie należy do porównania z repo.
+            (live / 'mariadb.env').write_text('MARIADB_PASSWORD=sekret\n')
+            self.assertEqual(u.monitoring_drift(repo_root, live), [])
+
+            (live / 'prometheus.yml').write_text('scrape_configs: [stare]\n')
+            (live / 'grafana/dashboards/history.json').unlink()
+            (live / 'grafana/dashboards/old.json').write_text('{"title": "old"}\n')
+            self.assertEqual(u.monitoring_drift(repo_root, live),
+                             ['prometheus.yml',
+                              'grafana/dashboards/history.json (brak w /opt/blocky/monitoring)',
+                              'grafana/dashboards/old.json (nie ma już w repo)'])
+            # Brak katalogu na hoście: nie ma czego porównywać.
+            self.assertEqual(u.monitoring_drift(repo_root, Path(directory) / 'nie-ma-mnie'), [])
+
+    def test_rendered_prometheus_target_is_not_monitoring_drift(self):
+        template = (
+            'global:\n  scrape_interval: 15s\n\n'
+            'scrape_configs:\n'
+            '  - job_name: blocky\n'
+            '    static_configs:\n'
+            "      - targets: ['127.0.0.1:4000']\n"
+            '  - job_name: prometheus\n'
+            '    static_configs:\n'
+            "      - targets: ['127.0.0.1:9090']\n")
+        with tempfile.TemporaryDirectory() as directory:
+            repo_root = Path(directory) / 'repo'
+            live = Path(directory) / 'live'
+            for root in (repo_root / 'monitoring', live):
+                root.mkdir(parents=True)
+                (root / 'prometheus.yml').write_text(template)
+            # Instalator wyrenderował cel z ports.http: to nie jest dryf plików monitoringu.
+            (live / 'prometheus.yml').write_text(template.replace('127.0.0.1:4000', '192.168.1.5:4000'))
+            self.assertEqual(u.monitoring_drift(repo_root, live), [])
+            # Inna zmiana w tym samym pliku nadal jest dryfem.
+            (live / 'prometheus.yml').write_text(
+                template.replace('127.0.0.1:4000', '192.168.1.5:4000').replace('15s', '30s'))
+            self.assertEqual(u.monitoring_drift(repo_root, live), ['prometheus.yml'])
+
+    def test_stale_prometheus_target_is_reported(self):
+        template = ("scrape_configs:\n  - job_name: blocky\n    static_configs:\n"
+                    "      - targets: ['127.0.0.1:4000']\n")
+        with tempfile.TemporaryDirectory() as directory:
+            live = Path(directory) / 'live'
+            live.mkdir()
+            (live / 'prometheus.yml').write_text(template)
+            config = Path(directory) / 'config.yml'
+            config.write_text('ports:\n  dns: 53\n  http: 192.168.1.5:4000\n')
+            with patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+                u.warn_prometheus_target(target=live, config_path=config)
+            self.assertIn('192.168.1.5:4000', stderr.getvalue())
+            self.assertIn('install.sh --monitoring-only', stderr.getvalue())
+            (live / 'prometheus.yml').write_text(template.replace('127.0.0.1:4000', '192.168.1.5:4000'))
+            with patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+                u.warn_prometheus_target(target=live, config_path=config)
+            self.assertEqual(stderr.getvalue(), '')
+
+    def test_restore_config_keeps_the_inode_and_the_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.yml'
+            path.write_text('pprof:\n  enable: false\n')
+            backup = Path(directory) / 'config.yml.backup-1'
+            backup.write_text('oryginalna: true\n')
+            inode = path.stat().st_ino
+            with patch.object(u.sys, 'stderr', io.StringIO()):
+                u.restore_config(backup, config_path=path)
+            self.assertEqual(path.read_text(), 'oryginalna: true\n')
+            # Kontener montuje config.yml po inode: podmiana pliku zerwałaby montowanie.
+            self.assertEqual(path.stat().st_ino, inode)
+
+    def test_prune_history_limits_config_backups_and_safety_directories(self):
+        calls = []
+
+        def record(entry):
+            def inner(*args):
+                calls.append((entry,) + args)
+                return []
+            return inner
+
+        fake = types.SimpleNamespace(
+            CONFIG_BACKUP='config-pattern', SAFETY_DIR='safety-pattern',
+            prune_directories=record('dirs'), prune_containers=record('containers'),
+            prune_named=record('named'))
+        with patch.dict(sys.modules, {'retention': fake}), \
+                patch.object(u.sys, 'stdout', io.StringIO()):
+            u.prune_history(types.SimpleNamespace())
+        self.assertEqual(calls, [('dirs', '/opt/blocky-backups', 5), ('containers', 3),
+                                 ('named', Path('/opt/blocky'), 'config-pattern', 5),
+                                 ('named', '/opt/blocky-backups', 'safety-pattern', 3)])
 
     def test_unchanged_images_skip_backups_and_restarts(self):
         calls = self.simulate(unchanged=True)

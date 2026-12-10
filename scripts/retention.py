@@ -4,7 +4,7 @@
 Backups live on the same disk as the data they protect, so an unbounded history
 eventually fills the filesystem — which is exactly the kind of failure that stops
 everything after a power cut. Only entries created by BlockySetup are touched:
-timestamped backup directories and stopped `NAZWA-before-DATA` containers.
+timestamped backup directories, stopped `NAZWA-before-DATA` containers, and — on request — the `config.yml.backup-*` copies and `pre-restore-*` safety dumps that never match `STAMP`.
 """
 import argparse
 import fcntl
@@ -22,6 +22,10 @@ STAMP_KEY = re.compile(r"^(\d{8})T(\d{6})(\d{0,12})Z?$")
 RETIRED = re.compile(r"^(blocky|blocky-db|blocky-prometheus|blocky-grafana)-before-(\d{8}T\d{6,18}Z)$")
 # Ta sama blokada, którą trzyma update.py: sprzątanie nie może kasować kopii w trakcie zapisu.
 LOCK_PATH = "/run/blockysetup-update.lock"
+# Kopie konfiguracji i katalogi bezpieczeństwa nie mają wzorca STAMP, więc `prune_directories`
+# ich nie widzi: rosły bez końca. Sortujemy je po znaczniku z nazwy.
+CONFIG_BACKUP = re.compile(r"^config\.yml\.backup-(\d{8}T\d{6,18}Z)$")
+SAFETY_DIR = re.compile(r"^pre-(?:restore|migrate)-(\d{8}T\d{6,18}Z)$")
 
 
 def stamp_key(stamp):
@@ -83,13 +87,51 @@ def list_retired():
     return grouped
 
 
+def prune_named(root, pattern, keep, dry_run=False):
+    """Usuń wszystkie poza `keep` najnowszymi wpisami `root`, których nazwa pasuje do wzorca.
+
+    Obejmuje pliki `config.yml.backup-*` (zawierają DSN z hasłem bazy) oraz katalogi
+    `pre-restore-*` i `pre-migrate-*` ze zrzutem bezpieczeństwa. Bez tej reguły rosły
+    w nieskończoność.
+    """
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    entries = []
+    for path in root.iterdir():
+        match = pattern.match(path.name)
+        if match and not path.is_symlink():
+            entries.append((stamp_key(match.group(1)), path))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    removed = []
+    for _, path in entries[keep:]:
+        if not dry_run:
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        removed.append(str(path))
+    return removed
+
+
 def prune_containers(keep, dry_run=False):
-    """Remove all but the `keep` newest stopped retired containers of each service."""
+    """Remove all but the `keep` newest stopped retired containers of each service.
+
+    Kontener może zostać uruchomiony między listowaniem a usunięciem; `docker rm` bez `-f` słusznie
+    wtedy odmawia, ale błąd nie może przerywać całego sprzątania — pomijamy tylko ten wpis.
+    """
     removed = []
     for service, entries in sorted(list_retired().items()):
         for _, name in sorted(entries, key=lambda item: stamp_key(item[0]), reverse=True)[keep:]:
-            if not dry_run:
+            if dry_run:
+                removed.append(name)
+                continue
+            try:
                 subprocess.run(["docker", "rm", name], check=True, capture_output=True, text=True)
+            except subprocess.CalledProcessError:
+                print(f"Nie usunięto kontenera {name} (prawdopodobnie został uruchomiony).",
+                      file=sys.stderr)
+                continue
             removed.append(name)
     return removed
 
@@ -102,9 +144,15 @@ def main():
     parser.add_argument("--containers", action="store_true",
                         help="Usuń stare zatrzymane kontenery NAZWA-before-DATA")
     parser.add_argument("--keep-containers", type=int, default=3)
+    parser.add_argument("--config-backups", type=Path,
+                        help="Katalog z kopiami config.yml.backup-* (np. /opt/blocky)")
+    parser.add_argument("--keep-config-backups", type=int, default=5)
+    parser.add_argument("--safety-dirs", type=Path,
+                        help="Katalog z katalogami pre-restore-* i pre-migrate-* (np. /opt/blocky-backups)")
+    parser.add_argument("--keep-safety", type=int, default=3)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    if args.keep_backups < 1 or args.keep_containers < 1:
+    if min(args.keep_backups, args.keep_containers, args.keep_config_backups, args.keep_safety) < 1:
         raise ValueError("Liczba zachowywanych kopii musi być dodatnia")
     lock = None
     if not args.dry_run:
@@ -121,6 +169,12 @@ def main():
             report["backups"][str(root)] = prune_directories(root, args.keep_backups, args.dry_run)
         if args.containers:
             report["containers"] = prune_containers(args.keep_containers, args.dry_run)
+        if args.config_backups is not None:
+            report["config_backups"] = prune_named(args.config_backups, CONFIG_BACKUP,
+                                                   args.keep_config_backups, args.dry_run)
+        if args.safety_dirs is not None:
+            report["safety_dirs"] = prune_named(args.safety_dirs, SAFETY_DIR,
+                                                args.keep_safety, args.dry_run)
     finally:
         if lock is not None:
             lock.close()

@@ -9,3 +9,18 @@ Type=oneshot
 EnvironmentFile=-/etc/blockysetup/repo.env
 # $$ przekazuje powłoce literał $, więc ${...:-...} rozwija /bin/sh, a nie systemd.
 ExecStart=/bin/sh -c 'exec "$${BLOCKYSETUP_REPO:-/root/BlockySetup}/update.sh" --check'
+# Wiszące pobieranie wydań z GitHuba albo odpowiedź demona Dockera nie mogą trzymać
+# jednostki w nieskończoność.
+TimeoutStartSec=300
+# Tryb --check nic nie zmienia poza blokadą w /run, więc /run zostaje zapisywalny
+# mimo ProtectSystem=strict; reszta systemu plików jest tylko do odczytu.
+ProtectSystem=strict
+ReadWritePaths=/run
+PrivateTmp=true
+NoNewPrivileges=true
+# Skrypt nie potrzebuje dodatkowych uprawnień: /run i gniazdo Dockera należą do roota.
+CapabilityBoundingSet=
+# Katalog repozytorium wskazany w /etc/blockysetup/repo.env bywa w /root, a konfiguracja
+# Dockera (kontekst) leży w /root/.docker — dlatego ProtectHome=false: katalog domowy
+# pozostaje dostępny (tylko do odczytu przez ProtectSystem=strict), a nie „niewidoczny".
+ProtectHome=false

@@ -33,6 +33,11 @@ QUERY_LOG_DEFAULTS = {
 # MariaDB na pustym wolumenie wymaga jednej z tych opcji; na zainicjowanym wolumenie są ignorowane.
 ROOT_OPTIONS = ("MARIADB_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD_FILE", "MARIADB_RANDOM_ROOT_PASSWORD",
                 "MARIADB_ALLOW_EMPTY_ROOT_PASSWORD")
+
+# `config.yml` musi być czytelny dla UID 100, którym w kontenerze działa Blocky (0600 wywala start),
+# a katalog nadrzędny zamknięty: plik niesie hasło bazy w DSN `queryLog.target`.
+CONFIG_MODE = 0o644
+DIRECTORY_MODE = 0o700
 # `yaml.safe_dump` gubi komentarze z szablonu, więc zostawiamy nagłówek ze schematem i wskazówką,
 # gdzie szukać oryginału. Plik zawiera hasło bazy w `queryLog` — nie trafia do publicznego repo.
 CONFIG_HEADER = (
@@ -180,6 +185,27 @@ def dump_config(config):
     return CONFIG_HEADER + yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
 
 
+def write_in_place(path, content):
+    """Zapisz treść w istniejącym pliku, zachowując inode i gwarantując trwałość.
+
+    Kontener montuje `config.yml` po inode, więc atomowy `os.replace` zerwałby montowanie.
+    Piszemy więc w miejscu, ale z `fsync` i kontrolą odczytu: przerwany zapis nie może po cichu
+    zostawić uciętej konfiguracji, której Blocky już nie wczyta.
+    """
+    data = content.encode()
+    descriptor = os.open(path, os.O_WRONLY)
+    try:
+        os.ftruncate(descriptor, 0)
+        written = 0
+        while written < len(data):
+            written += os.write(descriptor, data[written:])
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    if path.read_text() != content:
+        raise OSError(f"Zapis {path} nie przeszedł kontroli odczytu")
+
+
 def write_with_backup(path, original, config):
     """Zapisuje konfigurację w miejscu (kontener montuje ten plik po inode) z kopią 0600."""
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -188,10 +214,45 @@ def write_with_backup(path, original, config):
     descriptor = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w") as stream:
         stream.write(original)
+        stream.flush()
+        os.fsync(stream.fileno())
     os.chmod(backup, 0o600)
-    # Keep the inode: running Docker containers bind-mount this single file.
-    path.write_text(dump_config(config))
+    try:
+        write_in_place(path, dump_config(config))
+    except BaseException as error:
+        # Przerwany zapis zostawia plik w nieznanym stanie: wracamy do treści sprzed zmiany.
+        try:
+            write_in_place(path, original)
+        except BaseException:
+            raise OSError(f"Zapis {path} nie powiódł się i nie udało się wrócić do poprzedniej "
+                          f"treści; kopia: {backup}") from error
+        backup.unlink(missing_ok=True)
+        raise
+    # Tryby normalizujemy dopiero po udanym zapisie: UID 100 musi odczytać plik, a katalog
+    # nadrzędny ma być niedostępny dla innych lokalnych użytkowników.
+    os.chmod(path, CONFIG_MODE)
+    os.chmod(path.parent, DIRECTORY_MODE)
     return backup
+
+
+def _warn(message):
+    print(f"Ostrzeżenie: {message}", file=sys.stderr, flush=True)
+
+
+def listener_hosts(value):
+    """Adresy nasłuchu wpisu `ports.*`; pusty adres to wszystkie interfejsy."""
+    hosts = []
+    for item in (value if isinstance(value, list) else [value]):
+        text = str(item).strip()
+        if not re.fullmatch(r"(?:\[[^\]]+\]|[^:]*):(\d+)", text):
+            hosts.append("")
+            continue
+        hosts.append(text.rsplit(":", 1)[0].strip("[]"))
+    return hosts
+
+
+def loopback_only(hosts):
+    return bool(hosts) and all(host in ("127.0.0.1", "::1", "localhost") for host in hosts)
 
 
 def configure(path, password, blocky_version=None, bind_api_local=False):
@@ -202,6 +263,11 @@ def configure(path, password, blocky_version=None, bind_api_local=False):
     http_ports = ports_of(ports.get("http"))
     if not dns_ports or set(dns_ports) != {53} or not http_ports or set(http_ports) != {4000}:
         raise ValueError("Instalator wymaga ports.dns: 53 i ports.http: 4000")
+    if loopback_only(listener_hosts(ports.get("dns"))):
+        _warn("ports.dns nasłuchuje wyłącznie na loopbacku — hosty w LAN nie skorzystają z Blocky")
+    if not loopback_only(listener_hosts(ports.get("http"))):
+        _warn("ports.http (REST API, metryki i DoH) jest dostępny spoza loopbacku, a API nie ma "
+              "uwierzytelniania — rozważ --bind-api-local")
     before = load_config(original)
     config["prometheus"] = section(config, "prometheus")
     config["prometheus"].update(enable=True, path="/metrics")
@@ -210,12 +276,17 @@ def configure(path, password, blocky_version=None, bind_api_local=False):
     downloads = section(loading, "downloads")
     downloads["cachePath"] = "/app/cache/lists"
     loading["downloads"] = downloads
+    if loading.get("strategy") not in (None, LOADING_STRATEGY):
+        _warn(f"blocking.loading.strategy={loading['strategy']} zostaje zastąpione przez "
+              f"{LOADING_STRATEGY}: failOnError zatrzymuje DNS, gdy grupa list jest pusta")
     loading["strategy"] = LOADING_STRATEGY
     blocking["loading"] = loading
     config["blocking"] = blocking
     version = parse_version(blocky_version)
     if version is not None and version >= PPROF_MIN_VERSION:
         config["pprof"] = section(config, "pprof")
+        if config["pprof"].get("enable") is True:
+            _warn("pprof.enable=true zostaje wyłączone: profiler Go pod /debug byłby widoczny w LAN")
         config["pprof"]["enable"] = False
     # Existing installations keep their current listener unless the operator asks
     # for the change: binding the API to loopback removes LAN access to it.
@@ -256,7 +327,7 @@ def disable_pprof(path, validate=None):
         try:
             validate(path)
         except BaseException:
-            path.write_text(original)
+            write_in_place(path, original)
             backup.unlink(missing_ok=True)
             raise
     return backup

@@ -45,6 +45,10 @@ exit 0
 
 APT_GET = """#!/bin/sh
 echo "apt-get $*" >> "$LOG"
+if [ "$1" = update ] && [ "${FAKE_APT_UPDATE:-ok}" != ok ]; then
+  echo 'E: Unable to fetch packages' >&2
+  exit 100
+fi
 if [ "$FAKE_APT" != ok ]; then
   echo 'E: Unable to fetch packages' >&2
   exit 100
@@ -112,8 +116,8 @@ class TimeSyncTests(unittest.TestCase):
 
     def run_helper(self, *args, **overrides):
         env = {'PATH': str(self.bin), 'LOG': str(self.log), 'STATE': str(self.state),
-               'FAKE_SETNTP': 'ok', 'FAKE_APT': 'ok', 'FAKE_ACTIVE': '', 'FAKE_SYNC_AFTER': '1',
-               'FAKE_INSTALLED': ''}
+               'FAKE_SETNTP': 'ok', 'FAKE_APT': 'ok', 'FAKE_APT_UPDATE': 'ok', 'FAKE_ACTIVE': '',
+               'FAKE_SYNC_AFTER': '1', 'FAKE_INSTALLED': ''}
         env.update(overrides)
         result = subprocess.run([BASH, str(HELPER), *args], env=env,
                                 capture_output=True, text=True)
@@ -152,12 +156,33 @@ class TimeSyncTests(unittest.TestCase):
         self.assertLess(calls.index('apt-get update'),
                         calls.index('apt-get install -y --no-install-recommends --no-remove systemd-timesyncd'))
 
+    def test_failed_apt_update_is_not_treated_as_done(self):
+        # Nieudane `apt-get update` nie może zostać zapamiętane jako wykonane: następny
+        # pakiet musi spróbować odświeżyć listy jeszcze raz, inaczej instaluje się
+        # po pustych listach APT.
+        result, calls = self.run_helper('--ensure-deps', FAKE_APT_UPDATE='fail')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([call for call in calls if call == 'apt-get update']), 2)
+        self.assertIn('apt-get update nie powiodło się', result.stderr)
+
+    def test_install_proceeds_after_a_failed_apt_update(self):
+        # Nieudane odświeżenie list nie może zatrzymać instalacji: komunikat ostrzega
+        # i próbuje dalej, zamiast kończyć skrypt błędem.
+        result, calls = self.run_helper('--ensure-deps', FAKE_APT_UPDATE='fail')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('apt-get install -y --no-install-recommends --no-remove dbus', calls)
+        self.assertIn('apt-get install -y --no-install-recommends --no-remove systemd-timesyncd', calls)
+
     def test_check_mode_reports_unsynchronised_clock_without_changing_anything(self):
         result, calls = self.run_helper('--check')
         self.assertEqual(result.returncode, 1)
         self.assertIn('tryb --check', result.stderr)
         self.assertFalse(any('set-ntp' in call for call in calls))
-        self.assertFalse(any(call.startswith(('apt-get', 'sleep', 'systemctl')) for call in calls))
+        # Tryb --check niczego nie zmienia: czyta stan (`timedatectl`, `systemctl is-active`),
+        # ale nie włącza usługi, nie instaluje pakietu i nie czeka.
+        self.assertFalse(any(call.startswith(('apt-get', 'sleep')) for call in calls))
+        self.assertFalse(any(call.startswith('systemctl') and 'is-active' not in call
+                             for call in calls))
 
     def test_check_mode_passes_on_a_synchronised_clock(self):
         (self.state / 'sync').write_text('yes\n')
@@ -186,6 +211,35 @@ class TimeSyncTests(unittest.TestCase):
         self.assertFalse(any('restart' in call for call in calls))
         self.assertEqual(len([call for call in calls if call == 'sleep 2']), 2)
         self.assertIn('chrony', result.stdout)
+
+    def test_running_openntpd_is_recognised_as_a_time_daemon(self):
+        # openntpd nie raportuje stanu do systemd (`NTPSynchronized` zostaje `no`), ale jego
+        # usługa pilnuje zegara — skrypt nie może uznać jej za martwą ani zakładać, że
+        # zainstalowany pakiet oznacza zatrzymany demon.
+        result, calls = self.run_helper(FAKE_ACTIVE='openntpd')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('openntpd', result.stdout)
+        self.assertFalse(any('set-ntp' in call for call in calls))
+        self.assertFalse(any(call.startswith('apt-get') for call in calls))
+        self.assertNotIn('usługa nie działa', result.stderr)
+
+    def test_installed_but_stopped_openntpd_is_reported_as_a_stopped_service(self):
+        # Ten sam pakiet, ale zatrzymana usługa: komunikat musi wprost mówić, że usługa
+        # nie działa — nie wolno mylić tego z „demon działa, a synchronizacji nie
+        # potwierdzono".
+        result, calls = self.run_helper(FAKE_INSTALLED='openntpd')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('openntpd', result.stderr)
+        self.assertIn('usługa nie działa', result.stderr)
+        self.assertFalse(any(call.startswith('apt-get') for call in calls))
+        self.assertFalse(any('set-ntp' in call for call in calls))
+
+    def test_check_mode_accepts_a_running_openntpd(self):
+        # Podgląd ma mówić to samo co tryb zapisu: działający openntpd to pilnowany zegar.
+        result, calls = self.run_helper('--check', FAKE_ACTIVE='openntpd')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('openntpd', result.stdout)
+        self.assertFalse(any(call.startswith(('apt-get', 'sleep')) for call in calls))
 
     def test_unsynchronised_clock_aborts_with_diagnostics(self):
         result, calls = self.run_helper(FAKE_ACTIVE='chrony', FAKE_SYNC_AFTER='99')

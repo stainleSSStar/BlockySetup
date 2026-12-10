@@ -29,6 +29,11 @@ RELEASES = {'blocky': '0xERR0R/blocky', 'blocky-prometheus': 'prometheus/prometh
 # Starsze instalacje używały mirroru na Docker Hub; nowe wdrożenia korzystają z ghcr.io.
 BLOCKY_ALIASES = ('spx01/blocky',)
 BACKUP_ROOT = '/opt/blocky-backups'
+# Kopie `config.yml.backup-*` w /opt/blocky i katalogi bezpieczeństwa `pre-restore-*`
+# oraz `pre-migrate-*` w /opt/blocky-backups nie mają wzorca znacznika czasu: pilnują ich
+# osobne reguły retention.py, a bez ich uruchomienia rosłyby bez końca.
+KEEP_CONFIG_BACKUPS = 5
+KEEP_SAFETY_DIRS = 3
 DEFAULT_MIN_FREE_GB = 2
 # Czy zatrzymano już jakąkolwiek usługę: komunikat końcowy nie może wtedy twierdzić, że nic się nie zmieniło.
 TOUCHED_SERVICES = False
@@ -153,23 +158,47 @@ def has_root_password():
         return False
 
 
+# Znacznik zakresu zrzutu: restore.sh wie po nim, czym wykonano kopię i czego w niej nie ma.
+SCOPE_ROOT = 'blocky-only'
+SCOPE_OWNER = 'blocky-only-no-routines'
+
+
+def _rewind(output):
+    """Wyczyść częściowy zrzut po nieudanej próbie, zanim zapiszemy do tego samego pliku drugi raz."""
+    try:
+        output.seek(0)
+        output.truncate()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def dump_database(output):
-    """Dump the blocky schema as root, or as its owner when the root password is unknown.
+    """Dump the blocky schema as root, or as its owner when root cannot dump it.
 
     Only the `blocky` database is dumped: accounts and grants come from mariadb.env, which
     the backup already contains, and restoring them from a dump would roll every password
     back to the state of the backup. Returns the scope recorded next to the dump.
     """
+    root_command = ('MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb-dump -u root '
+                    '--databases blocky --single-transaction --routines --events --triggers')
+    owner_command = ('MYSQL_PWD="$MARIADB_PASSWORD" exec mariadb-dump -u blocky '
+                     '--single-transaction blocky')
     if has_root_password():
-        command = ('MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb-dump -u root '
-                   '--databases blocky --single-transaction --routines --events --triggers')
+        try:
+            docker('exec', 'blocky-db', 'sh', '-c', root_command, stdout=output)
+            return SCOPE_ROOT
+        except subprocess.CalledProcessError:
+            # Ustawiona zmienna MARIADB_ROOT_PASSWORD nie znaczy, że hasło zgadza się z wolumenem.
+            # Zrzut właściciela obejmuje same tabele, więc zapisujemy to w znaczniku zakresu.
+            print('Zrzut przez root nie powiódł się (hasło root niezgodne z wolumenem?); ponawiam '
+                  'jako właściciel bazy blocky (bez procedur, zdarzeń i wyzwalaczy).',
+                  file=sys.stderr, flush=True)
+            _rewind(output)
     else:
         print('Brak MARIADB_ROOT_PASSWORD w kontenerze bazy: zrzut wykonuje właściciel bazy blocky '
-              '(bez procedur i zdarzeń).', file=sys.stderr, flush=True)
-        command = ('MYSQL_PWD="$MARIADB_PASSWORD" exec mariadb-dump -u blocky '
-                   '--single-transaction blocky')
-    docker('exec', 'blocky-db', 'sh', '-c', command, stdout=output)
-    return 'blocky-only'
+              '(bez procedur, zdarzeń i wyzwalaczy).', file=sys.stderr, flush=True)
+    docker('exec', 'blocky-db', 'sh', '-c', owner_command, stdout=output)
+    return SCOPE_OWNER
 
 
 # Znaczniki zgodne z tym, czego pilnuje restore.sh: nagłówek zrzutu (albo DDL/DML) na początku
@@ -235,17 +264,33 @@ def require_free_space(min_gb, paths=('/opt', '/var/lib/docker')):
     require_free_bytes(min_gb * 1024 ** 3, paths)
 
 
+def validate_retention(args):
+    """Wartość < 1 kazałaby retention usunąć wszystkie kopie razem z najnowszą."""
+    for flag, value in (('--keep-backups', getattr(args, 'keep_backups', 5)),
+                        ('--keep-containers', getattr(args, 'keep_containers', 3))):
+        if value < 1:
+            raise ValueError(f'{flag} musi wynosić co najmniej 1 (podano {value}); '
+                             'mniejsza wartość usunęłaby także najnowszą kopię')
+
+
 def prune_history(args):
     """Drop old backups and retired containers; never fatal for a finished update."""
     keep_backups = getattr(args, 'keep_backups', 5)
     keep_containers = getattr(args, 'keep_containers', 3)
     try:
+        validate_retention(args)
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import retention
         removed = retention.prune_directories(BACKUP_ROOT, keep_backups)
         removed_containers = retention.prune_containers(keep_containers)
-        if removed or removed_containers:
-            print(f'Sprzątanie historii: {len(removed)} kopii, '
+        # `prune_directories` widzi tylko katalogi ze znacznikiem czasu: kopie konfiguracji
+        # i katalogi bezpieczeństwa trzeba sprzątać osobnymi regułami.
+        removed_config = retention.prune_named(CONFIG_PATH.parent, retention.CONFIG_BACKUP,
+                                               KEEP_CONFIG_BACKUPS)
+        removed_safety = retention.prune_named(BACKUP_ROOT, retention.SAFETY_DIR, KEEP_SAFETY_DIRS)
+        total = len(removed) + len(removed_config) + len(removed_safety)
+        if total or removed_containers:
+            print(f'Sprzątanie historii: {total} kopii, '
                   f'{len(removed_containers)} starych kontenerów.', flush=True)
     except Exception as error:  # noqa: BLE001 - cleanup must not undo a successful update
         print(f'Nie posprzątano historii ({type(error).__name__}); kopie pozostają.', file=sys.stderr)
@@ -520,6 +565,18 @@ def check_major(name, old_versions, target, allow_major):
 
 
 CONFIG_PATH = Path('/opt/blocky/config.yml')
+MONITORING_PATH = Path('/opt/blocky/monitoring')
+# Pliki monitoringu, którymi instalator zarządza w /opt/blocky/monitoring. `mariadb.env`
+# i `grafana.env` powstają na hoście (hasła), więc ich z repo nie porównujemy.
+MONITORING_MANAGED = ('prometheus.yml', 'grafana/provisioning', 'grafana/dashboards')
+
+# Cel zadania `blocky` w prometheus.yml pochodzi z `ports.http`, a nie z repo: instalator
+# renderuje go przy wdrożeniu, więc porównanie plików musi ten cel zamaskować.
+try:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import prometheus_target
+except ImportError:  # pragma: no cover - moduł leży w tym samym katalogu
+    prometheus_target = None
 
 
 def dns_status():
@@ -548,7 +605,19 @@ def verify_dns(baseline):
 
 def restore_config(backup, config_path=CONFIG_PATH):
     """Wróć do treści sprzed utwardzenia; zapis w miejscu, bo kontener montuje plik po inode."""
-    config_path.write_text(backup.read_text())
+    content = backup.read_text()
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import configure
+        write_in_place = configure.write_in_place
+    except (ImportError, AttributeError):
+        write_in_place = None
+    if write_in_place is None:
+        config_path.write_text(content)
+    else:
+        # `write_in_place` dokłada fsync i kontrolę odczytu: przerwany zapis nie zostawi
+        # uciętej konfiguracji, której Blocky już nie wczyta.
+        write_in_place(config_path, content)
     print(f'Przywrócono konfigurację sprzed utwardzenia (kopia: {backup}).', file=sys.stderr, flush=True)
 
 
@@ -579,6 +648,95 @@ def harden_pprof(target, image_id, config_path=CONFIG_PATH):
     return backup
 
 
+def _read_bytes(path):
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _monitoring_bytes(name, path):
+    """Treść pliku monitoringu do porównania z repo.
+
+    Cel zadania `blocky` w prometheus.yml jest renderowany z `ports.http` aktywnej
+    konfiguracji: bez maskowania adres LAN byłby zgłaszany jako dryf plików monitoringu.
+    """
+    data = _read_bytes(path)
+    if data is None or name != 'prometheus.yml' or prometheus_target is None:
+        return data
+    try:
+        return prometheus_target.mask_blocky_target(data.decode('utf-8')).encode('utf-8')
+    except (UnicodeDecodeError, ValueError):
+        return data
+
+
+def monitoring_drift(repo_root=None, target=MONITORING_PATH):
+    """Nazwy plików monitoringu, którymi /opt/blocky/monitoring różni się od repo.
+
+    Porównujemy obie strony: brakujące i zmienione pliki z repo oraz wpisy, których w repo już
+    nie ma (stare dashboardy i źródła danych po `cp -R`). Treści plików nie wypisujemy.
+    """
+    repo_root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parent.parent
+    source = repo_root / 'monitoring'
+    if not source.is_dir() or not target.is_dir():
+        return []
+    drift = []
+    for name in MONITORING_MANAGED:
+        repo_item = source / name
+        live_item = target / name
+        if repo_item.is_file():
+            if (not live_item.is_file()
+                    or _monitoring_bytes(name, live_item) != _monitoring_bytes(name, repo_item)):
+                drift.append(name)
+            continue
+        repo_files = {item.relative_to(repo_item) for item in repo_item.rglob('*') if item.is_file()}
+        live_files = ({item.relative_to(live_item) for item in live_item.rglob('*') if item.is_file()}
+                      if live_item.is_dir() else set())
+        for relative in sorted(repo_files | live_files):
+            if relative not in live_files:
+                drift.append(f'{name}/{relative} (brak w /opt/blocky/monitoring)')
+            elif relative not in repo_files:
+                drift.append(f'{name}/{relative} (nie ma już w repo)')
+            elif _read_bytes(repo_item / relative) != _read_bytes(live_item / relative):
+                drift.append(f'{name}/{relative} (treść się różni)')
+    return drift
+
+
+def warn_prometheus_target(target=MONITORING_PATH, config_path=CONFIG_PATH):
+    """Ostrzeżenie: wdrożony cel Prometheusa nie pasuje do ports.http aktywnej konfiguracji."""
+    deployed_path = Path(target) / 'prometheus.yml'
+    if prometheus_target is None or not deployed_path.is_file() or not Path(config_path).is_file():
+        return
+    try:
+        deployed = prometheus_target.blocky_target(deployed_path.read_text())
+        endpoint = prometheus_target.endpoint_from_config(config_path)
+    except (OSError, ValueError) as error:
+        print(f'Nie porównano celu Prometheusa z ports.http ({type(error).__name__}).',
+              file=sys.stderr, flush=True)
+        return
+    if deployed == endpoint:
+        return
+    print(f'Ostrzeżenie: Prometheus zbiera metryki Blocky z {deployed or "brak"}, a ports.http w '
+          f'{config_path} to {endpoint}. Metryki i statystyki znikną, dopóki nie uruchomisz: '
+          'bash install.sh --monitoring-only', file=sys.stderr, flush=True)
+
+
+def warn_monitoring_drift():
+    """Ostrzeżenie dla operatora: aktualizator obrazów nie wdraża plików monitoringu."""
+    try:
+        drift = monitoring_drift()
+    except OSError as error:
+        print(f'Nie porównano plików monitoringu z repo ({type(error).__name__}).',
+              file=sys.stderr, flush=True)
+        return
+    if not drift:
+        return
+    listed = ', '.join(drift[:8]) + (f' (i {len(drift) - 8} więcej)' if len(drift) > 8 else '')
+    print('Ostrzeżenie: /opt/blocky/monitoring różni się od plików monitoringu w repo: ' + listed
+          + '. Aktualizator obrazów ich nie wdraża — uruchom: bash install.sh --monitoring-only',
+          file=sys.stderr, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description='Aktualizuj cztery kontenery; nie aktualizuje systemu ani Docker Engine.')
     parser.add_argument('--check', action='store_true', help='Pokaż wybrane wersje, bez pobierania i zmian')
@@ -591,29 +749,41 @@ def main():
     parser.add_argument('--keep-containers', type=int, default=3,
                         help='Ile najnowszych kontenerów NAZWA-before-DATA zachować dla każdej usługi')
     args = parser.parse_args()
+    # Zła wartość retencji ma wyjść, zanim cokolwiek zmienimy na hoście.
+    validate_retention(args)
     if os.geteuid() != 0:
         raise ValueError('Uruchom jako root')
-    # Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany; kontrola przed pierwszym
-    # wywołaniem dockera. Tryb --check niczego nie zmienia, więc zegar tylko raportuje; tryb
-    # zapisu doinstalowuje też pakiety zegara (dbus, systemd-timesyncd), których minimalna
-    # instalacja Debiana nie ma.
-    check_clock(read_only=args.check, ensure_deps=not args.check)
-    if os.environ.get('DOCKER_HOST') or os.environ.get('DOCKER_CONTEXT'):
-        raise ValueError('Aktualizator obsługuje tylko lokalny Docker')
-    context = docker('context', 'show', capture_output=True, text=True).stdout.strip()
-    endpoint = docker('context', 'inspect', '--format', '{{.Endpoints.docker.Host}}', context,
-                      capture_output=True, text=True).stdout.strip()
-    if endpoint != 'unix:///var/run/docker.sock':
-        raise ValueError('Aktualizator wymaga lokalnego /var/run/docker.sock')
     os.umask(0o077)
     with open('/run/blockysetup-update.lock', 'w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('Inna operacja BlockySetup już działa '
+                             '(blokada /run/blockysetup-update.lock). Poczekaj na jej koniec '
+                             'albo sprawdź: ps -ef | grep -E "update.py|migrate.py|restore.sh"') from None
+        # Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany; kontrola przed pierwszym
+        # wywołaniem dockera. Tryb --check niczego nie zmienia, więc zegar tylko raportuje; tryb
+        # zapisu doinstalowuje też pakiety zegara (dbus, systemd-timesyncd), których minimalna
+        # instalacja Debiana nie ma. Blokadę bierzemy wcześniej: `--ensure-deps` potrafi
+        # zainstalować pakiety, a hosta nie wolno zmieniać, gdy inna operacja już działa.
+        check_clock(read_only=args.check, ensure_deps=not args.check)
+        if os.environ.get('DOCKER_HOST') or os.environ.get('DOCKER_CONTEXT'):
+            raise ValueError('Aktualizator obsługuje tylko lokalny Docker')
+        context = docker('context', 'show', capture_output=True, text=True).stdout.strip()
+        endpoint = docker('context', 'inspect', '--format', '{{.Endpoints.docker.Host}}', context,
+                          capture_output=True, text=True).stdout.strip()
+        if endpoint != 'unix:///var/run/docker.sock':
+            raise ValueError('Aktualizator wymaga lokalnego /var/run/docker.sock')
         run_update(args)
 
 
 def run_update(args):
     global TOUCHED_SERVICES
     TOUCHED_SERVICES = False
+    # Retencja poniżej 1 usunęłaby najnowszą kopię: odmawiamy, zanim cokolwiek zmienimy.
+    validate_retention(args)
+    warn_monitoring_drift()
+    warn_prometheus_target()
     allow_major = getattr(args, 'allow_major', False)
     containers = {}
     for name in SERVICES:
@@ -665,27 +835,29 @@ def run_update(args):
         return
     payloads = {name: create_payload(containers[name], old_images[name], new_images[name]) for name in changed}
     pprof_backup = None
+    blocky_replaced = False
     baseline = None
-    if 'blocky' in changed:
-        # Nowy obraz może mieć profiler Go domyślnie włączony: wyłączamy go w konfiguracji
-        # i walidujemy ją nowym obrazem, zanim cokolwiek zatrzymamy.
-        pprof_backup = harden_pprof(targets['blocky'], new_images['blocky']['Id'])
+
+    def revert_hardening():
+        """Wróć do konfiguracji sprzed utwardzenia, dopóki nowy Blocky jej nie używa.
+
+        Błąd samego zapisu nie może zatrzymać odzyskiwania kontenerów: konfiguracja zostaje
+        wtedy taka, jaką zostawił `harden_pprof`, a my wypisujemy, gdzie jest jej kopia.
+        """
+        if pprof_backup is None or blocky_replaced:
+            return
         try:
-            # Validate against precisely the current mounts, including /root/blocky.
-            docker('run', '--rm', '--network', 'host', '--volumes-from', 'blocky:ro',
-                   '--entrypoint', '/app/blocky', new_images['blocky']['Id'],
-                   'validate', '--config', '/app/config.yml')
-        except BaseException:
-            if pprof_backup is not None:
-                restore_config(pprof_backup)
-            raise
-        # Stan DNS przed wymianą: bez niego nie odróżnimy regresji obrazu od awarii upstreamu.
-        baseline = dns_status()
+            restore_config(pprof_backup)
+        except BaseException as error:  # noqa: BLE001 - odzyskanie kontenera jest ważniejsze
+            print(f'Nie udało się przywrócić konfiguracji sprzed utwardzenia '
+                  f'({type(error).__name__}); kopia: {pprof_backup}.', file=sys.stderr, flush=True)
+
     # Rozmiar katalogów danych mierzymy, zanim cokolwiek zatrzymamy.
     data_sizes = {name: data_size(name) for name in ('blocky-db', 'blocky-grafana') if name in changed}
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     backup = Path(BACKUP_ROOT) / stamp
     backup.mkdir(parents=True, mode=0o700)
+    # Kopia powstaje przed utwardzeniem pprof: ma zawierać konfigurację operatora, nie naszą zmianę.
     shutil.copytree('/opt/blocky', backup / 'config')
     for i, mount in enumerate(containers['blocky']['Mounts']):
         if mount['Type'] == 'bind' and mount['Source'] != '/opt/blocky/config.yml':
@@ -698,15 +870,31 @@ def run_update(args):
     (backup / 'containers.json').write_text(json.dumps(containers, indent=2))
     (backup / 'plan.json').write_text(json.dumps(targets, indent=2))
     print(f'Kopia: {backup}', flush=True)
-    # Znacznik zakresu piszemy przed zrzutem: przerwany zrzut zostawia w katalogu kopii plik,
-    # który restore.sh rozpozna jako niekompletną kopię i odmówi odtworzenia.
-    (backup / 'mariadb.sql.scope').write_text('incomplete\n')
-    with (backup / 'mariadb.sql').open('wb') as output:
-        scope = dump_database(output)
-    verify_dump(backup / 'mariadb.sql')
-    # Zakres zapisujemy obok zrzutu: restore.sh nie może zgadywać, co zawiera kopia.
-    (backup / 'mariadb.sql.scope').write_text(f'{scope}\n')
-    api = docker('version', '--format', '{{.Server.APIVersion}}', capture_output=True, text=True).stdout.strip()
+    try:
+        if 'blocky' in changed:
+            # Nowy obraz może mieć profiler Go domyślnie włączony: wyłączamy go w konfiguracji
+            # i walidujemy ją nowym obrazem, zanim cokolwiek zatrzymamy.
+            pprof_backup = harden_pprof(targets['blocky'], new_images['blocky']['Id'])
+            # Validate against precisely the current mounts, including /root/blocky.
+            docker('run', '--rm', '--network', 'host', '--volumes-from', 'blocky:ro',
+                   '--entrypoint', '/app/blocky', new_images['blocky']['Id'],
+                   'validate', '--config', '/app/config.yml')
+            # Stan DNS przed wymianą: bez niego nie odróżnimy regresji obrazu od awarii upstreamu.
+            baseline = dns_status()
+        # Znacznik zakresu piszemy przed zrzutem: przerwany zrzut zostawia w katalogu kopii plik,
+        # który restore.sh rozpozna jako niekompletną kopię i odmówi odtworzenia.
+        (backup / 'mariadb.sql.scope').write_text('incomplete\n')
+        with (backup / 'mariadb.sql').open('wb') as output:
+            scope = dump_database(output)
+        verify_dump(backup / 'mariadb.sql')
+        # Zakres zapisujemy obok zrzutu: restore.sh nie może zgadywać, co zawiera kopia.
+        (backup / 'mariadb.sql.scope').write_text(f'{scope}\n')
+        api = docker('version', '--format', '{{.Server.APIVersion}}', capture_output=True, text=True).stdout.strip()
+    except BaseException:
+        # Nic jeszcze nie zatrzymano: utwardzona konfiguracja nie może zostać z działającym
+        # starym obrazem Blocky, który klucza `pprof` może nie znać.
+        revert_hardening()
+        raise
     for name in changed:
         previous = f'{name}-before-{stamp}'
         policy = restart_policy(containers[name])
@@ -719,12 +907,18 @@ def run_update(args):
                 size = data_sizes.get(name)
                 if size is not None:
                     require_free_bytes(size * 1024 + DEFAULT_MIN_FREE_GB * 1024 ** 3, ('/opt',))
+                # Znacznik kompletności: przerwane `docker cp` zostawia niepusty, ale niepełny
+                # katalog, który restore.sh musi odrzucić, zamiast uznać go za kopię.
+                marker = backup / (name + '-data.scope')
+                marker.write_text('incomplete\n')
                 # -a zachowuje właściciela plików (Grafana 472, MariaDB mysql): bez tego kopia
                 # jest własnością roota i odtworzony wolumen nie wstaje pod użytkownikiem obrazu.
                 docker('cp', '-a', f'{name}:{SERVICES[name][1]}', str(backup / (name + '-data')))
+                marker.write_text('complete\n')
         except BaseException:
             # Nieudana kopia nie może zostawić pełnego dysku ani półproduktu w katalogu kopii.
             shutil.rmtree(backup / (name + '-data'), ignore_errors=True)
+            revert_hardening()
             docker('start', name)
             raise
         # Całe okno od zmiany nazwy do utworzenia kontenera musi mieć powrót: błąd w połowie
@@ -738,9 +932,7 @@ def run_update(args):
             created = create_container(name, payloads[name], api)
         except BaseException:
             # Nowy kontener nie zapisał do wolumenu: powrót do poprzedniego jest bezpieczny.
-            if name == 'blocky' and pprof_backup is not None:
-                # Poprzedni obraz może nie znać klucza pprof: wracamy do dawnej konfiguracji.
-                restore_config(pprof_backup)
+            revert_hardening()
             restore_previous(name, previous, policy, renamed)
             raise
         stage = 'kontroli gotowości'
@@ -750,11 +942,10 @@ def run_update(args):
             if name == 'blocky':
                 stage = 'rozwiązywania nazw'
                 verify_dns(baseline)
+                blocky_replaced = True
         except BaseException:
+            revert_hardening()
             if name == 'blocky':
-                if pprof_backup is not None:
-                    # Poprzedni obraz może nie znać klucza pprof: wracamy do dawnej konfiguracji.
-                    restore_config(pprof_backup)
                 try:
                     rollback_blocky(previous, created, name, policy)
                 except BaseException:

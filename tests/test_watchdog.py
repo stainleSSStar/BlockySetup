@@ -33,6 +33,7 @@ case "$1" in
         *State.Running*) cat "$FIXTURES/$name.running" ;;
         *Health.Status*) cat "$FIXTURES/$name.health" ;;
         *FailingStreak*) cat "$FIXTURES/$name.streak" ;;
+        *Config.Healthcheck*) cat "$FIXTURES/$name.healthcheck" 2>/dev/null || echo yes ;;
       esac
       exit 0
     fi
@@ -86,7 +87,8 @@ exit 0
 
 
 class WatchdogTests(unittest.TestCase):
-    def run_watchdog(self, fixtures, runs=1, final=None, no_curl=False, **env_overrides):
+    def run_watchdog(self, fixtures, runs=1, final=None, no_curl=False, state_blocked=False,
+                     **env_overrides):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             fakes = {'docker': DOCKER, 'logger': LOGGER, 'sleep': SLEEP, 'flock': FLOCK}
@@ -114,6 +116,11 @@ class WatchdogTests(unittest.TestCase):
             env = dict(os.environ, PATH=path, FIXTURES=str(folder),
                        BLOCKYSETUP_WATCHDOG_STATE=str(state),
                        BLOCKYSETUP_LOCK=str(folder / 'update.lock'))
+            if state_blocked:
+                # Ścieżka stanu prowadzi przez zwykły plik, więc `mkdir -p` musi się nie powieść.
+                blocker = folder / 'state-blocked'
+                blocker.write_text('to jest plik, nie katalog\n')
+                env['BLOCKYSETUP_WATCHDOG_STATE'] = str(blocker / 'state')
             env.update(env_overrides)
             apply(fixtures)
             result = None
@@ -275,6 +282,53 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(run.docker, '')
         self.assertEqual(run.counters, {})
         self.assertIn('Inna operacja BlockySetup trwa', run.actions)
+
+    def test_missing_probe_keeps_the_escalation_counters(self):
+        # Brak sondy (stan 2) to brak obserwacji, a nie sukces: licznik restartów
+        # musi zostać, inaczej eskalacja zniknęłaby sama przy braku sondy.
+        run = self.run_watchdog(
+            {'blocky': {'exists': 1, 'health': 'unhealthy', 'streak': 4, 'running': 'true'}},
+            runs=1,
+            final={'blocky': {'health': 'none', 'streak': 0, 'running': 'true',
+                              'healthcheck': 'no'}})
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertEqual(run.actions.count('restart blocky'), 1)
+        # Obraz bez HEALTHCHECK = brak sondy w drugim przebiegu: licznik nie znika.
+        self.assertEqual(run.counters.get('blocky'), '1')
+
+    def test_unusable_state_directory_fails_loudly(self):
+        # Brak katalogu stanu to brak liczników, a więc brak progu restartu: watchdog
+        # nie może wtedy udawać, że pilnuje usług.
+        run = self.run_watchdog({}, state_blocked=True)
+        self.assertEqual(run.result.returncode, 1)
+        self.assertIn('user.err', run.actions)
+        self.assertIn('katalogu stanu', run.actions)
+        self.assertEqual(run.counters, {})
+        self.assertNotIn('restart', run.actions)
+
+    def test_missing_healthcheck_in_the_blocky_image_is_reported(self):
+        # Blocky nie ma sondy hosta: bez HEALTHCHECK obrazu watchdog nie zauważy
+        # zawieszonego kontenera, więc musi o tym ostrzec.
+        run = self.run_watchdog({'blocky': {'exists': 1, 'health': 'healthy', 'streak': 0,
+                                            'running': 'true', 'healthcheck': 'no'}})
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertIn('user.err', run.actions)
+        self.assertIn('HEALTHCHECK', run.actions)
+        # Ostrzeżenie nie może samo w sobie restartować kontenera.
+        self.assertNotIn('restart blocky', run.actions)
+        self.assertNotIn('restart blocky', run.docker)
+
+    def test_healthcheck_in_the_blocky_image_silences_the_warning(self):
+        run = self.run_watchdog({'blocky': {'exists': 1, 'health': 'healthy', 'streak': 0,
+                                            'running': 'true', 'healthcheck': 'yes'}})
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertEqual(run.actions, '')
+
+    def test_stopped_container_gets_no_healthcheck_warning(self):
+        run = self.run_watchdog({'blocky': {'exists': 1, 'health': 'unhealthy', 'streak': 5,
+                                            'running': 'false', 'healthcheck': 'no'}})
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertEqual(run.actions, '')
 
 
 if __name__ == '__main__':

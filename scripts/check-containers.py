@@ -89,6 +89,13 @@ def has_volume(container, volume, target):
                and mount.get('Destination') == target for mount in mounts_of(container))
 
 
+def has_writable_volume(container, volume, target):
+    """Wolumen zamontowany do zapisu: Blocky musi zapisywać pobrane listy w /app/cache."""
+    return any(mount.get('Type') == 'volume' and mount.get('Name') == volume
+               and mount.get('Destination') == target and mount.get('RW', True)
+               for mount in mounts_of(container))
+
+
 def check_blocky():
     """Istniejący kontener blocky: obraz, sieć hosta, plik konfiguracji i wolumen cache."""
     container = container_state('blocky')
@@ -103,6 +110,9 @@ def check_blocky():
         stop('istniejący blocky musi używać host network i /opt/blocky/config.yml')
     if not has_volume(container, 'blocky_cache', '/app/cache'):
         stop('istniejący blocky musi używać wolumenu blocky_cache w /app/cache')
+    if not has_writable_volume(container, 'blocky_cache', '/app/cache'):
+        stop('wolumen blocky_cache w /app/cache jest zamontowany tylko do odczytu: '
+             'Blocky nie zapisze pobranych list blokowania')
 
 
 def check_monitoring(directory):
@@ -119,12 +129,19 @@ def check_monitoring(directory):
             stop('nie można potwierdzić hasła istniejącej bazy.')
         from configure import read_env
         try:
-            expected = read_env(Path(directory) / 'mariadb.env')['MARIADB_PASSWORD']
+            expected = read_env(Path(directory) / 'mariadb.env')
         except (OSError, ValueError, KeyError) as error:
             stop(f'nie można odczytać hasła z mariadb.env ({type(error).__name__}).')
         actual = dict(value.split('=', 1) for value in env if '=' in value)
-        if actual.get('MARIADB_PASSWORD') != expected:
+        if actual.get('MARIADB_PASSWORD') != expected.get('MARIADB_PASSWORD'):
             stop('hasło istniejącej bazy nie zgadza się z mariadb.env.')
+        # Nazwa użytkownika i bazy z kontenera opisują, na czym zainicjalizowano wolumen. Na
+        # zainicjalizowanym katalogu danych nowy kontener ignoruje te zmienne, więc rozjazd z
+        # mariadb.env wyszedłby dopiero po wymianie kontenera — czyli za późno.
+        for key in ('MARIADB_USER', 'MARIADB_DATABASE'):
+            if key in actual and actual[key] != expected.get(key):
+                stop(f'{key} istniejącej bazy ({actual[key]}) nie zgadza się z mariadb.env '
+                     f'({expected.get(key)}).')
 
 
 def main():

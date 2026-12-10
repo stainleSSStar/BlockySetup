@@ -3,6 +3,9 @@
 # Docker restarts crashed containers by itself (--restart unless-stopped), but it
 # never acts on an "unhealthy" container — a Blocky stuck in list initialisation
 # would keep the DNS port closed until someone intervenes.
+# Blocky has no host probe: it is restarted only on the image HEALTHCHECK status (>= v0.36).
+# Older images report no health status at all, so Docker never marks them unhealthy and the
+# watchdog leaves them alone — the script logs a journal warning when the image has no HEALTHCHECK.
 # MariaDB, Prometheus and Grafana ship no HEALTHCHECK, so Docker keeps reporting them
 # as running even when the service inside is wedged. The watchdog therefore probes
 # those three from the host and keeps its own failure counter next to the Docker one.
@@ -31,9 +34,14 @@ fi
 docker info >/dev/null 2>&1 || exit 0
 
 # Liczniki kolejnych niepowodzeń i restartów bez poprawy. /run jest tymczasowy, więc
-# liczniki giną z rebootem.
+# liczniki giną z rebootem. Brak katalogu stanu oznaczałby liczniki-widma: próg
+# probe_restart_after nigdy nie zostałby osiągnięty, a skrypt udawałby, że pilnuje
+# usług. Dlatego nieudane utworzenie katalogu kończy pracę jawnym błędem.
 state_dir=${BLOCKYSETUP_WATCHDOG_STATE:-/run/blockysetup-watchdog}
-mkdir -p "$state_dir" 2>/dev/null || state_dir=''
+if ! mkdir -p "$state_dir" 2>/dev/null; then
+    logger -p user.err -t blockysetup-watchdog "Nie mogę utworzyć katalogu stanu $state_dir — watchdog nie może pilnować usług." || true
+    exit 1
+fi
 
 have_curl=false
 if command -v curl >/dev/null 2>&1; then have_curl=true; fi
@@ -42,9 +50,11 @@ if command -v curl >/dev/null 2>&1; then have_curl=true; fi
 # zrestartujemy usługę: pojedyncza nieudana kontrola nie może wywołać restartu.
 probe_restart_after=2
 
+# Katalog stanu na tym etapie istnieje (albo skrypt już zakończył pracę), więc liczniki
+# zapisują się zawsze — brak licznika nie może być udawany jako brak awarii.
 counter_get() {
     local file=$1 value=$2
-    if [[ -n $state_dir && -f $state_dir/$file ]]; then
+    if [[ -f $state_dir/$file ]]; then
         value=$(cat "$state_dir/$file" 2>/dev/null || true)
         [[ $value =~ ^[0-9]+$ ]] || value=$2
     fi
@@ -52,16 +62,15 @@ counter_get() {
 }
 
 counter_set() {
-    [[ -n $state_dir ]] || return 0
     printf '%s\n' "$2" > "$state_dir/$1" || true
 }
 
 counter_clear() {
-    [[ -n $state_dir ]] || return 0
     rm -f "$state_dir/$1" || true
 }
 
 # 0: usługa odpowiada, 1: nie odpowiada, 2: brak sondy dla tej usługi.
+# Stan 2 to brak obserwacji, a nie sukces: liczników eskalacji nie wolno wtedy zerować.
 # Trzy próby co 5 s odrzucają chwilowe potknięcie (np. zapis na karcie SD).
 probe_service() {
     local name=$1 attempt
@@ -90,6 +99,15 @@ for name in blocky-db blocky blocky-prometheus blocky-grafana; do
     # Zatrzymany celowo kontener zostaje nietknięty: Docker pamięta ostatni status zdrowia,
     # więc „unhealthy i zatrzymany" nie jest powodem do wskrzeszenia.
     [[ $running == true ]] || continue
+    if [[ $name == blocky ]]; then
+        # Blocky nie ma sondy hosta (wpada w "*) return 2"), więc jedynym wyzwalaczem
+        # restartu jest HEALTHCHECK obrazu. Bez niego zawieszony kontener zostanie
+        # niezauważony — ostrzegamy raz na przebieg.
+        healthcheck=$(docker inspect --format '{{if .Config.Healthcheck}}yes{{else}}no{{end}}' "$name" 2>/dev/null) || healthcheck=''
+        if [[ $healthcheck == no ]]; then
+            logger -p user.err -t blockysetup-watchdog "blocky: obraz nie ma HEALTHCHECK — watchdog nie zrestartuje zawieszonego kontenera." || true
+        fi
+    fi
     health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$name" 2>/dev/null) || continue
     streak=$(docker inspect --format '{{if .State.Health}}{{.State.Health.FailingStreak}}{{else}}0{{end}}' "$name" 2>/dev/null) || continue
 
@@ -125,8 +143,14 @@ for name in blocky-db blocky blocky-prometheus blocky-grafana; do
             logger -t blockysetup-watchdog "$name: $reason — restart" || true
         fi
         docker restart "$name" >/dev/null || true
-    elif [[ $probe_state != 1 ]]; then
-        # Zdrowa obserwacja zeruje liczniki: eskalację restartów i nieudane sondy.
+    elif [[ $probe_state == 0 ]]; then
+        # Prawdziwa obserwacja zdrowia (sonda hosta odpowiedziała) zeruje eskalację:
+        # licznik restartów i licznik nieudanych sond.
+        counter_clear "$name"
+        counter_clear "$name.probe"
+    elif [[ $probe_state == 2 && $health == healthy ]]; then
+        # Brak sondy hosta (stan 2) sam w sobie nie jest zdrowiem i nie zeruje liczników.
+        # Wyjątkiem jest HEALTHCHECK obrazu: usługa naprawdę odpowiedziała.
         counter_clear "$name"
         counter_clear "$name.probe"
     fi

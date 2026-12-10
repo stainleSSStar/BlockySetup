@@ -1,10 +1,32 @@
+import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+LIVE_CONFIG = 'ports: {dns: 53, http: 4000}\n'
+BACKUP_CONFIG = 'ports: {dns: 53, http: 4000}\n# z kopii\n'
+DUMP_FOOTER = '-- Dump completed on 2026-12-10 12:00:00\n'
+
+
+def dump_text(body):
+    """Zrzut z znacznikiem końca: restore.sh odmawia odtworzenia kopii bez znacznika."""
+    return body if '-- Dump completed on' in body else body + DUMP_FOOTER
+
+
+BLOCKY_JSON = json.dumps([{
+    'Config': {'Image': 'ghcr.io/0xerr0r/blocky:v0.38.0'},
+    'HostConfig': {'NetworkMode': 'host'},
+    'Mounts': [{'Type': 'bind', 'Source': '/opt/blocky/config.yml', 'Destination': '/app/config.yml'},
+               {'Type': 'volume', 'Name': 'blocky_cache', 'Destination': '/app/cache'}]}])
+DB_JSON = json.dumps([{
+    'Config': {'Image': 'mariadb:11.4.13'},
+    'Mounts': [{'Type': 'volume', 'Name': 'blocky_db_data', 'Destination': '/var/lib/mysql'}]}])
 
 # Atrapa dockera. Skrypty podmiany wolumenu (blockysetup:swap i powroty) wykonują się
 # naprawdę na katalogach tymczasowych: /dst i /src są podmieniane na FAKE_DST i FAKE_SRC,
@@ -38,10 +60,22 @@ case "$1" in
             *) echo 'ghcr.io/0xerr0r/blocky:v0.38.0' ;;
           esac
           exit 0 ;;
+        *'.State.Running'*) printf '%s\n' "${FAKE_BLOCKY_RUNNING-true}"; exit 0 ;;
       esac
     fi
-    [ -f "$FIXTURES/$2.exists" ] && exit 0 || exit 1
+    [ -f "$FIXTURES/$2.exists" ] || exit 1
+    case "$2" in
+      blocky) printf '%s\n' "$FAKE_BLOCKY_JSON" ;;
+      blocky-db) printf '%s\n' "$FAKE_DB_JSON" ;;
+    esac
+    exit 0
     ;;
+  context)
+    case "$2" in
+      show) printf '%s\n' "${FAKE_CONTEXT-default}" ;;
+      inspect) printf '%s\n' "${FAKE_ENDPOINT-unix:///var/run/docker.sock}" ;;
+    esac
+    exit 0 ;;
   run)
     case "$*" in
       *'id -u'*) printf '%s\n' "${FAKE_OWNER-472:0}"; exit 0 ;;
@@ -55,10 +89,16 @@ case "$1" in
         [ "$FAKE_CLEANUP_FAIL" = yes ] && exit 1
         run_real "$@"
         exit $? ;;
+      *'blockysetup:size'*)
+        printf '%s\n' "${FAKE_VOLUME_DB_SIZE:-$(wc -c < "$FAKE_DST/grafana.db" 2>/dev/null || echo 0)}"
+        exit 0 ;;
       *'blockysetup:swap'*) run_real "$@"; exit $? ;;
       *) [ "$FAKE_VALIDATE" = ok ] && exit 0 || exit 1 ;;
     esac
     ;;
+  start)
+    [ "$FAKE_GRAFANA_START" = fail ] && [ "$2" = blocky-grafana ] && exit 1
+    exit 0 ;;
   exec)
     case "$*" in
       *'test -n'*) [ "$FAKE_ROOT_PASSWORD" = yes ] && exit 0 || exit 1 ;;
@@ -74,6 +114,8 @@ case "$1" in
         esac
         exit 1 ;;
       *skip-column-names*) [ "$FAKE_VERIFY" = ok ] || exit 1; echo "${FAKE_TABLES:-3}"; exit 0 ;;
+      *'DROP DATABASE'*) [ "$FAKE_SCHEMA_DROP" = ok ] && exit 0 || exit 1 ;;
+      *'CREATE DATABASE'*) [ "$FAKE_SCHEMA_CREATE" = ok ] && exit 0 || exit 1 ;;
       *) [ "$FAKE_RESTORE" = ok ] && exit 0 || exit 1 ;;
     esac
     ;;
@@ -134,7 +176,12 @@ class RestoreTests(unittest.TestCase):
         self.folder = Path(self.tmp.name)
         self.base = self.folder / 'opt-blocky'
         self.base.mkdir()
-        (self.base / 'config.yml').write_text('ports: {dns: 53, http: 4000}\n')
+        (self.base / 'monitoring').mkdir()
+        (self.base / 'config.yml').write_text(LIVE_CONFIG)
+        # python3 z testów ma PyYAML i sqlite3: kontrola pochodzenia kopii, portów i integralności.
+        wrapper = self.folder / 'python3'
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        wrapper.chmod(0o755)
         self.backup = self.folder / 'backup'
         self.backup.mkdir()
         # Atrapa wolumenu Grafany: żywe dane, które podmiana ma zastąpić.
@@ -161,7 +208,7 @@ class RestoreTests(unittest.TestCase):
     def snapshot(self, root):
         state = {}
         for path in sorted(root.rglob('*')):
-            state[str(path.relative_to(root))] = path.read_text() if path.is_file() else '<katalog>'
+            state[str(path.relative_to(root))] = path.read_bytes() if path.is_file() else '<katalog>'
         return state
 
     def run_restore(self, *args, fixtures=(), **fakes):
@@ -179,6 +226,7 @@ class RestoreTests(unittest.TestCase):
         for name in fixtures:
             (self.folder / f'{name}.exists').write_text('')
         env = dict(os.environ, PATH=f'{self.folder}:{os.environ["PATH"]}',
+                   DOCKER_HOST='', DOCKER_CONTEXT='',
                    LOG=str(self.folder / 'calls.log'), FIXTURES=str(self.folder),
                    FAKE_TMP=str(self.folder), FAKE_BIN=str(self.bin),
                    FAKE_DST=str(self.volume), FAKE_SRC=str(self.backup / 'blocky-grafana-data'),
@@ -187,7 +235,10 @@ class RestoreTests(unittest.TestCase):
                    FAKE_CREDENTIALS='ok', FAKE_SAFETY_DUMP='ok', FAKE_VERIFY='ok',
                    FAKE_TABLES='3', FAKE_HEALTHCHECK='ok', FAKE_GRAFANA_HEALTH='ok',
                    FAKE_LEFTOVERS='no', FAKE_SWAP_FAIL='none', FAKE_ROLLBACK_FAIL='no',
-                   FAKE_CLEANUP_FAIL='no')
+                   FAKE_CLEANUP_FAIL='no', FAKE_BLOCKY_JSON=BLOCKY_JSON, FAKE_DB_JSON=DB_JSON,
+                   FAKE_BLOCKY_RUNNING='true', FAKE_GRAFANA_START='ok', FAKE_VOLUME_DB_SIZE='',
+                   FAKE_CONTEXT='default', FAKE_ENDPOINT='unix:///var/run/docker.sock',
+                   FAKE_SCHEMA_DROP='ok', FAKE_SCHEMA_CREATE='ok')
         env.update({key.upper(): value for key, value in fakes.items()})
         return subprocess.run(['bash', str(patched), *args], env=env, capture_output=True,
                               text=True, stdin=subprocess.DEVNULL)
@@ -205,21 +256,42 @@ class RestoreTests(unittest.TestCase):
 
     def imports(self):
         return [call for call in self.calls()
-                if 'mariadb -u' in call and 'SELECT 1' not in call and 'mariadb-dump' not in call]
+                if 'mariadb -u' in call and 'SELECT 1' not in call and 'mariadb-dump' not in call
+                and 'DROP DATABASE' not in call and 'CREATE DATABASE blocky' not in call]
 
     def mutations(self):
         return [call for call in self.calls()
                 if call.startswith(('stop', 'start', 'restart')) or 'blockysetup:swap' in call
                 or 'mariadb-dump' in call]
 
-    def write_config_backup(self, text='ports: {dns: 53}\n'):
+    def write_config_backup(self, text=BACKUP_CONFIG, env=None, cache_volume='blocky_cache'):
         (self.backup / 'config').mkdir(exist_ok=True)
         (self.backup / 'config' / 'config.yml').write_text(text)
+        # `containers.json` i `plan.json` z update.py: restore.sh sprawdza po nich, czy kopia
+        # pochodzi z tej instalacji.
+        (self.backup / 'containers.json').write_text(json.dumps({
+            'blocky': {'HostConfig': {'NetworkMode': 'host'},
+                       'Mounts': [{'Type': 'bind', 'Source': str(self.base / 'config.yml'),
+                                   'Destination': '/app/config.yml'},
+                                  {'Type': 'volume', 'Name': cache_volume,
+                                   'Destination': '/app/cache'}]},
+            'blocky-db': {'Mounts': [{'Type': 'volume', 'Name': 'blocky_db_data',
+                                      'Destination': '/var/lib/mysql'}]}}))
+        (self.backup / 'plan.json').write_text(json.dumps(
+            {'blocky': 'ghcr.io/0xerr0r/blocky:v0.38.0'}))
+        if env is not None:
+            monitoring = self.backup / 'config' / 'monitoring'
+            monitoring.mkdir(exist_ok=True)
+            (monitoring / 'mariadb.env').write_text(env)
 
-    def write_grafana_backup(self):
+    def write_grafana_backup(self, scope=None):
         data = self.backup / 'blocky-grafana-data'
         (data / 'plugins').mkdir(parents=True, exist_ok=True)
-        (data / 'grafana.db').write_text('baza z kopii\n')
+        # Prawdziwa baza SQLite: restore.sh sprawdza jej integralność przed podmianą wolumenu.
+        with sqlite3.connect(data / 'grafana.db') as connection:
+            connection.execute('CREATE TABLE user (id INTEGER PRIMARY KEY)')
+        if scope is not None:
+            (self.backup / 'blocky-grafana-data.scope').write_text(scope)
         (data / 'plugins' / 'backup.txt').write_text('wtyczka z kopii\n')
         (data / 'plugins' / 'nazwa ze spacją.txt').write_text('plik ze spacją z kopii\n')
         (data / '.hidden').write_text('ukryty plik z kopii\n')
@@ -278,8 +350,142 @@ class RestoreTests(unittest.TestCase):
         self.write_config_backup()
         result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.base / 'config.yml').read_text(), 'ports: {dns: 53}\n')
+        self.assertEqual((self.base / 'config.yml').read_text(), BACKUP_CONFIG)
         self.assertIn('restart blocky', self.calls())
+
+    def test_remote_docker_is_refused(self):
+        self.write_config_backup()
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',),
+                                  docker_host='tcp://10.0.0.5:2375')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('lokalny Docker', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',),
+                                  fake_endpoint='tcp://10.0.0.5:2375')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('/var/run/docker.sock', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+
+    def test_backup_without_provenance_is_refused(self):
+        (self.backup / 'config').mkdir()
+        (self.backup / 'config' / 'config.yml').write_text(BACKUP_CONFIG)
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie wygląda na kopię tej instalacji', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+
+    def test_backup_with_another_cache_volume_is_refused(self):
+        self.write_config_backup(cache_volume='other_cache')
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('wolumen cache', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+
+    def test_changed_ports_require_confirmation(self):
+        self.write_config_backup(text='ports: {dns: 5353, http: 4000}\n')
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('zmienia porty nasłuchu', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+
+        result = self.run_restore('--backup', str(self.backup), '--config', '--yes',
+                                  fixtures=('blocky',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), 'ports: {dns: 5353, http: 4000}\n')
+
+    def test_stopped_blocky_is_not_started(self):
+        self.write_config_backup()
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',),
+                                  fake_blocky_running='false')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), BACKUP_CONFIG)
+        self.assertIn('zostawiam go zatrzymanym', result.stderr)
+        self.assertFalse(any(call.startswith(('restart', 'start')) for call in self.calls()))
+
+    def test_mariadb_env_is_restored_with_the_configuration(self):
+        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+                                 env='MARIADB_PASSWORD=z-kopii\n')
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        restored = self.base / 'monitoring' / 'mariadb.env'
+        self.assertEqual(restored.read_text(), 'MARIADB_PASSWORD=z-kopii\n')
+        self.assertEqual(oct(restored.stat().st_mode & 0o777), '0o600')
+        previous = list((self.base / 'monitoring').glob('mariadb.env.pre-restore-*'))
+        self.assertEqual([item.read_text() for item in previous], ['MARIADB_PASSWORD=obecne\n'])
+
+    def test_restored_password_that_the_database_rejects_is_reported(self):
+        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+                                 env='MARIADB_PASSWORD=z-kopii\n')
+        result = self.run_restore('--backup', str(self.backup), '--config',
+                                  fixtures=('blocky', 'blocky-db'), fake_credentials='fail')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('nie działa w działającej bazie', result.stderr)
+
+    def test_query_log_without_env_in_the_backup_is_refused(self):
+        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n')
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie zawiera config/monitoring/mariadb.env', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+
+    def test_owner_dump_scope_warns_about_missing_routines(self):
+        (self.backup / 'mariadb.sql').write_text(
+            dump_text('INSERT INTO log_entries VALUES (1);\n'))
+        (self.backup / 'mariadb.sql.scope').write_text('blocky-only-no-routines\n')
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('bez procedur, zdarzeń i wyzwalaczy', result.stderr)
+
+    def test_schema_is_dropped_before_the_import(self):
+        (self.backup / 'mariadb.sql').write_text(
+            dump_text('INSERT INTO log_entries VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.log_text()
+        import_line = self.imports()[0]
+        self.assertLess(log.index('DROP DATABASE IF EXISTS blocky'), log.index(import_line))
+        # Zrzut właściciela nie zawiera CREATE DATABASE: pusty schemat zakładamy sami.
+        self.assertLess(log.index('CREATE DATABASE blocky'), log.index(import_line))
+
+    def test_incomplete_grafana_marker_is_refused(self):
+        self.write_grafana_backup(scope='incomplete\n')
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('niekompletna', result.stderr)
+        self.assertEqual(self.mutations(), [])
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_corrupt_grafana_database_in_the_backup_is_refused(self):
+        self.write_grafana_backup()
+        (self.backup / 'blocky-grafana-data' / 'grafana.db').write_text('ucięta baza\n')
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('uszkodzona albo ucięta', result.stderr)
+        self.assertEqual(self.mutations(), [])
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_grafana_start_failure_rolls_back_to_the_live_volume(self):
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_grafana_start='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie wystartował na odtworzonych danych', result.stderr)
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_fresh_grafana_database_after_restore_rolls_back(self):
+        # Grafana odpowiada, ale ze świeżą bazą: .restore-old jest jedyną kopią danych.
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_volume_db_size='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('ze świeżą bazą', result.stderr)
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
 
     def test_time_is_checked_before_any_service_is_touched(self):
         # Kontrola wstępna wolno czyta stan (inspect, próba hasła), ale zegar musi być
@@ -304,7 +510,7 @@ class RestoreTests(unittest.TestCase):
 
     def test_all_refuses_before_touching_the_configuration_when_grafana_data_is_missing(self):
         self.write_config_backup()
-        (self.backup / 'mariadb.sql').write_text('INSERT INTO x VALUES (1);\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
         result = self.run_restore('--backup', str(self.backup), '--all', '--yes',
                                   fixtures=('blocky', 'blocky-db', 'blocky-grafana'))
         self.assertEqual(result.returncode, 1)
@@ -314,34 +520,41 @@ class RestoreTests(unittest.TestCase):
 
     def test_all_restores_configuration_database_and_grafana(self):
         self.write_config_backup()
-        (self.backup / 'mariadb.sql').write_text('INSERT INTO x VALUES (1);\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
         self.write_grafana_backup()
         result = self.run_restore('--backup', str(self.backup), '--all', '--yes',
                                   fixtures=('blocky', 'blocky-db', 'blocky-grafana'))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.base / 'config.yml').read_text(), 'ports: {dns: 53}\n')
+        self.assertEqual((self.base / 'config.yml').read_text(), BACKUP_CONFIG)
         self.assertEqual(self.snapshot(self.volume), self.backup_state)
         self.assertIn('restart blocky', self.calls())
         self.assertEqual(len(self.imports()), 1)
 
     def test_garbage_dump_is_refused(self):
-        (self.backup / 'mariadb.sql').write_text('<html>502 Bad Gateway</html>\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('<html>502 Bad Gateway</html>\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',))
         self.assertEqual(result.returncode, 1)
         self.assertIn('nie wygląda na zrzut MariaDB', result.stderr)
         self.assertEqual(self.mutations(), [])
 
-    def test_dump_without_completion_marker_is_restored_with_a_warning(self):
+    def test_dump_without_completion_marker_is_refused(self):
         (self.backup / 'mariadb.sql').write_text('INSERT INTO x VALUES (1);\n')
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie ma znacznika końca zrzutu', result.stderr)
+        self.assertEqual(self.mutations(), [])
+
+    def test_dump_without_completion_marker_can_be_forced_explicitly(self):
+        (self.backup / 'mariadb.sql').write_text('INSERT INTO x VALUES (1);\n')
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  '--allow-incomplete-dump', fixtures=('blocky-db',))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('kopia może być ucięta', result.stderr)
 
     def test_root_made_dump_without_root_password_is_refused(self):
         # Zrzut --databases blocky zawiera CREATE DATABASE, którego właściciel schematu nie wykona.
-        (self.backup / 'mariadb.sql').write_text('CREATE DATABASE `blocky`;\nUSE `blocky`;\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('CREATE DATABASE `blocky`;\nUSE `blocky`;\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',), fake_root_password='no')
         self.assertEqual(result.returncode, 1)
@@ -349,9 +562,9 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(self.imports(), [])
 
     def test_full_dump_without_root_password_is_refused(self):
-        (self.backup / 'mariadb.sql').write_text(
+        (self.backup / 'mariadb.sql').write_text(dump_text(
             'CREATE DATABASE /*!32312 IF NOT EXISTS*/ `mysql`;\nUSE `mysql`;\n'
-            'CREATE DATABASE `blocky`;\nUSE `blocky`;\n')
+            'CREATE DATABASE `blocky`;\nUSE `blocky`;\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',), fake_root_password='no')
         self.assertEqual(result.returncode, 1)
@@ -359,7 +572,7 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(self.imports(), [])
 
     def test_broken_credentials_are_reported_before_blocky_is_stopped(self):
-        (self.backup / 'mariadb.sql').write_text('INSERT INTO x VALUES (1);\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',), fake_credentials='fail')
         self.assertEqual(result.returncode, 1)
@@ -367,7 +580,7 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(self.mutations(), [])
 
     def test_single_database_dump_restores_as_owner(self):
-        (self.backup / 'mariadb.sql').write_text('-- blocky only\nINSERT INTO log_entries VALUES (1);\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('-- blocky only\nINSERT INTO log_entries VALUES (1);\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',), fake_root_password='no')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -377,7 +590,7 @@ class RestoreTests(unittest.TestCase):
         self.assertIn('start blocky', calls)
 
     def test_blocky_only_marker_restores_schema_without_touching_grants(self):
-        (self.backup / 'mariadb.sql').write_text('CREATE DATABASE `blocky`;\nUSE `blocky`;\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('CREATE DATABASE `blocky`;\nUSE `blocky`;\n'))
         (self.backup / 'mariadb.sql.scope').write_text('blocky-only\n')
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',))
@@ -388,7 +601,7 @@ class RestoreTests(unittest.TestCase):
         self.assertFalse(any('blocky blocky' in call for call in restore_calls))
 
     def test_blocky_only_dump_without_use_selects_the_database(self):
-        (self.backup / 'mariadb.sql').write_text('INSERT INTO log_entries VALUES (1);\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO log_entries VALUES (1);\n'))
         (self.backup / 'mariadb.sql.scope').write_text('blocky-only\n')
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',))
@@ -396,9 +609,9 @@ class RestoreTests(unittest.TestCase):
         self.assertTrue(any('mariadb -u root blocky' in call for call in self.calls()))
 
     def test_legacy_full_dump_restores_everything_with_a_warning(self):
-        (self.backup / 'mariadb.sql').write_text(
+        (self.backup / 'mariadb.sql').write_text(dump_text(
             'CREATE DATABASE /*!32312 IF NOT EXISTS*/ `mysql`;\nUSE `mysql`;\n'
-            'CREATE DATABASE `blocky`;\nUSE `blocky`;\n')
+            'CREATE DATABASE `blocky`;\nUSE `blocky`;\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -409,7 +622,7 @@ class RestoreTests(unittest.TestCase):
 
     def test_root_made_single_schema_dump_without_marker_is_not_treated_as_full(self):
         # Bez znacznika zrzut --databases blocky ma CREATE DATABASE, ale nie obejmuje schematu mysql.
-        (self.backup / 'mariadb.sql').write_text('CREATE DATABASE `blocky`;\nUSE `blocky`;\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('CREATE DATABASE `blocky`;\nUSE `blocky`;\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -420,7 +633,7 @@ class RestoreTests(unittest.TestCase):
         self.assertFalse(any(call.endswith('blocky') for call in restore_calls))
 
     def test_safety_dump_is_written_before_the_import(self):
-        (self.backup / 'mariadb.sql').write_text('INSERT INTO x VALUES (1);\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -434,15 +647,15 @@ class RestoreTests(unittest.TestCase):
         self.assertIn('Zrzut bezpieczeństwa', result.stdout)
 
     def test_full_scope_safety_dump_covers_every_database(self):
-        (self.backup / 'mariadb.sql').write_text(
-            'CREATE DATABASE /*!32312 IF NOT EXISTS*/ `mysql`;\nUSE `mysql`;\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            'CREATE DATABASE /*!32312 IF NOT EXISTS*/ `mysql`;\nUSE `mysql`;\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('mariadb-dump -u root --all-databases', self.log_text())
 
     def test_failed_safety_dump_aborts_before_the_import_and_restarts_blocky(self):
-        (self.backup / 'mariadb.sql').write_text('INSERT INTO x VALUES (1);\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',), fake_safety_dump='fail')
         self.assertEqual(result.returncode, 1)
@@ -453,7 +666,7 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual([dump.read_text() for dump in dumps], ['incomplete\n'])
 
     def test_truncated_safety_dump_aborts_before_the_import(self):
-        (self.backup / 'mariadb.sql').write_text('INSERT INTO x VALUES (1);\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',), fake_safety_dump='truncated')
         self.assertEqual(result.returncode, 1)
@@ -462,7 +675,7 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(self.imports(), [])
 
     def test_failed_import_keeps_blocky_stopped_and_points_at_the_safety_dump(self):
-        (self.backup / 'mariadb.sql').write_text('INSERT INTO x VALUES (1);\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',), fake_restore='fail')
         self.assertEqual(result.returncode, 1)
@@ -472,8 +685,30 @@ class RestoreTests(unittest.TestCase):
         self.assertNotIn('start blocky', self.calls())
         self.assertIn('stop blocky', self.calls())
 
+    def test_failed_schema_drop_restarts_blocky_and_imports_nothing(self):
+        # Bez własnej obsługi błędu `set -e` zakończyłby skrypt bez komunikatu.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_schema_drop='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Usunięcie schematu blocky przed importem nie powiodło się', result.stderr)
+        self.assertIn('start blocky', self.calls())
+        self.assertEqual(self.imports(), [])
+
+    def test_failed_schema_recreation_keeps_blocky_stopped(self):
+        # Schemat został usunięty, więc start Blocky na pustej bazie tylko utrudniłby powrót.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_schema_create='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie udało się utworzyć go ponownie', result.stderr)
+        self.assertIn('Blocky pozostaje zatrzymany', result.stderr)
+        self.assertIn('pre-restore-', result.stderr)
+        self.assertNotIn('start blocky', self.calls())
+        self.assertEqual(self.imports(), [])
+
     def test_broken_credentials_after_restore_are_reported(self):
-        (self.backup / 'mariadb.sql').write_text('INSERT INTO x VALUES (1);\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',), fake_verify='fail')
         self.assertEqual(result.returncode, 1)
@@ -482,14 +717,14 @@ class RestoreTests(unittest.TestCase):
         self.assertIn('start blocky', self.calls())
 
     def test_empty_schema_after_restore_is_reported(self):
-        (self.backup / 'mariadb.sql').write_text('INSERT INTO x VALUES (1);\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',), fake_tables='0')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('0 tabel', result.stderr)
 
     def test_incomplete_backup_is_refused(self):
-        (self.backup / 'mariadb.sql').write_text('INSERT INTO log_entries VALUES (1);\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO log_entries VALUES (1);\n'))
         (self.backup / 'mariadb.sql.scope').write_text('incomplete\n')
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',))
@@ -509,7 +744,7 @@ class RestoreTests(unittest.TestCase):
                                   fake_lock='busy')
         self.assertEqual(result.returncode, 1)
         self.assertIn('Inna aktualizacja', result.stderr)
-        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.mutations(), [])
 
     def test_grafana_volume_name_comes_from_the_container(self):
         self.write_grafana_backup()

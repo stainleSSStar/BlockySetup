@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -13,6 +14,12 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 configure = m.load('configure')
 retention = m.load('retention')
+
+
+REAL_DUMP = (b'-- MariaDB dump 11.4.13-MariaDB\n'
+             b'CREATE DATABASE IF NOT EXISTS `blocky`;\n'
+             b'USE `blocky`;\n'
+             b'-- Dump completed on 2026-12-10 12:00:00\n')
 
 
 def container(name, image=None, running=True, network='host', volume=None,
@@ -44,15 +51,39 @@ class MigrateTests(unittest.TestCase):
         (self.base / 'config.yml').write_text(
             'ports: {dns: 53, http: 4000}\n'
             'blocking: {loading: {strategy: failOnError}}\n')
+        # Tryb pliku nie może zależeć od umask procesu testów: plan reaguje na 0600.
+        (self.base / 'config.yml').chmod(0o644)
         (self.monitoring / 'mariadb.env').write_text('MARIADB_PASSWORD=secret\n')
         (self.monitoring / 'mariadb.env').chmod(0o600)
         self.config_source = str(self.base / 'config.yml')
 
     @contextlib.contextmanager
-    def env(self, containers, volumes=(), retired=(), labels=None, id_types=(), alter=0):
+    def env(self, containers, volumes=(), retired=(), labels=None, id_types=(), alter=0,
+            image_refs=None, dump_failure=False, password_ok=True):
         labels = labels or {}
+        image_refs = image_refs or {}
         reads = list(id_types)
         self.db_calls = []
+        self.dumps = []
+        self.dumps_at_alter = []
+        self.ready_calls = []
+        self.password_checks = []
+
+        def fake_dump_database(output):
+            if dump_failure:
+                raise subprocess.CalledProcessError(1, ['docker', 'exec'])
+            output.write(REAL_DUMP)
+            return 'blocky-only'
+
+        stub_update = types.SimpleNamespace(
+            dump_database=fake_dump_database,
+            verify_dump=lambda path: self.dumps.append(path),
+            ready=lambda name: self.ready_calls.append(name))
+        modules = {'configure': configure, 'retention': retention, 'update': stub_update}
+
+        def fake_password_works(password):
+            self.password_checks.append(password)
+            return password_ok
 
         def fake_container_state(name):
             return containers.get(name)
@@ -64,8 +95,15 @@ class MigrateTests(unittest.TestCase):
                 return (0, '\n'.join(retired))
             if args[:2] == ('inspect', '--format'):
                 return labels.get(args[-1], (1, ''))
+            if args[:2] == ('image', 'inspect'):
+                references = image_refs.get(args[2])
+                if references is None:
+                    return (1, '')
+                return (0, json.dumps([{'RepoTags': references, 'RepoDigests': []}]))
             if args[:2] == ('exec', 'blocky-db'):
                 self.db_calls.append(args[-1])
+                if 'ALTER' in args[-1]:
+                    self.dumps_at_alter = list(self.dumps)
                 if 'information_schema' in args[-1]:
                     # Kolejne odczyty typu kolumny: detect(), potem weryfikacja w kroku.
                     return (0, reads.pop(0)) if reads else (1, '')
@@ -73,8 +111,11 @@ class MigrateTests(unittest.TestCase):
             return (1, '')
 
         with patch.object(m, 'BASE', self.base), patch.object(m, 'MONITORING', self.monitoring), \
+                patch.object(m, 'BACKUP_ROOT', self.base / 'backups'), \
                 patch.object(m, 'container_state', side_effect=fake_container_state), \
-                patch.object(m, 'run', side_effect=fake_run):
+                patch.object(m, 'run', side_effect=fake_run), \
+                patch.object(m, 'load', side_effect=lambda name: modules[name]), \
+                patch.object(m, 'db_password_works', side_effect=fake_password_works):
             yield m.detect()
 
     def retired_db(self, name, password='secret', volume='blocky_db_data'):
@@ -180,6 +221,154 @@ class MigrateTests(unittest.TestCase):
         self.assertIn(['docker', 'update', '--restart=unless-stopped', 'blocky-db'], commands)
         self.assertIn(['docker', 'start', 'blocky-db'], commands)
 
+    def test_remote_docker_is_refused(self):
+        with patch.dict('os.environ', {'DOCKER_HOST': 'tcp://10.0.0.5:2375'}):
+            with self.assertRaises(ValueError) as caught:
+                self.run_main(('migrate.py',))
+        self.assertIn('lokalny Docker', str(caught.exception))
+
+        with patch.dict('os.environ', {'DOCKER_CONTEXT': 'remote'}):
+            with self.assertRaises(ValueError):
+                self.run_main(('migrate.py', '--apply'),
+                              lock=types.SimpleNamespace(close=lambda: None))
+
+        # Aktywny kontekst wskazuje zdalny demon: plan dotyczyłby innej maszyny.
+        with self.assertRaises(ValueError) as caught:
+            self.run_main(('migrate.py', '--apply'),
+                          lock=types.SimpleNamespace(close=lambda: None),
+                          endpoint='tcp://10.0.0.5:2375')
+        self.assertIn('/var/run/docker.sock', str(caught.exception))
+
+    def test_managed_label_with_a_foreign_image_is_refused(self):
+        # Sama etykieta `io.blockysetup.managed` nie wystarcza: obraz z obcego repozytorium
+        # z tą etykietą byłby potem używany do walidacji konfiguracji.
+        blocky = container('blocky', image='sha256:04a5467be7b9', config_source=self.config_source,
+                           labels={'io.blockysetup.managed': 'true'})
+        with self.env({'blocky': blocky}, volumes=('blocky_cache',),
+                      image_refs={'sha256:image-blocky': ['evil.example/blocky:v0.38.0']}) as state:
+            self.assertTrue(any('nieoczekiwany obraz' in issue for issue in m.blocking_issues(state)))
+
+    def test_managed_label_with_a_digest_from_a_known_repository_is_accepted(self):
+        blocky = container('blocky', image='sha256:04a5467be7b9', config_source=self.config_source,
+                           labels={'io.blockysetup.managed': 'true'})
+        references = ['ghcr.io/0xerr0r/blocky@sha256:' + 'a' * 64]
+        with self.env({'blocky': blocky}, volumes=('blocky_cache',),
+                      image_refs={'sha256:image-blocky': references}) as state:
+            self.assertEqual(m.blocking_issues(state), [])
+
+    def test_database_mount_point_is_checked(self):
+        db = container('blocky-db', mounts=[{'Name': 'blocky_db_data',
+                                             'Destination': '/var/lib/mysql-old'}])
+        with self.env({'blocky': container('blocky', config_source=self.config_source), 'blocky-db': db},
+                      volumes=('blocky_cache', 'blocky_db_data')) as state:
+            self.assertTrue(any('nieoczekiwany wolumen' in issue for issue in m.blocking_issues(state)))
+        action = m._recover('blocky-db-before-20260101T000000000000Z', 'blocky-db')
+        with patch.object(m, 'container_state', return_value=db):
+            with self.assertRaises(ValueError):
+                action()
+
+    def test_recovery_restores_restart_no_before_renaming_back(self):
+        name = 'blocky-db-before-20260101T000000000000Z'
+        with self.env({name: self.retired_db(name)}, volumes=('blocky_db_data',), retired=(name,)):
+            calls = []
+
+            def fake_run(command, **kwargs):
+                calls.append(command)
+                if command[:2] == ['docker', 'start']:
+                    raise subprocess.CalledProcessError(1, command)
+                return types.SimpleNamespace(returncode=0)
+
+            with patch.object(m.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    m._recover(name, 'blocky-db')()
+            # Z `unless-stopped` archiwalny kontener wstałby sam po restarcie hosta.
+            self.assertLess(calls.index(['docker', 'update', '--restart=no', 'blocky-db']),
+                            calls.index(['docker', 'rename', 'blocky-db', name]))
+            self.assertEqual(self.ready_calls, [])
+
+    def test_recovery_waits_for_readiness_after_a_successful_start(self):
+        name = 'blocky-db-before-20260101T000000000000Z'
+        with self.env({name: self.retired_db(name)}, volumes=('blocky_db_data',), retired=(name,)):
+            with patch.object(m.subprocess, 'run',
+                              side_effect=lambda command, **kwargs: types.SimpleNamespace(returncode=0)):
+                m._recover(name, 'blocky-db')()
+        self.assertEqual(self.ready_calls, ['blocky-db'])
+
+    def test_safety_dump_precedes_the_alter(self):
+        self.hardened()
+        containers, volumes = self.with_database()
+        with self.env(containers, volumes=volumes, id_types=('int', 'int', 'bigint')) as state:
+            m.plan(state)[0][2]()
+        self.assertEqual(len(self.dumps), 1)
+        # Zrzut istniał już w chwili wydania ALTER: bez kopii nie ma jak wrócić.
+        self.assertEqual(len(self.dumps_at_alter), 1)
+        dump = self.dumps[0]
+        self.assertEqual(dump.read_bytes(), REAL_DUMP)
+        self.assertEqual((dump.parent / 'mariadb.sql.scope').read_text(), 'blocky-only\n')
+        self.assertEqual(dump.parent.parent, self.base / 'backups')
+        self.assertTrue(dump.parent.name.startswith('pre-migrate-'))
+
+    def test_failed_safety_dump_stops_before_the_alter(self):
+        self.hardened()
+        containers, volumes = self.with_database()
+        with self.env(containers, volumes=volumes, id_types=('int', 'int'), dump_failure=True) as state:
+            with self.assertRaises(subprocess.CalledProcessError):
+                m.plan(state)[0][2]()
+        self.assertFalse(any('ALTER' in call for call in self.db_calls))
+        # Przerwany zrzut zostawia znacznik `incomplete`, którego restore.sh nie przyjmie.
+        scope = next((self.base / 'backups').glob('pre-migrate-*/mariadb.sql.scope'))
+        self.assertEqual(scope.read_text(), 'incomplete\n')
+
+    def test_harden_refuses_when_the_password_from_mariadb_env_is_rejected(self):
+        original = (self.base / 'config.yml').read_text()
+        stub_update = types.SimpleNamespace(ready=lambda name: None)
+        blocky = container('blocky', image='ghcr.io/0xerr0r/blocky:v0.38.0',
+                           config_source=self.config_source)
+        containers = {'blocky': blocky, 'blocky-db': container('blocky-db', volume='blocky_db_data')}
+        with self.env(containers, volumes=('blocky_cache', 'blocky_db_data'), password_ok=False) as state:
+            action = next(step[2] for step in m.plan(state) if step[0] == 'harden-config')
+            with patch.object(m, 'load',
+                              side_effect=lambda name: configure if name == 'configure' else stub_update):
+                with self.assertRaises(ValueError) as caught:
+                    action()
+        self.assertIn('mariadb.env', str(caught.exception))
+        self.assertEqual(self.password_checks, ['secret'])
+        self.assertEqual((self.base / 'config.yml').read_text(), original)
+        self.assertEqual(list(self.base.glob('config.yml.backup-*')), [])
+
+    def test_harden_restores_config_on_keyboard_interrupt(self):
+        original = (self.base / 'config.yml').read_text()
+        stub_update = types.SimpleNamespace(ready=lambda name: None)
+
+        def fake_run(command, **kwargs):
+            if 'validate' in command:
+                raise KeyboardInterrupt
+            return types.SimpleNamespace(returncode=0)
+
+        blocky = container('blocky', image='ghcr.io/0xerr0r/blocky:v0.38.0',
+                           config_source=self.config_source)
+        with self.env({'blocky': blocky}, volumes=('blocky_cache',)) as state:
+            action = next(step[2] for step in m.plan(state) if step[0] == 'harden-config')
+            with patch.object(m, 'load',
+                              side_effect=lambda name: configure if name == 'configure' else stub_update), \
+                    patch.object(m.subprocess, 'run', side_effect=fake_run), \
+                    patch.object(m.sys, 'stderr', io.StringIO()):
+                with self.assertRaises(KeyboardInterrupt):
+                    action()
+        # Przerwanie w trakcie walidacji nie może zostawić utwardzonej konfiguracji.
+        self.assertEqual((self.base / 'config.yml').read_text(), original)
+        self.assertEqual(list(self.base.glob('config.yml.backup-*')), [])
+
+    def test_config_mode_is_normalized(self):
+        (self.base / 'config.yml').chmod(0o600)
+        with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                      volumes=('blocky_cache',)) as state:
+            steps = m.plan(state)
+            self.assertEqual([step[0] for step in steps], ['normalize-config-mode', 'harden-config'])
+            steps[0][2]()
+        # UID 100 w kontenerze musi odczytać config.yml, inaczej Blocky nie wstaje.
+        self.assertEqual((self.base / 'config.yml').stat().st_mode & 0o777, 0o644)
+
     def test_recovery_refuses_password_mismatch(self):
         name = 'blocky-db-before-20260101T000000000000Z'
         with self.env({name: self.retired_db(name, password='other')},
@@ -224,7 +413,8 @@ class MigrateTests(unittest.TestCase):
         # io.blockysetup.managed; bez tego migracja odrzucałaby stan po naszym własnym update.sh.
         blocky = container('blocky', image='sha256:04a5467be7b9', config_source=self.config_source,
                            labels={'io.blockysetup.managed': 'true'})
-        with self.env({'blocky': blocky}, volumes=('blocky_cache',)) as state:
+        with self.env({'blocky': blocky}, volumes=('blocky_cache',),
+                      image_refs={'sha256:image-blocky': ['ghcr.io/0xerr0r/blocky:v0.38.0']}) as state:
             self.assertEqual(m.blocking_issues(state), [])
             self.assertEqual([step[0] for step in m.plan(state)], ['harden-config'])
 
@@ -508,7 +698,7 @@ class MigrateTests(unittest.TestCase):
             self.assertEqual([step[0] for step in m.plan(state)],
                              ['harden-config', 'widen-log-entries-id'])
 
-    def run_main(self, argv, lock=None, containers=None):
+    def run_main(self, argv, lock=None, containers=None, endpoint='unix:///var/run/docker.sock'):
         recorded = []
         stub_update = types.SimpleNamespace(
             check_clock=lambda read_only, ensure_deps=False: recorded.append(
@@ -525,6 +715,10 @@ class MigrateTests(unittest.TestCase):
                 return (0 if args[2] in ('blocky_cache',) else 1, '')
             if args[:2] == ('ps', '-a'):
                 return (0, '')
+            if args[:2] == ('context', 'show'):
+                return (0, 'default\n')
+            if args[:2] == ('context', 'inspect'):
+                return (0, endpoint + '\n')
             return (1, '')
 
         with patch.object(m, 'BASE', self.base), patch.object(m, 'MONITORING', self.monitoring), \

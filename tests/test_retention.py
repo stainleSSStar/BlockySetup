@@ -163,5 +163,34 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(removed, ['blocky-before-20260101T000000000000Z'])
 
 
+    def test_prune_named_keeps_newest_config_backups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for stamp in ('20260101T000000Z', '20260102T000000Z', '20260103T000000Z'):
+                (root / f'config.yml.backup-{stamp}').write_text('x')
+            (root / 'config.yml').write_text('keep me')
+            (root / 'config.yml.pre-restore-20260101T000000Z').write_text('keep me too')
+            removed = r.prune_named(root, r.CONFIG_BACKUP, 2)
+            self.assertEqual(removed, [str(root / 'config.yml.backup-20260101T000000Z')])
+            self.assertTrue((root / 'config.yml.backup-20260103T000000Z').exists())
+            self.assertTrue((root / 'config.yml').exists())
+            self.assertTrue((root / 'config.yml.pre-restore-20260101T000000Z').exists())
+
+    def test_safety_dirs_cover_pre_restore_and_pre_migrate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('pre-restore-20260101T000000Z', 'pre-migrate-20260102T000000Z',
+                         'pre-restore-20260103T000000Z', 'pre-migrate-20260104T000000Z'):
+                (root / name).mkdir()
+            # Katalog ze znacznikiem czasu ma własną regułę, a obca nazwa nie pasuje do żadnej.
+            (root / '20260105T000000Z').mkdir()
+            (root / 'pre-upgrade-20260106T000000Z').mkdir()
+            removed = r.prune_named(root, r.SAFETY_DIR, 2)
+            self.assertEqual(removed, [str(root / 'pre-migrate-20260102T000000Z'),
+                                       str(root / 'pre-restore-20260101T000000Z')])
+            self.assertTrue((root / '20260105T000000Z').exists())
+            self.assertTrue((root / 'pre-upgrade-20260106T000000Z').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

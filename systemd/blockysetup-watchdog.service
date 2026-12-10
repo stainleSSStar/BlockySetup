@@ -6,3 +6,17 @@ Requires=docker.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/blockysetup-watchdog
+# Wiszące `docker exec` albo `curl` nie mogą trzymać jednostki w nieskończoność:
+# trzy próby sondy z pięciosekundowymi przerwami na cztery usługi mieszczą się
+# w kilku minutach, a zacięta usługa zostaje ubita zamiast blokować kolejny przebieg.
+TimeoutStartSec=300
+# Watchdog musi dosięgnąć gniazda Dockera (/run/docker.sock) i zapisać liczniki oraz
+# blokadę w /run, więc /run zostaje zapisywalny mimo ProtectSystem=strict.
+ProtectSystem=strict
+ReadWritePaths=/run
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true
+# Skrypt nie potrzebuje żadnych dodatkowych uprawnień: gniazdo Dockera i katalogi
+# w /run należą do roota, a restart i tak wykonuje demon Dockera.
+CapabilityBoundingSet=

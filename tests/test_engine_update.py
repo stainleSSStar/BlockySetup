@@ -41,7 +41,21 @@ elif name == 'dpkg':
 elif name == 'docker':
     if args[:2] == ['context', 'inspect']: print('unix:///var/run/docker.sock')
     elif args[0] == 'version': print('test-version')
-    elif args[0] == 'ps': pass
+    elif args[0] == 'ps':
+        if mode == 'foreign-container':
+            if '-a' in args:
+                print('my-sidecar\\tUp 2 minutes')
+            else:
+                # Licznik rozróżnia listę sprzed aktualizacji od listy po aktualizacji:
+                # obcy kontener znika z `docker ps` między tymi dwoma zrzutami.
+                counter = os.environ['ENGINE_TEST_STATE']
+                count = 0
+                if os.path.exists(counter):
+                    count = int(open(counter).read().strip() or 0)
+                with open(counter, 'w') as handle:
+                    handle.write(str(count + 1))
+                if count == 0:
+                    print('my-sidecar')
     elif args[0] == 'info' and os.path.exists(os.environ['ENGINE_TEST_DOWN']): sys.exit(1)
 elif name == 'systemctl':
     # Nieudany postinst zostawia demona wyłączonego: start zawodzi, a `docker info` przestaje działać.
@@ -51,6 +65,15 @@ elif name == 'systemctl':
 elif name == 'apt-get':
     if mode == 'apt-fail' and '-y' in args: sys.exit(1)
 '''
+
+# Atrapa kontroli zegara: skrypt woła ją przez `bash`, więc musi być zwykłym skryptem sh.
+CLOCK_STUB = ('#!/bin/sh\n'
+              'echo "[\\"time-sync\\", \\"$1\\"]" >> "$ENGINE_TEST_LOG"\n'
+              'if [ "$ENGINE_TEST_MODE" = clock-fail ]; then\n'
+              "  echo 'Zegar hosta nie jest zsynchronizowany' >&2\n"
+              '  exit 1\n'
+              'fi\n'
+              'exit 0\n')
 
 
 @unittest.skipUnless(os.geteuid() == 0, 'Script requires root')
@@ -75,10 +98,16 @@ class EngineUpdateTests(unittest.TestCase):
                               .replace('/run/blockysetup-update.lock', str(task / 'lock'))
                               .replace('/opt/docker-engine-backups', str(task / 'backups'))
                               .replace('/etc/os-release', str(task / 'os-release')))
+            # Atrapa kontroli zegara: skrypt szuka jej obok siebie, w scripts/.
+            (task / 'scripts').mkdir()
+            stub = task / 'scripts' / 'time-sync.sh'
+            stub.write_text(CLOCK_STUB)
+            stub.chmod(0o755)
             env = dict(os.environ, PATH=str(binary) + ':' + os.environ['PATH'],
                        ENGINE_TEST_LOG=str(task / 'calls'), ENGINE_TEST_MODE=mode,
                        ENGINE_TEST_ARCH=arch, ENGINE_TEST_REPO_CODENAME=repo_codename,
-                       ENGINE_TEST_REPO_ARCH=repo_arch, ENGINE_TEST_DOWN=str(task / 'daemon-down'))
+                       ENGINE_TEST_REPO_ARCH=repo_arch, ENGINE_TEST_DOWN=str(task / 'daemon-down'),
+                       ENGINE_TEST_STATE=str(task / 'ps-counter'))
             env.pop('DOCKER_HOST', None)
             env.pop('DOCKER_CONTEXT', None)
             result = subprocess.run(['bash', str(script), *(['--check'] if check else [])],
@@ -163,6 +192,39 @@ class EngineUpdateTests(unittest.TestCase):
         self.assertIn('Docker nie odpowiada', result.stderr)
         self.assertIn('Kopia:', result.stderr)
         self.assertTrue(backup)
+
+    def test_clock_is_checked_before_the_package_lists_are_refreshed(self):
+        # Po zaniku prądu zegar potrafi wskazywać czas sprzed resetu, a wtedy walidacja
+        # certyfikatów wywraca `apt-get update` po HTTPS.
+        result, calls, _ = self.run_script(check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        clock = next(index for index, call in enumerate(calls) if call[0] == 'time-sync')
+        update = next(index for index, call in enumerate(calls)
+                      if call[0] == 'apt-get' and 'update' in call)
+        self.assertLess(clock, update)
+        # Tryb zapisu doinstalowuje zależności zegara, tak jak install.sh i update.sh.
+        self.assertEqual(calls[clock][1], '--ensure-deps')
+
+    def test_check_mode_uses_the_read_only_clock_check(self):
+        # Podgląd nie może niczego zmieniać na hoście, więc zegar sprawdzamy tylko
+        # do odczytu.
+        result, calls, _ = self.run_script(check=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        clock = next(call for call in calls if call[0] == 'time-sync')
+        self.assertEqual(clock[1], '--check')
+
+    def test_unsynchronised_clock_stops_the_update_before_apt(self):
+        result, calls, _ = self.run_script('clock-fail', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('zegar', result.stderr.lower())
+        self.assertFalse(any(call[0] == 'apt-get' for call in calls))
+
+    def test_unrelated_containers_do_not_fail_the_update(self):
+        # Skrypt odzyskuje wyłącznie cztery usługi BlockySetup: obcy kontener (np.
+        # uruchomiony ręcznie z --restart=no) nie może wykładać aktualizacji.
+        result, calls, _ = self.run_script('foreign-container', check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('my-sidecar', result.stderr)
 
 
 if __name__ == '__main__':

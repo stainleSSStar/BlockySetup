@@ -3,21 +3,24 @@
 
 `blocky healthcheck` potwierdza jedynie, że lokalne zapytanie dostało odpowiedź — nie sprawdza
 kodu odpowiedzi ani tego, czy nazwa zewnętrzna w ogóle się rozwiązuje. Ten moduł wysyła jedno
-zapytanie A po UDP do 127.0.0.1:53 i wymaga RCODE=0 oraz co najmniej jednego rekordu w sekcji
+zapytanie A po UDP do adresu z ports.dns aktywnej konfiguracji (domyślnie 127.0.0.1:53) i wymaga RCODE=0 oraz co najmniej jednego rekordu w sekcji
 odpowiedzi. Używa go `update.py` (przed i po wymianie kontenera Blocky).
 
 Kontrola celowo nie sprawdza list blokujących: przy `blocking.loading.strategy: fast` listy
 dociągają się w tle, więc odpowiedź dla zablokowanej domeny zależy od chwili zapytania.
 """
 import random
+import re
 import socket
 import struct
 import sys
+from pathlib import Path
 
 DEFAULT_NAME = 'example.com'
 DEFAULT_SERVER = '127.0.0.1'
 DEFAULT_PORT = 53
 DEFAULT_TIMEOUT = 5.0
+DEFAULT_CONFIG = '/opt/blocky/config.yml'
 RCODES = {0: 'NOERROR', 1: 'FORMERR', 2: 'SERVFAIL', 3: 'NXDOMAIN', 4: 'NOTIMP', 5: 'REFUSED'}
 
 
@@ -48,8 +51,49 @@ def parse_response(data, ident):
     return flags & 0x000F, ancount
 
 
-def resolve(name=DEFAULT_NAME, server=DEFAULT_SERVER, port=DEFAULT_PORT, timeout=DEFAULT_TIMEOUT):
+def listener_from_config(path=DEFAULT_CONFIG, key='dns', default=None):
+    """
+    `key` wybiera wpis `ports.*` (domyślnie `dns`), a `default` zastępuje domyślny loopback:53.(host, port) z `ports.dns` aktywnej konfiguracji; domyślny loopback, gdy nie da się odczytać.
+
+    Blocky może nasłuchiwać na adresie innym niż 127.0.0.1 (np. 192.168.1.5:53). Sondowanie na
+    sztywno loopbacku dawałoby wtedy fałszywy alarm po każdej aktualizacji i wyłączało wykrywanie
+    regresji DNS.
+    """
+    fallback = (DEFAULT_SERVER, DEFAULT_PORT) if default is None else tuple(default)
+    try:
+        import yaml
+    except ImportError:
+        return fallback
+    try:
+        config = yaml.safe_load(Path(path).read_text()) or {}
+        entries = (config.get('ports') or {}).get(key)
+    except (OSError, ValueError, AttributeError, yaml.YAMLError):
+        return fallback
+    candidates = []
+    for item in (entries if isinstance(entries, list) else [entries]):
+        text = str(item).strip()
+        match = re.fullmatch(r"(?:\[[^\]]+\]|[^:]*):(\d+)", text)
+        if match:
+            candidates.append((text.rsplit(':', 1)[0].strip('[]'), int(match.group(1))))
+        elif text.isdigit():
+            candidates.append(('', int(text)))
+    # Loopback i wszystkie interfejsy są zawsze osiągalne z hosta; adres LAN wybieramy dopiero,
+    # gdy nie ma bezpieczniejszego kandydata.
+    for host, port in candidates:
+        if host in ('', '0.0.0.0', '127.0.0.1', 'localhost'):
+            return fallback[0], port
+    for host, port in candidates:
+        if re.fullmatch(r'\d+\.\d+\.\d+\.\d+', host):
+            return host, port
+    return fallback
+
+
+def resolve(name=DEFAULT_NAME, server=None, port=None, timeout=DEFAULT_TIMEOUT):
     """Zwraca (True, opis) tylko dla RCODE=0 z co najmniej jednym rekordem odpowiedzi."""
+    if server is None or port is None:
+        default_server, default_port = listener_from_config()
+        server = default_server if server is None else server
+        port = default_port if port is None else port
     try:
         ident, query = build_query(name)
     except (UnicodeError, ValueError) as error:

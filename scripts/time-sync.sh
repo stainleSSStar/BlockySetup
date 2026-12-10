@@ -73,13 +73,32 @@ synced() {
 
 active_daemon() {
     local unit
-    for unit in chrony chronyd ntp ntpsec systemd-timesyncd; do
+    # openntpd jest tutaj celowo: jego usługa pilnuje zegara tak samo jak pozostałe,
+    # choć systemd nie wie o niej nic (patrz openntpd_active).
+    for unit in chrony chronyd ntp ntpsec systemd-timesyncd openntpd; do
         if systemctl is-active --quiet "$unit" 2>/dev/null; then
             printf '%s\n' "$unit"
             return 0
         fi
     done
     return 1
+}
+
+# openntpd nie raportuje stanu synchronizacji do systemd-timedated: `NTPSynchronized`
+# zostaje `no`, choć demon pilnuje zegara. Nie ma wtedy niczego lepszego niż stan
+# jednostki demona — to jedyne potwierdzenie, jakie da się zdobyć bez rozmowy z NTP.
+openntpd_active() {
+    systemctl is-active --quiet openntpd 2>/dev/null
+}
+
+# Zegar jest potwierdzony jako zsynchronizowany, gdy potwierdza go systemd
+# (`NTPSynchronized=yes`), a przy openntpd — którego systemd nie zna — sama aktywna
+# jednostka demona.
+clock_synced() {
+    if synced; then
+        return 0
+    fi
+    openntpd_active
 }
 
 # Demony czasu w Debianie wykluczają się nawzajem: systemd-timesyncd, chrony, ntpsec i ntp
@@ -117,7 +136,15 @@ install_timesyncd() {
 }
 
 report() {
-    echo "Zegar hosta zsynchronizowany ($(date -u '+%Y-%m-%d %H:%M:%S UTC'), usługa: $1)."
+    local daemon=$1
+    if [[ $daemon == openntpd ]] && ! synced; then
+        # Jedynym potwierdzeniem jest stan jednostki — mówimy o tym wprost, żeby nie
+        # obiecywać synchronizacji, której systemd nie potwierdził.
+        echo 'Zegar pilnowany przez openntpd, ale systemd nie potwierdza synchronizacji (NTPSynchronized=no).'
+        echo "Stan zegara: $(date -u '+%Y-%m-%d %H:%M:%S UTC')."
+        return 0
+    fi
+    echo "Zegar hosta zsynchronizowany ($(date -u '+%Y-%m-%d %H:%M:%S UTC'), usługa: ${daemon:-nieznana})."
 }
 
 # Instalacja pakietów zegara: `apt-get update` wykonujemy raz na cały przebieg, bo na świeżym
@@ -128,8 +155,14 @@ apt_refresh() {
     if $apt_updated; then
         return 0
     fi
-    apt_updated=true
-    apt-get update || echo 'apt-get update nie powiodło się (błędny zegar albo brak sieci) — próbuję instalację mimo to.' >&2
+    # Flaga oznacza naprawdę wykonane `apt-get update`. Nieudana próba nie może zostać
+    # zapamiętana jako sukces, bo następna instalacja poszłaby po pustych listach APT.
+    if apt-get update; then
+        apt_updated=true
+        return 0
+    fi
+    echo 'apt-get update nie powiodło się (błędny zegar albo brak sieci) — próbuję instalację mimo to.' >&2
+    return 0
 }
 
 apt_install() {
@@ -180,30 +213,36 @@ if $ensure_deps; then
     ensure_dependencies
 fi
 
-if synced; then
-    report "$(active_daemon || echo "${ensured_daemon:-nieznana}")"
-    exit 0
-fi
-
-if $read_only; then
-    # Tryb tylko do odczytu: nie włączamy usługi, nie instalujemy pakietu i nie czekamy.
-    echo 'Zegar hosta nie jest zsynchronizowany (tryb --check: nic nie zmieniono).' >&2
-    timedatectl timesync-status >&2 2>/dev/null || timedatectl status >&2 || true
-    exit 1
-fi
-
+# Który demon pilnuje zegara (albo który właśnie włączamy) — potrzebne do komunikatów.
 daemon=$(active_daemon || true)
 if [[ -z $daemon && -n $ensured_daemon ]]; then
     # `--ensure-deps` już włączył NTP; powtórne `set-ntp` byłoby bezcelowe.
     daemon=$ensured_daemon
 fi
+
+if clock_synced; then
+    report "$daemon"
+    exit 0
+fi
+
+if $read_only; then
+    # Tryb tylko do odczytu: nie włączamy usługi, nie instalujemy pakietu i nie czekamy.
+    if openntpd_active; then
+        echo 'Demon openntpd działa, ale systemd nie potwierdza synchronizacji (NTPSynchronized=no; tryb --check: nic nie zmieniono).' >&2
+    else
+        echo 'Zegar hosta nie jest zsynchronizowany (tryb --check: nic nie zmieniono).' >&2
+    fi
+    timedatectl timesync-status >&2 2>/dev/null || timedatectl status >&2 || true
+    exit 1
+fi
+
 if [[ -z $daemon ]]; then
     # Żadna usługa NTP nie działa: włączamy systemd-timesyncd (domyślna na Raspberry Pi OS
     # i DietPi). Działający chrony/ntpd/ntpsec jest wykrywany wyżej i zostaje bez zmian.
     # Zainstalowany, ale zatrzymany pakiet innego demona czasu wyklucza drugi demon.
     if other=$(installed_daemon); then
-        echo "Zainstalowany jest pakiet $other, ale jego usługa nie działa. Nie włączam drugiego" >&2
-        echo "demona czasu: uruchom tamtą usługę albo świadomie usuń pakiet $other." >&2
+        echo "Zainstalowany jest pakiet $other, ale jego usługa nie działa (demon czasu nie jest uruchomiony)." >&2
+        echo "Nie włączam drugiego demona czasu: uruchom tamtą usługę albo świadomie usuń pakiet $other." >&2
         exit 1
     fi
     if ! timedatectl set-ntp true; then
@@ -225,19 +264,24 @@ if [[ $wait_seconds -gt 0 ]]; then
     attempts=$(( wait_seconds / 2 ))
     (( attempts > 0 )) || attempts=1
     for ((attempt=0; attempt<attempts; attempt++)); do
-        if synced; then
+        if clock_synced; then
             report "$daemon"
             exit 0
         fi
         sleep 2
     done
 fi
-if synced; then
+if clock_synced; then
     report "$daemon"
     exit 0
 fi
 
 echo "Zegar hosta nie został zsynchronizowany w ciągu ${wait_seconds}s (usługa: $daemon)." >&2
+if openntpd_active; then
+    echo 'Demon openntpd działa, ale systemd nie potwierdza synchronizacji (NTPSynchronized=no).' >&2
+else
+    echo "Demon czasu ($daemon) działa, ale synchronizacja nie została potwierdzona." >&2
+fi
 timedatectl timesync-status >&2 2>/dev/null || timedatectl status >&2 || true
 echo "Sprawdź: timedatectl status, systemctl status $daemon oraz łączność z serwerem NTP (UDP 123)." >&2
 echo 'Aby pominąć kontrolę: BLOCKYSETUP_SKIP_TIME_CHECK=1.' >&2
