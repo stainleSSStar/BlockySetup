@@ -133,15 +133,32 @@ retire() {
 }
 
 retire blocky-db
-docker run -d --name blocky-db --label io.blockysetup.managed=true --restart unless-stopped "${log_opts[@]}" \
+# Gdy nowy kontener bazy w ogóle nie powstanie, wolumen nie został jeszcze
+# dotknięty nowym obrazem — powrót do zachowanego kontenera jest bezpieczny.
+recover_db() {
+    docker rm -f blocky-db >/dev/null 2>&1 || true
+    if docker inspect "blocky-db-before-$stamp" >/dev/null 2>&1; then
+        docker rename "blocky-db-before-$stamp" blocky-db
+        docker update --restart=unless-stopped blocky-db >/dev/null
+        docker start blocky-db >/dev/null
+        echo 'Przywrócono poprzedni kontener bazy danych.' >&2
+    fi
+}
+if ! docker run -d --name blocky-db --label io.blockysetup.managed=true --restart unless-stopped "${log_opts[@]}" \
     -p 127.0.0.1:3307:3306 --env-file "$monitoring/mariadb.env" \
-    --mount type=volume,src=blocky_db_data,dst=/var/lib/mysql "$db_image"
+    --mount type=volume,src=blocky_db_data,dst=/var/lib/mysql "$db_image"; then
+    recover_db; exit 1
+fi
 ready=false
 for ((attempt=0; attempt<60; attempt++)); do
     if docker exec blocky-db healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1; then ready=true; break; fi
     sleep 2
 done
-$ready || { echo 'MariaDB nie jest gotowa. Sprawdź docker logs blocky-db'; exit 1; }
+if ! $ready; then
+    # Nowy obraz mógł już zapisać do wolumenu: nie wracamy automatycznie do starego.
+    echo "MariaDB nie jest gotowa. Sprawdź docker logs blocky-db. Poprzedni kontener: blocky-db-before-$stamp" >&2
+    exit 1
+fi
 docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SELECT 1"' >/dev/null
 
 configure_args=(config --directory "$monitoring" --config "$base/config.yml" --blocky-version "$running_version")
