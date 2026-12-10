@@ -1,10 +1,12 @@
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,7 +24,7 @@ def dump_text(body):
 BLOCKY_JSON = json.dumps([{
     'Config': {'Image': 'ghcr.io/0xerr0r/blocky:v0.38.0'},
     'HostConfig': {'NetworkMode': 'host'},
-    'Mounts': [{'Type': 'bind', 'Source': '/opt/blocky/config.yml', 'Destination': '/app/config.yml'},
+    'Mounts': [{'Type': 'bind', 'Source': '@BASE@/config.yml', 'Destination': '/app/config.yml'},
                {'Type': 'volume', 'Name': 'blocky_cache', 'Destination': '/app/cache'}]}])
 DB_JSON = json.dumps([{
     'Config': {'Image': 'mariadb:11.4.13'},
@@ -33,7 +35,7 @@ DB_JSON = json.dumps([{
 # a mv i chown dostają własne atrapy w FAKE_BIN, żeby wstrzyknąć porażkę w wybranej fazie.
 DOCKER = r"""#!/bin/sh
 printf '%s\n' "$*" >> "$LOG"
-[ "$1" = exec ] && cat > /dev/null 2>&1
+[ "$1" = exec ] && cat >> "$FAKE_STDIN_LOG" 2>/dev/null
 
 run_real() {
   script=''; owner=''; state=0
@@ -60,12 +62,15 @@ case "$1" in
             *) echo 'ghcr.io/0xerr0r/blocky:v0.38.0' ;;
           esac
           exit 0 ;;
-        *'.State.Running'*) printf '%s\n' "${FAKE_BLOCKY_RUNNING-true}"; exit 0 ;;
+        *'.State.Running'*)
+          # Stan kontenera trzymamy w pliku: docker stop musi naprawdę zatrzymać Blocky.
+          if [ -f "$FAKE_STATE" ]; then cat "$FAKE_STATE"; else printf '%s\n' "${FAKE_BLOCKY_RUNNING-true}"; fi
+          exit 0 ;;
       esac
     fi
     [ -f "$FIXTURES/$2.exists" ] || exit 1
     case "$2" in
-      blocky) printf '%s\n' "$FAKE_BLOCKY_JSON" ;;
+      blocky) printf '%s\n' "$FAKE_BLOCKY_JSON" | sed -e "s#@BASE@#$FAKE_BASE#g" ;;
       blocky-db) printf '%s\n' "$FAKE_DB_JSON" ;;
     esac
     exit 0
@@ -92,12 +97,33 @@ case "$1" in
       *'blockysetup:size'*)
         printf '%s\n' "${FAKE_VOLUME_DB_SIZE:-$(wc -c < "$FAKE_DST/grafana.db" 2>/dev/null || echo 0)}"
         exit 0 ;;
+      *'blockysetup:content'*)
+        # Zawartość bazy z wolumenu (razem z plikiem WAL), żeby restore.sh mógł porównać
+        # ją z kopią zamiast zgadywać po rozmiarze.
+        if [ -n "$FAKE_CONTENT_DB" ]; then cat "$FAKE_CONTENT_DB" 2>/dev/null
+        else cat "$FAKE_DST/grafana.db" 2>/dev/null; fi
+        printf '\n=== blockysetup:wal===\n'
+        cat "$FAKE_DST/grafana.db-wal" 2>/dev/null || true
+        exit 0 ;;
       *'blockysetup:swap'*) run_real "$@"; exit $? ;;
-      *) [ "$FAKE_VALIDATE" = ok ] && exit 0 || exit 1 ;;
+      *)
+        if [ -n "$FAKE_VALIDATE_MARKER" ]; then : > "$FAKE_VALIDATE_MARKER"; fi
+        if [ -n "$FAKE_VALIDATE_SLEEP" ]; then /bin/sleep "$FAKE_VALIDATE_SLEEP"; fi
+        [ "$FAKE_VALIDATE" = ok ] && exit 0 || exit 1 ;;
     esac
     ;;
   start)
     [ "$FAKE_GRAFANA_START" = fail ] && [ "$2" = blocky-grafana ] && exit 1
+    [ "$2" = blocky ] && printf 'true\n' > "$FAKE_STATE"
+    exit 0 ;;
+  stop)
+    [ "$2" = blocky ] || exit 0
+    [ "$FAKE_STOP_FAIL" = yes ] && exit 1
+    [ "$FAKE_STOP_NOOP" = yes ] && exit 0
+    printf 'false\n' > "$FAKE_STATE"
+    exit 0 ;;
+  restart)
+    [ "$2" = blocky ] && printf 'true\n' > "$FAKE_STATE"
     exit 0 ;;
   exec)
     case "$*" in
@@ -116,6 +142,7 @@ case "$1" in
       *skip-column-names*) [ "$FAKE_VERIFY" = ok ] || exit 1; echo "${FAKE_TABLES:-3}"; exit 0 ;;
       *'DROP DATABASE'*) [ "$FAKE_SCHEMA_DROP" = ok ] && exit 0 || exit 1 ;;
       *'CREATE DATABASE'*) [ "$FAKE_SCHEMA_CREATE" = ok ] && exit 0 || exit 1 ;;
+      *log_entries*) printf '%s\n' "${FAKE_LIVE_LOG_ENTRIES:-0}"; exit 0 ;;
       *) [ "$FAKE_RESTORE" = ok ] && exit 0 || exit 1 ;;
     esac
     ;;
@@ -166,6 +193,21 @@ exit 0
 
 GUARD = "[[ $EUID -eq 0 ]] || { echo 'Uruchom jako root.' >&2; exit 1; }"
 
+# `cp`, które ucina kopię i kończy się sukcesem (przerwane kopiowanie migawki).
+CP_TRUNCATE = """#!/bin/sh
+head -c 4 "$2" > "$3"
+exit 0
+"""
+
+# `cp`, które ucina tylko migawkę mariadb.env; konfigurację kopiuje w całości.
+CP_TRUNCATE_ENV = """#!/bin/sh
+case "$3" in
+  *mariadb.env.pre-restore-*) head -c 4 "$2" > "$3" ;;
+  *) exec /bin/cp "$@" ;;
+esac
+exit 0
+"""
+
 
 class RestoreTests(unittest.TestCase):
     """restore.sh: kontrola wstępna, wycofanie konfiguracji, zrzut bezpieczeństwa i podmiana wolumenu."""
@@ -211,7 +253,8 @@ class RestoreTests(unittest.TestCase):
             state[str(path.relative_to(root))] = path.read_bytes() if path.is_file() else '<katalog>'
         return state
 
-    def run_restore(self, *args, fixtures=(), **fakes):
+    def prepare(self, fixtures=(), **fakes):
+        """Przygotowuje kopię restore.sh i środowisko testu (bez uruchamiania)."""
         script = (ROOT / 'restore.sh').read_text()
         self.assertIn(GUARD, script)
         script = script.replace(GUARD, '# root guard usunięty w kopii testowej')
@@ -238,8 +281,15 @@ class RestoreTests(unittest.TestCase):
                    FAKE_CLEANUP_FAIL='no', FAKE_BLOCKY_JSON=BLOCKY_JSON, FAKE_DB_JSON=DB_JSON,
                    FAKE_BLOCKY_RUNNING='true', FAKE_GRAFANA_START='ok', FAKE_VOLUME_DB_SIZE='',
                    FAKE_CONTEXT='default', FAKE_ENDPOINT='unix:///var/run/docker.sock',
-                   FAKE_SCHEMA_DROP='ok', FAKE_SCHEMA_CREATE='ok')
+                   FAKE_SCHEMA_DROP='ok', FAKE_SCHEMA_CREATE='ok',
+                   FAKE_STATE=str(self.folder / 'blocky.state'),
+                   FAKE_STDIN_LOG=str(self.folder / 'stdin.log'),
+                   FAKE_BASE=str(self.base))
         env.update({key.upper(): value for key, value in fakes.items()})
+        return patched, env
+
+    def run_restore(self, *args, fixtures=(), **fakes):
+        patched, env = self.prepare(fixtures=fixtures, **fakes)
         return subprocess.run(['bash', str(patched), *args], env=env, capture_output=True,
                               text=True, stdin=subprocess.DEVNULL)
 
@@ -257,7 +307,8 @@ class RestoreTests(unittest.TestCase):
     def imports(self):
         return [call for call in self.calls()
                 if 'mariadb -u' in call and 'SELECT 1' not in call and 'mariadb-dump' not in call
-                and 'DROP DATABASE' not in call and 'CREATE DATABASE blocky' not in call]
+                and 'DROP DATABASE' not in call and 'CREATE DATABASE blocky' not in call
+                and 'information_schema' not in call]
 
     def mutations(self):
         return [call for call in self.calls()
@@ -284,12 +335,18 @@ class RestoreTests(unittest.TestCase):
             monitoring.mkdir(exist_ok=True)
             (monitoring / 'mariadb.env').write_text(env)
 
-    def write_grafana_backup(self, scope=None):
+    def write_grafana_backup(self, scope=None, with_data=False):
         data = self.backup / 'blocky-grafana-data'
         (data / 'plugins').mkdir(parents=True, exist_ok=True)
         # Prawdziwa baza SQLite: restore.sh sprawdza jej integralność przed podmianą wolumenu.
         with sqlite3.connect(data / 'grafana.db') as connection:
             connection.execute('CREATE TABLE user (id INTEGER PRIMARY KEY)')
+            if with_data:
+                # Dashboardy i datasourcy: ich wiersze odróżniają bazę odtworzoną od świeżej.
+                connection.execute('CREATE TABLE dashboard (id INTEGER PRIMARY KEY)')
+                connection.execute('CREATE TABLE datasource (id INTEGER PRIMARY KEY)')
+                connection.execute('INSERT INTO dashboard VALUES (1)')
+                connection.execute('INSERT INTO datasource VALUES (1)')
         if scope is not None:
             (self.backup / 'blocky-grafana-data.scope').write_text(scope)
         (data / 'plugins' / 'backup.txt').write_text('wtyczka z kopii\n')
@@ -716,12 +773,210 @@ class RestoreTests(unittest.TestCase):
         # Import się skończył, więc baza nie jest w połowie: Blocky wraca, żeby DNS działał.
         self.assertIn('start blocky', self.calls())
 
-    def test_empty_schema_after_restore_is_reported(self):
+    def test_empty_schema_after_restore_is_an_error(self):
+        # Pusty schemat to nie sukces: import skończył się, ale baza jest pusta.
         (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
         result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
                                   fixtures=('blocky-db',), fake_tables='0')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('0 tabel', result.stderr)
+        self.assertIn('--allow-empty-schema', result.stderr)
+
+    def test_allow_empty_schema_permits_an_empty_schema(self):
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  '--allow-empty-schema', fixtures=('blocky-db',),
+                                  fake_tables='0')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('0 tabel', result.stderr)
+        self.assertIn('start blocky', self.calls())
+
+    def test_dump_without_log_entries_is_refused_before_the_drop(self):
+        # Żywa baza ma log_entries, a zrzut jej nie zawiera: po DROP historia zniknęłaby.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie zawiera tabeli log_entries', result.stderr)
+        self.assertNotIn('DROP DATABASE', self.log_text())
+        self.assertEqual(self.imports(), [])
+        self.assertEqual(self.mutations(), [])
+
+    def test_dump_with_log_entries_is_restored(self):
+        (self.backup / 'mariadb.sql').write_text(
+            dump_text('CREATE TABLE `log_entries` (`id` int);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('DROP DATABASE', self.log_text())
+
+    def test_failed_stop_aborts_before_the_database_is_touched(self):
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_stop_fail='yes')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie udało się zatrzymać', result.stderr)
+        self.assertNotIn('mariadb-dump', self.log_text())
+        self.assertEqual(self.imports(), [])
+
+    def test_stop_that_does_not_take_effect_aborts_before_the_database(self):
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_stop_noop='yes')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('wciąż działa', result.stderr)
+        self.assertNotIn('mariadb-dump', self.log_text())
+        self.assertEqual(self.imports(), [])
+
+    def test_stopped_blocky_stays_stopped_after_the_database_restore(self):
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_blocky_running='false')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('start blocky', self.calls())
+        self.assertNotIn('stop blocky', self.calls())
+
+    def test_password_check_after_restore_uses_the_restored_env(self):
+        # Zrzut wszystkich baz przywraca tabele uprawnień: hasło z odtworzonego mariadb.env
+        # musi być tym, którym logujemy się po imporcie.
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            'CREATE DATABASE /*!32312 IF NOT EXISTS*/ `mysql`;\nUSE `mysql`;\n'))
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=z-pliku\n')
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stdin = (self.folder / 'stdin.log').read_text()
+        self.assertIn('z-pliku', stdin)
+        self.assertNotIn('MYSQL_PWD="$MARIADB_PASSWORD"', self.log_text())
+        # Skrypt mówi, skąd wziął hasło.
+        self.assertIn(f'hasło z pliku {self.base / "monitoring" / "mariadb.env"}', result.stdout)
+
+    def test_all_databases_dump_warns_about_grafana_env(self):
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            'CREATE DATABASE /*!32312 IF NOT EXISTS*/ `mysql`;\nUSE `mysql`;\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('grafana.env', result.stderr)
+        self.assertIn('BlockyLogs', result.stderr)
+
+    def test_safety_directory_contains_the_mariadb_env(self):
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        safety = sorted((self.folder / 'blocky-backups').glob('pre-restore-*'))
+        self.assertEqual(len(safety), 1)
+        copied = safety[0] / 'mariadb.env'
+        self.assertEqual(copied.read_text(), 'MARIADB_PASSWORD=obecne\n')
+        self.assertEqual(oct(copied.stat().st_mode & 0o777), '0o600')
+        self.assertIn('mariadb.env', result.stdout)
+
+    def test_schema_empty_grafana_database_in_the_backup_is_refused(self):
+        self.write_grafana_backup()
+        (self.backup / 'blocky-grafana-data' / 'grafana.db').write_bytes(b'')
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie zawiera żadnej tabeli', result.stderr)
+        self.assertEqual(self.mutations(), [])
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_grafana_database_without_the_user_table_is_refused(self):
+        self.write_grafana_backup()
+        with sqlite3.connect(self.backup / 'blocky-grafana-data' / 'grafana.db') as connection:
+            connection.execute('DROP TABLE user')
+            connection.execute('CREATE TABLE dashboard (id INTEGER PRIMARY KEY)')
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie zawiera tabeli user', result.stderr)
+        self.assertEqual(self.mutations(), [])
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_compacted_grafana_database_does_not_roll_back(self):
+        # Nowa Grafana potrafi skompaktować bazę: rozmiar mniejszy niż kopia, ale treść ta sama.
+        self.write_grafana_backup(with_data=True)
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_volume_db_size='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.snapshot(self.volume), self.backup_state)
+        self.assertNotIn('ze świeżą bazą', result.stderr)
+
+    def test_grafana_with_an_empty_database_in_the_volume_rolls_back(self):
+        # Wolumen ma świeżą bazę: tabele są, ale bez wierszy z kopii.
+        self.write_grafana_backup(with_data=True)
+        fresh = self.folder / 'fresh.db'
+        with sqlite3.connect(fresh) as connection:
+            connection.execute('CREATE TABLE dashboard (id INTEGER PRIMARY KEY)')
+            connection.execute('CREATE TABLE datasource (id INTEGER PRIMARY KEY)')
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_content_db=str(fresh))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('ze świeżą bazą', result.stderr)
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_backup_is_refused_when_the_live_container_does_not_mount_the_config(self):
+        self.write_config_backup()
+        live = json.dumps([{
+            'Config': {'Image': 'ghcr.io/0xerr0r/blocky:v0.38.0'},
+            'HostConfig': {'NetworkMode': 'host'},
+            'Mounts': [{'Type': 'volume', 'Name': 'blocky_cache',
+                        'Destination': '/app/cache'}]}])
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',),
+                                  fake_blocky_json=live)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie wygląda na kopię tej instalacji', result.stderr)
+        self.assertIn('nie montuje', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+
+    def test_restored_config_is_readable_by_the_blocky_image(self):
+        # Obraz Blocky działa jako UID 100: config 0600 wywala walidację i start.
+        self.write_config_backup()
+        (self.base / 'config.yml').chmod(0o600)
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(oct((self.base / 'config.yml').stat().st_mode & 0o777), '0o644')
+        self.assertEqual(oct(self.base.stat().st_mode & 0o777), '0o700')
+
+    @unittest.skipIf(os.geteuid() == 0, 'Test wymaga nieuprzywilejowanego użytkownika')
+    def test_failed_rollback_is_reported_as_a_failure(self):
+        # Nie da się zapisać configu ani przywrócić poprzedniego: skrypt musi to powiedzieć
+        # i wskazać kopię, zamiast raportować sukces.
+        self.write_config_backup()
+        (self.base / 'config.yml').chmod(0o444)
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie udało się', result.stderr)
+        self.assertIn('config.yml.pre-restore-', result.stderr)
+        self.assertNotIn('przywrócono poprzednią', result.stderr)
+
+    def test_signal_rolls_back_the_configuration_and_the_password_file(self):
+        # Sygwał w trakcie walidacji: para config.yml + mariadb.env musi wrócić razem.
+        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+                                 env='MARIADB_PASSWORD=z-kopii\n')
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        marker = self.folder / 'validate.marker'
+        patched, env = self.prepare(fixtures=('blocky',), fake_validate_marker=str(marker),
+                                    fake_validate_sleep='30')
+        process = subprocess.Popen(['bash', str(patched), '--backup', str(self.backup), '--config'],
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   stdin=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.time() + 30
+        while not marker.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), 'restore.sh nie doszedł do walidacji')
+        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        try:
+            _, err = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            self.fail('restore.sh nie zakończył się po sygnale')
+        self.assertEqual(process.returncode, 130, err)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual((self.base / 'monitoring' / 'mariadb.env').read_text(),
+                         'MARIADB_PASSWORD=obecne\n')
 
     def test_incomplete_backup_is_refused(self):
         (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO log_entries VALUES (1);\n'))
@@ -876,6 +1131,54 @@ class RestoreTests(unittest.TestCase):
         self.assertIn('Odtworzono dane Grafany', result.stderr)
         self.assertIn('nie udało się usunąć .restore-old', result.stderr)
         self.assertTrue((self.volume / '.restore-old').is_dir())
+
+    def test_dump_with_another_table_ending_in_log_entries_is_refused(self):
+        # `log_entries_archive` to inna tabela: bramka po nazwie nie może jej przyjąć.
+        (self.backup / 'mariadb.sql').write_text(
+            dump_text('CREATE TABLE `log_entries_archive` (`id` int);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie zawiera tabeli log_entries', result.stderr)
+        self.assertNotIn('DROP DATABASE', self.log_text())
+        self.assertEqual(self.imports(), [])
+        self.assertEqual(self.mutations(), [])
+
+    def test_dump_with_log_entries_without_backticks_is_restored(self):
+        (self.backup / 'mariadb.sql').write_text(
+            dump_text('CREATE TABLE IF NOT EXISTS log_entries (id int);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('DROP DATABASE', self.log_text())
+
+    def test_truncated_config_snapshot_is_refused_before_any_change(self):
+        self.write_config_backup()
+        (self.folder / 'cp').write_text(CP_TRUNCATE)
+        (self.folder / 'cp').chmod(0o755)
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('kopii poprzedniej konfiguracji', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual(list(self.base.glob('config.yml.pre-restore-*')), [])
+        self.assertEqual(self.mutations(), [])
+
+    def test_truncated_password_snapshot_is_refused_before_any_change(self):
+        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+                                 env='MARIADB_PASSWORD=z-kopii\n')
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        (self.folder / 'cp').write_text(CP_TRUNCATE_ENV)
+        (self.folder / 'cp').chmod(0o755)
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('kopii poprzedniego mariadb.env', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual((self.base / 'monitoring' / 'mariadb.env').read_text(),
+                         'MARIADB_PASSWORD=obecne\n')
+        self.assertEqual(list(self.base.glob('config.yml.pre-restore-*')), [])
+        self.assertEqual(list((self.base / 'monitoring').glob('mariadb.env.pre-restore-*')), [])
+        self.assertEqual(self.mutations(), [])
+
 
 
 if __name__ == '__main__':

@@ -5,7 +5,7 @@
 set -euo pipefail
 
 usage() {
-    echo 'Użycie: bash restore.sh --backup KATALOG [--config] [--database] [--grafana] [--all] [--yes] [--allow-incomplete-dump]' >&2
+    echo 'Użycie: bash restore.sh --backup KATALOG [--config] [--database] [--grafana] [--all] [--yes] [--allow-incomplete-dump] [--allow-empty-schema]' >&2
 }
 
 # Każdy argument to osobna linia komunikatu.
@@ -21,6 +21,7 @@ do_database=false
 do_grafana=false
 confirmed=false
 allow_incomplete_dump=false
+allow_empty_schema=false
 while [[ $# -gt 0 ]]; do
     case $1 in
         --backup) [[ $# -ge 2 ]] || { usage; exit 2; }; backup=$2; shift 2 ;;
@@ -30,6 +31,7 @@ while [[ $# -gt 0 ]]; do
         --all) do_config=true; do_database=true; do_grafana=true; shift ;;
         --yes) confirmed=true; shift ;;
         --allow-incomplete-dump) allow_incomplete_dump=true; shift ;;
+        --allow-empty-schema) allow_empty_schema=true; shift ;;
         *) usage; exit 2 ;;
     esac
 done
@@ -145,6 +147,10 @@ else:
                          if item.get('Destination') == '/app/config.yml']
         if not config_mounts or config_mounts[0].get('Source') != str(base / 'config.yml'):
             problems.append(f'kopia nie montowała {base / "config.yml"} w /app/config.yml')
+        live_config_mounts = [item for item in (live_blocky.get('Mounts') or [])
+                              if item.get('Destination') == '/app/config.yml']
+        if not live_config_mounts or live_config_mounts[0].get('Source') != str(base / 'config.yml'):
+            problems.append(f'żywy kontener blocky nie montuje {base / "config.yml"} w /app/config.yml')
         if mount(saved_blocky, '/app/cache') != mount(live_blocky, '/app/cache'):
             problems.append('wolumen cache Blocky w kopii różni się od żywego kontenera')
         saved_network = (saved_blocky.get('HostConfig') or {}).get('NetworkMode')
@@ -209,6 +215,8 @@ db_dump_args=''
 if $do_database; then
     dump=$backup/mariadb.sql
     [[ -s $dump ]] || die "Brak lub pusty plik $dump w kopii."
+    # Backtick zapisujemy jako \140, żeby wzorzec pozostał zwykłym tekstem.
+    bt=$(printf '\140')
     # Sam rozmiar nie wystarczy: zapis na pełnym dysku albo przerwany zrzut zostawia
     # niepusty, ale bezużyteczny plik.
     grep -qE '^(USE |CREATE DATABASE|CREATE TABLE|INSERT INTO|-- MariaDB dump|-- MySQL dump)' "$dump" ||
@@ -228,8 +236,6 @@ if $do_database; then
     if [[ -z $db_scope ]]; then
         # Starsze kopie nie mają znacznika. Pełny zrzut (--all-databases) rozpoznajemy po schemacie
         # mysql: samo CREATE DATABASE występuje również w zrzucie --databases blocky.
-        # Backtick zapisujemy jako \140, żeby wzorzec pozostał zwykłym tekstem.
-        bt=$(printf '\140')
         if grep -qE "^USE ${bt}mysql${bt}|^CREATE DATABASE .*${bt}mysql${bt}" "$dump"; then
             db_scope=all-databases
         else
@@ -249,6 +255,10 @@ if $do_database; then
         $has_root || die 'Ta kopia obejmuje wszystkie bazy i wymaga hasła root, którego kontener nie zna.'
         echo 'Uwaga: kopia obejmuje wszystkie bazy — tabele uprawnień wrócą do stanu z chwili kopii.' >&2
         echo 'Jeśli hasło w mariadb.env zmieniło się po kopii, odtwórz je z katalogu kopii.' >&2
+        echo 'Uwaga: zrzut przywraca hasła z mysql.user, ale grafana.env pozostaje bez zmian.' >&2
+        echo 'Datasource BlockyLogs w Grafanie (monitoring/grafana/provisioning/datasources/blocky.yml) czyta' >&2
+        echo 'hasło z grafana.env i przestanie działać, dopóki hasła nie wrócą do spójności.' >&2
+        echo 'Przywracają to dane Grafany (--grafana) albo ponowne uruchomienie install.sh.' >&2
         db_password_var=MARIADB_ROOT_PASSWORD
         db_user=root
         db_extra=''
@@ -276,6 +286,17 @@ if $do_database; then
     if ! docker exec blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec mariadb -u $db_user -e 'SELECT 1'" >/dev/null 2>&1; then
         die "Użytkownik $db_user nie loguje się hasłem z mariadb.env; nie odtwarzam."
     fi
+    # Żywa baza ma tabelę log_entries: zrzut musi ją zawierać, inaczej po DROP zniknęłaby
+    # cała historia DNS. Sprawdzamy to, zanim cokolwiek zmienimy.
+    live_log_entries=$(docker exec blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec mariadb -u $db_user -N -B -e 'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ${bt}blocky${bt} AND table_name = ${bt}log_entries${bt}'" 2>/dev/null || echo '')
+    # Nazwa tabeli musi kończyć się na granicy słowa: `log_entries_archive` to inna
+    # tabela, a `.*log_entries` przyjmowało ją za historię DNS. Backtick bierzemy z ${bt}.
+    log_entries_pattern="CREATE TABLE (IF NOT EXISTS )?${bt}?log_entries${bt}?([ (]|$)|INSERT INTO ${bt}?log_entries${bt}?([ (]|$)"
+    if [[ $live_log_entries =~ ^[1-9][0-9]*$ ]] &&
+        ! grep -qiE "$log_entries_pattern" "$dump"; then
+        die "Kopia nie zawiera tabeli log_entries, a żywa baza ją ma; nie odtwarzam." \
+            "Baza pozostaje nietknięta. Zrzut: $dump"
+    fi
 fi
 
 grafana_data=''
@@ -295,6 +316,70 @@ if $do_grafana; then
     fi
     [[ -f $grafana_data/grafana.db ]] || die "Kopia nie zawiera $grafana_data/grafana.db; nie odtwarzam."
     command -v python3 >/dev/null || die 'Brak programu: python3 (kontrola integralności kopii Grafany).'
+    # Liczymy wiersze w tabelach dashboard i datasource: świeża baza Grafany nie ma ani
+    # jednego, a odtworzona ma. Sam rozmiar bywa mylący — nowa Grafana potrafi skompaktować
+    # bazę do rozmiaru mniejszego niż kopia.
+    grafana_count_code=$(cat <<'PY'
+import os
+import sqlite3
+import sys
+import tempfile
+
+MARKER = b'\n=== blockysetup:wal===\n'
+TABLES = ('dashboard', 'datasource')
+
+
+def count_rows(path):
+    connection = sqlite3.connect(path)
+    try:
+        names = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not all(table in names for table in TABLES):
+            return None
+        total = 0
+        for table in TABLES:
+            total += connection.execute(
+                'SELECT COUNT(*) FROM "' + table + '"').fetchone()[0]
+        return total
+    finally:
+        connection.close()
+
+
+source = sys.argv[1]
+directory = tempfile.mkdtemp(prefix='blockysetup-grafana-')
+database = os.path.join(directory, 'grafana.db')
+result = None
+try:
+    if source == '-':
+        data = sys.stdin.buffer.read()
+    else:
+        with open(source, 'rb') as handle:
+            data = handle.read()
+    if MARKER in data:
+        payload, wal = data.split(MARKER, 1)
+    else:
+        payload, wal = data, b''
+    with open(database, 'wb') as handle:
+        handle.write(payload)
+    if wal:
+        with open(os.path.join(directory, 'grafana.db-wal'), 'wb') as handle:
+            handle.write(wal)
+    result = count_rows(database)
+except (OSError, sqlite3.Error):
+    result = None
+finally:
+    for name in os.listdir(directory):
+        os.unlink(os.path.join(directory, name))
+    os.rmdir(directory)
+if result is None:
+    raise SystemExit(2)
+print(result)
+PY
+    )
+    # $1: ścieżka do bazy albo '-' (baza ze standardowego wejścia).
+    grafana_count_rows() {
+        python3 -c "$grafana_count_code" "$1"
+    }
     if ! python3 - "$grafana_data/grafana.db" <<'PY'
 import sqlite3
 import sys
@@ -302,6 +387,8 @@ import sys
 try:
     connection = sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True)
     result = connection.execute('PRAGMA quick_check').fetchall()
+    tables = {row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'")}
     connection.close()
 except sqlite3.Error as error:
     print(f'  {error}', file=sys.stderr)
@@ -309,9 +396,18 @@ except sqlite3.Error as error:
 if result != [('ok',)]:
     print(f'  PRAGMA quick_check: {result[:3]}', file=sys.stderr)
     raise SystemExit(1)
+# quick_check przechodzi również pusta baza: wymagamy schematu Grafany, inaczej odtworzenie
+# z kopii kasuje jedyne ocalałe dane, a kontrola rozmiaru niczego nie zauważy.
+if not tables:
+    print('  baza nie zawiera żadnej tabeli', file=sys.stderr)
+    raise SystemExit(1)
+if 'user' not in tables:
+    print('  baza nie zawiera tabeli user', file=sys.stderr)
+    raise SystemExit(1)
 PY
     then
-        die "Baza $grafana_data/grafana.db w kopii jest uszkodzona albo ucięta; nie odtwarzam."
+        die "Baza $grafana_data/grafana.db w kopii jest uszkodzona albo ucięta; nie odtwarzam." \
+            'Kopia bez schematu Grafany (pusta baza albo brak tabeli user) też odpada.'
     fi
     # `wc -c` na BSD/macOS i w busybox wypisuje wiodace spacje: bez ich usuniecia
     # porownanie rozmiarow uznaloby odtworzona baze za swieza i wycofalo poprawne dane.
@@ -361,59 +457,150 @@ write_config() {
     local source=$1
     cat "$source" > "$base/config.yml" || return 1
     sync "$base/config.yml" 2>/dev/null || sync
-    cmp -s "$source" "$base/config.yml"
+    cmp -s "$source" "$base/config.yml" || return 1
+    # Obraz Blocky działa jako UID 100: config 0600 wywala walidację i start. Katalog
+    # zamykamy, bo config.yml niesie DSN z hasłem bazy — jak w install.sh i migrate.py.
+    chmod 0644 "$base/config.yml" || return 1
+    chmod 0700 "$base" || return 1
 }
 
 config_restore_pending=''
-on_interrupt() {
+env_restore_pending=''
+env_replaced=false
+rollback_done=false
+
+# Wspólny powrót pary config.yml + mariadb.env: DSN w config.yml niesie hasło z env,
+# więc oba pliki muszą wrócić razem. Zwraca 1, gdy któraś część nie wróciła.
+rollback_config_pair() {
+    local failed=false
     if [[ -n $config_restore_pending ]]; then
-        write_config "$config_restore_pending" ||
-            echo "Przerwano, ale nie udało się przywrócić konfiguracji; kopia: $config_restore_pending" >&2
+        write_config "$config_restore_pending" || failed=true
     fi
+    if $env_replaced; then
+        if [[ -n $env_restore_pending ]]; then
+            install -m 0600 "$env_restore_pending" "$base/monitoring/mariadb.env" || failed=true
+        else
+            rm -f "$base/monitoring/mariadb.env" || failed=true
+        fi
+    fi
+    if $failed; then return 1; fi
+    return 0
+}
+
+# Powrót tylko raz: kolejne pułapki nie dublują zapisu ani komunikatu.
+try_rollback() {
+    if $rollback_done; then return 0; fi
+    if [[ -z $config_restore_pending ]] && ! $env_replaced; then return 0; fi
+    rollback_done=true
+    echo 'Przywracam poprzednią konfigurację i hasło bazy.' >&2
+    rollback_config_pair
+}
+
+# Ścieżka do ręcznego odtworzenia, gdy powrót się nie udał.
+rollback_hint() {
+    if [[ -n $config_restore_pending ]]; then
+        printf 'Kopia poprzedniej konfiguracji: %s\n' "$config_restore_pending"
+    fi
+    if [[ -n $env_restore_pending ]]; then
+        printf 'Kopia poprzedniego mariadb.env: %s\n' "$env_restore_pending"
+    fi
+    printf 'Odtwórz pliki ręcznie z tych kopii.\n'
+}
+
+rollback_if_pending() {
+    if ! try_rollback; then
+        echo 'Nie udało się przywrócić poprzedniej konfiguracji i hasła bazy.' >&2
+        rollback_hint >&2
+    fi
+    return 0
+}
+
+on_interrupt() {
+    trap - INT TERM EXIT ERR
+    echo 'Przerwano.' >&2
+    rollback_if_pending
     exit 130
 }
+
+on_error() {
+    local status=$1
+    trap - ERR
+    rollback_if_pending
+    exit "$status"
+}
+
+on_exit() {
+    local status=$1
+    trap - EXIT ERR
+    if (( status != 0 )); then
+        rollback_if_pending
+    fi
+    exit "$status"
+}
+
 trap on_interrupt INT TERM
+trap 'on_error $?' ERR
+trap 'on_exit $?' EXIT
 
 if $do_config; then
-    cp -p "$base/config.yml" "$base/config.yml.pre-restore-$stamp"
-    config_restore_pending=$base/config.yml.pre-restore-$stamp
-    env_previous=''
+    config_snapshot=$base/config.yml.pre-restore-$stamp
+    env_snapshot=''
+    if [[ -n $env_source && -f $base/monitoring/mariadb.env ]]; then
+        env_snapshot=$base/monitoring/mariadb.env.pre-restore-$stamp
+    fi
+    # Migawka musi być kompletna, zanim cokolwiek zmienimy: `write_config` porównuje cel
+    # ze źródłem, więc ucięta kopia przeszłaby jako źródło powrotu i skasowała działający
+    # config. Ścieżki powrotu ustawiamy dopiero po kontroli obu kopii.
+    if ! cp -p "$base/config.yml" "$config_snapshot" ||
+        ! cmp -s "$base/config.yml" "$config_snapshot"; then
+        rm -f "$config_snapshot"
+        die 'Nie udało się w całości zapisać kopii poprzedniej konfiguracji; niczego nie zmieniam.'
+    fi
+    if [[ -n $env_snapshot ]]; then
+        if ! cp -p "$base/monitoring/mariadb.env" "$env_snapshot" ||
+            ! cmp -s "$base/monitoring/mariadb.env" "$env_snapshot"; then
+            rm -f "$env_snapshot" "$config_snapshot"
+            die 'Nie udało się w całości zapisać kopii poprzedniego mariadb.env; niczego nie zmieniam.'
+        fi
+    fi
+    config_restore_pending=$config_snapshot
+    env_restore_pending=$env_snapshot
     if [[ -n $env_source ]]; then
         # DSN w config.yml niesie hasło z mariadb.env: para musi pochodzić z tej samej kopii.
-        if [[ -f $base/monitoring/mariadb.env ]]; then
-            env_previous=$base/monitoring/mariadb.env.pre-restore-$stamp
-            cp -p "$base/monitoring/mariadb.env" "$env_previous"
-        fi
+        # Oznaczamy podmianę przed zapisem: przerwany zapis nie może zostawić pary w połowie.
+        env_replaced=true
         install -m 0600 "$env_source" "$base/monitoring/mariadb.env"
     fi
-    restore_previous_config() {
-        write_config "$config_restore_pending" || true
-        if [[ -n $env_source ]]; then
-            if [[ -n $env_previous ]]; then
-                install -m 0600 "$env_previous" "$base/monitoring/mariadb.env"
-            else
-                rm -f "$base/monitoring/mariadb.env"
-            fi
-        fi
-    }
     if ! write_config "$config_source"; then
-        restore_previous_config
+        if ! try_rollback; then
+            die 'Nie udało się zapisać odtwarzanej konfiguracji ani przywrócić poprzedniej.' \
+                "$(rollback_hint)"
+        fi
         config_restore_pending=''
+        env_replaced=false
         die 'Zapis odtwarzanej konfiguracji nie powiódł się; przywrócono poprzednią.' \
             "Kopia: $base/config.yml.pre-restore-$stamp"
     fi
     if ! docker run --rm --network host --mount "type=bind,src=$base/config.yml,dst=/app/config.yml,readonly" \
         "$blocky_image" validate --config /app/config.yml; then
-        restore_previous_config
+        if ! try_rollback; then
+            die 'Kopia nie przeszła walidacji, a przywrócenie poprzedniej konfiguracji i hasła nie udało się.' \
+                "$(rollback_hint)"
+        fi
         config_restore_pending=''
+        env_replaced=false
         echo 'Kopia nie przeszła walidacji; przywrócono poprzednią konfigurację.' >&2
         exit 1
     fi
     if [[ $blocky_was_running == true ]]; then
         if ! docker restart blocky >/dev/null || ! wait_blocky; then
             # Poprawna składniowo konfiguracja też może nie wstać (porty, listy, cache).
-            restore_previous_config
+            if ! try_rollback; then
+                die 'Blocky nie wstał na odtworzonej konfiguracji, a przywrócenie poprzedniej nie udało się.' \
+                    "$(rollback_hint)"
+            fi
             config_restore_pending=''
+            env_replaced=false
             docker restart blocky >/dev/null 2>&1 || true
             echo 'Blocky nie wstał na odtworzonej konfiguracji; przywrócono poprzednią.' >&2
             exit 1
@@ -422,7 +609,6 @@ if $do_config; then
         # Celowo zatrzymany Blocky ma zostać zatrzymany: odtwarzamy plik, nie stan usługi.
         echo 'Kontener blocky był zatrzymany przed odtwarzaniem — zostawiam go zatrzymanym.' >&2
     fi
-    config_restore_pending=''
     if [[ -n $env_source ]] && docker inspect blocky-db >/dev/null 2>&1; then
         restored_password=$(sed -n 's/^MARIADB_PASSWORD=//p' "$base/monitoring/mariadb.env" | head -n 1)
         if [[ -n $restored_password ]] && ! printf '%s\n' "$restored_password" |
@@ -432,12 +618,33 @@ if $do_config; then
                  "Odtwórz bazę z tej samej kopii albo popraw hasło w $base/monitoring/mariadb.env." >&2
         fi
     fi
+    # Para konfiguracja + hasło jest już spójna i sprawdzona: odtwarzanie konfiguracji domknięte.
+    config_restore_pending=''
+    env_replaced=false
     echo "Odtworzono konfigurację z $config_source (poprzednia: $base/config.yml.pre-restore-$stamp)."
 fi
 
 if $do_database; then
-    # Blocky zatrzymujemy na czas zrzutu i importu: nic nie dopisuje się do bazy w połowie.
-    docker stop blocky >/dev/null 2>&1 || true
+    # Stan Blocky czytamy tuż przed operacją na bazie: kontener, który działał, musi zostać
+    # zatrzymany i potwierdzony — inaczej zrzut i import lecą na żywej bazie.
+    db_blocky_state=$(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null || echo '')
+    db_blocky_running=false
+    if [[ $db_blocky_state == true ]]; then db_blocky_running=true; fi
+    # Blocky, które przed odtwarzaniem było zatrzymane, ma zostać zatrzymane.
+    start_blocky_if_was_running() {
+        $db_blocky_running || return 0
+        docker start blocky >/dev/null 2>&1 || true
+    }
+    blocky_restart_note='Blocky pozostaje zatrzymany (tak jak przed odtwarzaniem).'
+    if $db_blocky_running; then blocky_restart_note='Blocky uruchomiony ponownie.'; fi
+    if $db_blocky_running; then
+        if ! docker stop blocky >/dev/null 2>&1; then
+            die 'Nie udało się zatrzymać kontenera blocky; baza pozostaje nietknięta.'
+        fi
+        if [[ $(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null || echo '') != false ]]; then
+            die 'Kontener blocky wciąż działa po docker stop; baza pozostaje nietknięta.'
+        fi
+    fi
     if [[ ! -d $safety_root ]]; then
         mkdir -p "$safety_root"
         chmod 0700 "$safety_root"
@@ -446,17 +653,29 @@ if $do_database; then
     mkdir -p "$safety_dir"
     chmod 0700 "$safety_dir"
     safety_dump=$safety_dir/mariadb.sql
+    # Do katalogu bezpieczeństwa dołączamy hasło obowiązujące w chwili zrzutu: powrót
+    # z tego katalogu musi logować się hasłem pasującym do stanu bazy w zrzucie.
+    safety_env_note=''
+    safety_hint="Powrót do poprzedniego stanu: bash restore.sh --backup $safety_dir --database --yes"
+    if [[ -f $base/monitoring/mariadb.env ]]; then
+        install -m 0600 "$base/monitoring/mariadb.env" "$safety_dir/mariadb.env"
+        safety_env_note="Hasło do powrotu (kopia z chwili zrzutu): $safety_dir/mariadb.env"
+        safety_hint="$safety_hint
+$safety_env_note"
+    fi
     # Znacznik zakresu piszemy przed zrzutem: przerwany zrzut zostawi katalog, który sam
     # restore.sh rozpozna jako niekompletną kopię i odmówi użycia go do odtworzenia.
     printf 'incomplete\n' > "$safety_dir/mariadb.sql.scope"
     if ! docker exec blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec mariadb-dump -u $db_user $db_dump_args" > "$safety_dump"; then
-        docker start blocky >/dev/null 2>&1 || true
-        die 'Zrzut bezpieczeństwa bazy nie powiódł się; nic nie zaimportowano. Blocky uruchomiony ponownie.' \
+        start_blocky_if_was_running
+        die 'Zrzut bezpieczeństwa bazy nie powiódł się; nic nie zaimportowano.' \
+            "$blocky_restart_note" \
             "Plik: $safety_dump"
     fi
     if ! grep -q '^-- Dump completed on' "$safety_dump"; then
-        docker start blocky >/dev/null 2>&1 || true
-        die "Zrzut bezpieczeństwa $safety_dump jest niekompletny; nic nie zaimportowano. Blocky uruchomiony ponownie."
+        start_blocky_if_was_running
+        die "Zrzut bezpieczeństwa $safety_dump jest niekompletny; nic nie zaimportowano." \
+            "$blocky_restart_note"
     fi
     printf '%s\n' "$db_scope" > "$safety_dir/mariadb.sql.scope"
     # Prawdziwe odtworzenie: import na istniejący schemat zostawiłby tabele i wiersze, których
@@ -465,8 +684,9 @@ if $do_database; then
     # zatrzymany, a operator nie wie, w jakim stanie jest baza.
     if ! docker exec blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec mariadb -u $db_user -e 'DROP DATABASE IF EXISTS blocky'" >/dev/null; then
         # DROP DATABASE jest atomowy: schemat blocky pozostał taki jak przed odtwarzaniem.
-        docker start blocky >/dev/null 2>&1 || true
-        die 'Usunięcie schematu blocky przed importem nie powiodło się; nic nie zaimportowano. Blocky uruchomiony ponownie.' \
+        start_blocky_if_was_running
+        die 'Usunięcie schematu blocky przed importem nie powiodło się; nic nie zaimportowano.' \
+            "$blocky_restart_note" \
             "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir"
     fi
     if ! $has_create; then
@@ -476,7 +696,7 @@ if $do_database; then
             die 'Schemat blocky został usunięty, ale nie udało się utworzyć go ponownie; import nie ruszył.' \
                 'Blocky pozostaje zatrzymany: baza blocky nie istnieje.' \
                 "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir" \
-                "Powrót do poprzedniego stanu: bash restore.sh --backup $safety_dir --database --yes"
+                "$safety_hint"
         fi
     fi
     restore_ok=true
@@ -487,21 +707,48 @@ if $do_database; then
         die 'Odtwarzanie bazy nie powiodło się.' \
             'Blocky pozostaje zatrzymany: baza może być częściowo odtworzona.' \
             "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir" \
-            "Powrót do poprzedniego stanu: bash restore.sh --backup $safety_dir --database --yes"
+            "$safety_hint"
     fi
-    # Po odtworzeniu sprawdzamy, czy hasło z mariadb.env nadal działa i czy schemat ma tabele.
-    if ! tables=$(docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky --batch --skip-column-names -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()"'); then
-        docker start blocky >/dev/null 2>&1 || true
+    # Po odtworzeniu sprawdzamy, czy hasło nadal działa i czy schemat ma tabele. Hasło bierzemy
+    # z mariadb.env, który obowiązuje po odtworzeniu: zrzut wszystkich baz przywraca tabele
+    # uprawnień, więc hasło z kontenera mogło już przestać pasować.
+    db_env_file=$base/monitoring/mariadb.env
+    restored_db_password=''
+    password_source='kontenera (zmienna MARIADB_PASSWORD)'
+    if [[ -r $db_env_file ]]; then
+        restored_db_password=$(sed -n 's/^MARIADB_PASSWORD=//p' "$db_env_file" | head -n 1)
+        if [[ -n $restored_db_password ]]; then
+            password_source="pliku $db_env_file"
+        fi
+    fi
+    if [[ -n $restored_db_password ]]; then
+        tables=$(printf '%s\n' "$restored_db_password" |
+            docker exec -i blocky-db sh -c 'read -r MYSQL_PWD && export MYSQL_PWD && exec mariadb --user=blocky --database=blocky --batch --skip-column-names -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()"') || tables=''
+    else
+        tables=$(docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky --batch --skip-column-names -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()"') || tables=''
+    fi
+    if [[ ! $tables =~ ^[0-9]+$ ]]; then
+        start_blocky_if_was_running
         die 'Po odtworzeniu użytkownik blocky nie loguje się hasłem z mariadb.env.' \
+            "Użyte źródło hasła: hasło z $password_source." \
             'Pełny zrzut przywraca też tabele uprawnień — hasła wróciły do stanu z kopii.'
     fi
-    if [[ ! $tables =~ ^[0-9]+$ || $tables == 0 ]]; then
-        echo "Uwaga: schemat blocky ma $tables tabel po odtworzeniu." >&2
+    if [[ $tables == 0 ]]; then
+        if $allow_empty_schema; then
+            echo "Uwaga: schemat blocky ma $tables tabel po odtworzeniu (dopuszczono flagą --allow-empty-schema)." >&2
+        else
+            start_blocky_if_was_running
+            die "Schemat blocky ma $tables tabel po odtworzeniu; odtworzenie uznaję za nieudane." \
+                'Jeśli pusty schemat jest oczekiwany, powtórz odtwarzanie z flagą --allow-empty-schema.' \
+                "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir"
+        fi
     fi
-    docker start blocky >/dev/null 2>&1 || true
-    wait_blocky
+    echo "Kontrola hasła po odtworzeniu: hasło z $password_source."
+    start_blocky_if_was_running
+    if $db_blocky_running; then wait_blocky; fi
     echo "Odtworzono bazę z $dump (zakres: $db_scope)."
     echo "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir (usuń, gdy potwierdzisz dane)."
+    if [[ -n $safety_env_note ]]; then echo "$safety_env_note"; fi
 fi
 
 if $do_grafana; then
@@ -580,6 +827,13 @@ CLEANUP
         stat -c %s /dst/grafana.db 2>/dev/null || echo 0
 SIZE
     )
+    grafana_content_script=$(cat <<'CONTENT'
+        # blockysetup:content
+        cat /dst/grafana.db
+        printf '\n=== blockysetup:wal===\n'
+        cat /dst/grafana.db-wal 2>/dev/null || true
+CONTENT
+    )
     # $1: skrypt sh, $2: argument skryptu, $3: with-source dokłada kopię jako /src.
     grafana_volume_run() {
         local script=$1 arg=$2
@@ -641,7 +895,29 @@ SIZE
         volume_db_size=$(grafana_volume_run "$grafana_size_script" '' 2>/dev/null || echo 0)
         volume_db_size=${volume_db_size//[[:space:]]/}
         [[ $volume_db_size =~ ^[0-9]+$ ]] || volume_db_size=0
-        if (( volume_db_size * 10 < backup_db_size * 9 )); then
+        # Zawartość, nie tylko rozmiar: świeża baza Grafany jest mała, a nowa wersja potrafi
+        # skompaktować prawdziwą bazę do rozmiaru mniejszego niż kopia. Porównujemy więc
+        # wiersze w tabelach dashboard i datasource.
+        backup_rows=$(grafana_count_rows "$grafana_data/grafana.db" 2>/dev/null) || backup_rows=''
+        volume_rows=$(grafana_volume_run "$grafana_content_script" '' 2>/dev/null |
+            grafana_count_rows - 2>/dev/null) || volume_rows=''
+        content_state=unknown
+        if [[ $backup_rows =~ ^[0-9]+$ && $volume_rows =~ ^[0-9]+$ ]]; then
+            if (( backup_rows > 0 && volume_rows == 0 )); then
+                content_state=fresh
+            else
+                content_state=ok
+            fi
+        fi
+        rollback_needed=false
+        if [[ $content_state == fresh ]]; then
+            rollback_needed=true
+            echo 'Odtworzona baza Grafany nie zawiera żadnego dashboardu ani datasource z kopii.' >&2
+        elif [[ $content_state == unknown ]] && (( volume_db_size * 10 < backup_db_size * 9 )); then
+            # Treści nie dało się porównać — zostaje sama kontrola rozmiaru.
+            rollback_needed=true
+        fi
+        if $rollback_needed; then
             # Grafana odpowiada, ale ze świeżą bazą zamiast odtworzonej: .restore-old jest
             # jedyną ocalałą kopią danych, więc nie wolno jej teraz usunąć.
             if grafana_restore_old; then
