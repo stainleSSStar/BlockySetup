@@ -80,6 +80,57 @@ class ConfigurationTests(unittest.TestCase):
                     self.assertIn("log_entries", query)
                     self.assertIn("$__timeFilter(request_ts)", query)
 
+    def test_hardening_sets_fast_strategy_and_loopback_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("ports: {dns: 53, http: 4000}\nblocking: {loading: {strategy: failOnError}}\n")
+            configure.configure(path, "abc123", "v0.38.0")
+            after = yaml.safe_load(path.read_text())
+            self.assertEqual(after["blocking"]["loading"]["strategy"], "fast")
+            self.assertEqual(after["ports"]["http"], "127.0.0.1:4000")
+            self.assertEqual(after["pprof"], {"enable": False})
+            self.assertIsNone(configure.configure(path, "abc123", "v0.38.0"))
+
+    def test_pprof_only_added_for_blocky_with_pprof_support(self):
+        for version, expected in (("v0.35.0", None), ("v0.36.0", {"enable": False}), (None, None)):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "config.yml"
+                path.write_text("ports: {dns: 53, http: 4000}\n")
+                configure.configure(path, "abc123", version)
+                self.assertEqual(yaml.safe_load(path.read_text()).get("pprof"), expected)
+
+    def test_keep_api_lan_leaves_http_listener_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("ports: {dns: 53, http: 4000}\n")
+            configure.configure(path, "abc123", "v0.38.0", keep_api_lan=True)
+            after = yaml.safe_load(path.read_text())
+            self.assertEqual(after["ports"]["http"], 4000)
+            self.assertEqual(after["blocking"]["loading"]["strategy"], "fast")
+
+    def test_listener_forms_with_port_4000_are_accepted(self):
+        self.assertEqual(configure.port_of(4000), 4000)
+        self.assertEqual(configure.port_of("4000"), 4000)
+        self.assertEqual(configure.port_of(":4000"), 4000)
+        self.assertEqual(configure.port_of("127.0.0.1:4000"), 4000)
+        self.assertEqual(configure.port_of("[::1]:4000"), 4000)
+        self.assertEqual(configure.port_of("127.0.0.1:53"), 53)
+        self.assertIsNone(configure.port_of(None))
+        self.assertIsNone(configure.port_of("nie-port"))
+
+    def test_unknown_port_layout_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("ports: {dns: 53, http: 5353}\n")
+            with self.assertRaises(ValueError):
+                configure.configure(path, "abc123")
+
+    def test_parse_version(self):
+        self.assertEqual(configure.parse_version("v0.38.0"), (0, 38, 0))
+        self.assertEqual(configure.parse_version("0.36.1"), (0, 36, 1))
+        self.assertIsNone(configure.parse_version("sha256:abc"))
+        self.assertIsNone(configure.parse_version(None))
+
 
 if __name__ == "__main__":
     unittest.main()

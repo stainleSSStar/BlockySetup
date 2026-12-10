@@ -1,0 +1,8 @@
+[Unit]
+Description=BlockySetup watchdog — restart kontenerów po awarii lub zaniku prądu
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/blockysetup-watchdog

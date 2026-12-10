@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/0xERR0R/blocky/main/docs/config.schema.json
 # Konfiguracja blocky DNS dla sieci lokalnej (Raspberry Pi 5 / DietPi)
-# Zweryfikowana pod kątem blocky v0.35.0
+# Zweryfikowana pod kątem blocky v0.38.0
 
 upstreams:
   init:
@@ -52,7 +52,10 @@ blocking:
       cooldown: 10s
       cachePath: /var/cache/blocky/lists
     concurrency: 8
-    strategy: failOnError
+    # fast: DNS odpowiada natychmiast, a listy ładują się w tle z cache na dysku.
+    # failOnError kończyłoby proces błędem, gdy po zaniku prądu nie ma internetu
+    # albo źródło list jest chwilowo niedostępne — cała sieć traciłaby DNS.
+    strategy: fast
     maxErrorsPerSource: 5
 
 caching:
@@ -83,11 +86,18 @@ dnssec:
 
 ports:
   dns: 53
-  http: 4000
+  # API REST, metryki i DoH tylko na loopbacku: każdy host w LAN mógłby wyłączyć
+  # blokowanie przez /api/blocking/disable. Prometheus i healthcheck używają 127.0.0.1.
+  # Aby wystawić API w LAN, zmień na `http: 4000` (albo użyj --keep-api-lan).
+  http: 127.0.0.1:4000
 
 prometheus:
   enable: true
   path: /metrics
+
+# Profiler Go pod /debug jest domyślnie włączony i wisiałby na porcie HTTP.
+pprof:
+  enable: false
 
 log:
   level: info

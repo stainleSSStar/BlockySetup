@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -25,6 +26,8 @@ SERVICES = {
 }
 RELEASES = {'blocky': '0xERR0R/blocky', 'blocky-prometheus': 'prometheus/prometheus',
             'blocky-grafana': 'grafana/grafana'}
+BACKUP_ROOT = '/opt/blocky-backups'
+DEFAULT_MIN_FREE_GB = 2
 
 
 def docker(*args, **kwargs):
@@ -42,10 +45,23 @@ def version(tag):
     return tuple(map(int, match.groups()))
 
 
-def get_json(url):
-    request = urllib.request.Request(url, headers={'User-Agent': 'BlockySetup-updater'})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+def get_json(url, attempts=3):
+    """Fetch JSON metadata, retrying transient failures and using a token when present."""
+    headers = {'User-Agent': 'BlockySetup-updater'}
+    # The token is read from the environment only; it never reaches logs or argv.
+    token = os.environ.get('BLOCKYSETUP_GITHUB_TOKEN') or os.environ.get('GITHUB_TOKEN')
+    if token and url.startswith('https://api.github.com/'):
+        headers['Authorization'] = f'Bearer {token}'
+    for attempt in range(attempts):
+        try:
+            request = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.load(response)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            if attempt == attempts - 1:
+                # Never echo the exception: it can contain the request headers.
+                raise ValueError(f'Nie udało się pobrać metadanych: {url}')
+            time.sleep(2 ** attempt)
 
 
 def database_tag(series):
@@ -65,6 +81,44 @@ def database_tag(series):
     if not tags:
         raise ValueError(f'Nie znaleziono stabilnej wersji MariaDB {series}')
     return max(tags, key=version)
+
+
+def pull(image, attempts=3):
+    for attempt in range(attempts):
+        try:
+            docker('pull', image)
+            return
+        except subprocess.CalledProcessError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(5 * (attempt + 1))
+
+
+def require_free_space(min_gb, paths=('/opt', '/var/lib/docker')):
+    """Abort before touching services when the backup or image storage is nearly full."""
+    for path in paths:
+        try:
+            usage = shutil.disk_usage(path)
+        except OSError:
+            continue
+        if usage.free < min_gb * 1024 ** 3:
+            raise ValueError(f'Za mało wolnego miejsca w {path}: wymagane co najmniej {min_gb} GiB')
+
+
+def prune_history(args):
+    """Drop old backups and retired containers; never fatal for a finished update."""
+    keep_backups = getattr(args, 'keep_backups', 5)
+    keep_containers = getattr(args, 'keep_containers', 3)
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import retention
+        removed = retention.prune_directories(BACKUP_ROOT, keep_backups)
+        removed_containers = retention.prune_containers(keep_containers)
+        if removed or removed_containers:
+            print(f'Sprzątanie historii: {len(removed)} kopii, '
+                  f'{len(removed_containers)} starych kontenerów.', flush=True)
+    except Exception as error:  # noqa: BLE001 - cleanup must not undo a successful update
+        print(f'Nie posprzątano historii ({type(error).__name__}); kopie pozostają.', file=sys.stderr)
 
 
 def validate_container(name, container):
@@ -177,9 +231,40 @@ def ready(name, timeout=600):
     raise RuntimeError(f'{name}: przekroczono czas startu; sprawdź docker logs {name}')
 
 
+def rollback_blocky(previous, created, name):
+    """Blocky keeps no migrated state, so returning to the previous container is safe."""
+    try:
+        docker('rm', '-f', created)
+    except subprocess.CalledProcessError:
+        pass
+    docker('rename', previous, name)
+    docker('start', name)
+    ready(name)
+
+
+def check_major(name, old_versions, target, allow_major):
+    """Refuse an unattended major upgrade; Grafana 13 migrates storage one way."""
+    if not old_versions:
+        if not allow_major:
+            raise ValueError(f'{name}: nie można ustalić obecnej wersji; użyj --allow-major')
+        return
+    current = max(old_versions)
+    wanted = version(target.rsplit(':', 1)[1])
+    if wanted[0] > current[0] and not allow_major:
+        raise ValueError(f'{name}: aktualizacja {current[0]}.x -> {wanted[0]}.x wymaga --allow-major')
+
+
 def main():
     parser = argparse.ArgumentParser(description='Aktualizuj cztery kontenery; nie aktualizuje systemu ani Docker Engine.')
     parser.add_argument('--check', action='store_true', help='Pokaż wybrane wersje, bez pobierania i zmian')
+    parser.add_argument('--allow-major', action='store_true',
+                        help='Zezwól na aktualizację do nowszej wersji głównej (np. Grafana 12 -> 13)')
+    parser.add_argument('--min-free-gb', type=int, default=DEFAULT_MIN_FREE_GB,
+                        help='Minimalna ilość wolnego miejsca przed kopią i pobieraniem obrazów')
+    parser.add_argument('--keep-backups', type=int, default=5,
+                        help='Ile najnowszych kopii zachować w /opt/blocky-backups')
+    parser.add_argument('--keep-containers', type=int, default=3,
+                        help='Ile najnowszych kontenerów NAZWA-before-DATA zachować dla każdej usługi')
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise ValueError('Uruchom jako root')
@@ -195,6 +280,7 @@ def main():
 
 
 def run_update(args):
+    allow_major = getattr(args, 'allow_major', False)
     containers = {name: inspect('container', name) for name in SERVICES}
     for name, container in containers.items():
         validate_container(name, container)
@@ -223,13 +309,15 @@ def run_update(args):
             old_versions = [version(item.rsplit(':', 1)[1]) for item in candidates
                             if item.startswith(SERVICES[name][0] + ':')
                             and re.fullmatch(r'v?\d+\.\d+\.\d+', item.rsplit(':', 1)[1])]
+        check_major(name, old_versions, target, allow_major)
         if old_versions and version(target.rsplit(':', 1)[1]) < max(old_versions):
             raise ValueError(f'{name}: odmowa obniżenia wersji')
         print(f'{name}: {target}', flush=True)
     if args.check:
         return
+    require_free_space(getattr(args, 'min_free_gb', DEFAULT_MIN_FREE_GB))
     for target in targets.values():
-        docker('pull', target)
+        pull(target)
     new_images = {name: inspect('image', target) for name, target in targets.items()}
     changed = [name for name in SERVICES if containers[name]['Image'] != new_images[name]['Id']]
     if not changed:
@@ -241,7 +329,7 @@ def run_update(args):
            '--entrypoint', '/app/blocky', new_images['blocky']['Id'],
            'validate', '--config', '/app/config.yml')
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
-    backup = Path('/opt/blocky-backups') / stamp
+    backup = Path(BACKUP_ROOT) / stamp
     backup.mkdir(parents=True, mode=0o700)
     shutil.copytree('/opt/blocky', backup / 'config')
     for i, mount in enumerate(containers['blocky']['Mounts']):
@@ -284,11 +372,21 @@ def run_update(args):
             docker('start', created)
             ready(name)
         except BaseException:
+            if name == 'blocky':
+                try:
+                    rollback_blocky(previous, created, name)
+                except BaseException:
+                    print(f'Blocky nie przeszedł kontroli gotowości, a powrót do {previous} też się '
+                          f'nie powiódł. Kopia: {backup}', file=sys.stderr)
+                    raise
+                raise RuntimeError('Blocky nie przeszedł kontroli gotowości; przywrócono poprzedni '
+                                   f'kontener i DNS działa. Kopia: {backup}')
             # A new DB/Grafana may have migrated its volume: never blindly start an old image.
             print(f'Przerwano. Poprzedni kontener: {previous}. Kopia: {backup}. '
                   f'Nie uruchamiaj starszej wersji na zmigrowanych danych.', file=sys.stderr)
             raise
         docker('update', '--restart=no', previous)
+    prune_history(args)
     print('Gotowe. Sprawdź historię i wykresy w Grafanie. Stare kontenery i kopie zachowano.')
 
 

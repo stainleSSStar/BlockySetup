@@ -1,0 +1,9 @@
+[Unit]
+Description=BlockySetup — sprawdzenie dostępnych aktualizacji (bez zmian)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/blockysetup/repo.env
+ExecStart=/bin/sh -c 'exec "${BLOCKYSETUP_REPO:-/root/BlockySetup}/update.sh" --check'

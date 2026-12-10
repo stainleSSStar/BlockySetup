@@ -57,6 +57,18 @@ Hasła i konfiguracja produkcyjna powstają poza checkoutem repozytorium.
 Ponowna instalacja zachowuje hasła oraz wolumeny. Zmiana `GF_SECURITY_ADMIN_PASSWORD` w env nie resetuje
 hasła już istniejącego użytkownika w bazie Grafany.
 
+## API i metryki Blocky
+
+`ports.http` jest domyślnie związany z `127.0.0.1:4000`. REST API Blocky nie ma autoryzacji, więc
+wystawienie go w LAN pozwalałoby każdemu hostowi wyłączyć blokowanie lub wyczyścić cache.
+Prometheus zbiera metryki z `127.0.0.1:4000`, a healthcheck obrazu sprawdza wyłącznie port DNS 53 —
+oba działają niezależnie od tego ustawienia. Profiler Go (`pprof`) jest wyłączony; wymaga Blocky ≥ v0.36.
+
+Aby przywrócić dostęp z LAN: `bash install.sh --keep-api-lan` albo `ports.http: 4000` w aktywnej konfiguracji.
+
+Niedostępna baza historii nie zatrzymuje Blocky: zapisywanie jest ponawiane w tle
+(`queryLog.creationAttempts`, `creationCooldown`).
+
 ## Sprawdzenie pobierania metryk
 
 ```bash

@@ -4,9 +4,19 @@ import argparse
 import datetime
 import os
 from pathlib import Path
+import re
 import secrets
 import sys
 import yaml
+
+# `pprof` exists in Blocky since v0.36.0; older releases reject the unknown key.
+PPROF_MIN_VERSION = (0, 36, 0)
+# Loopback-only HTTP listener: the REST API has no authentication and could
+# otherwise be used by any LAN host to disable blocking or flush the cache.
+API_LOCALHOST = "127.0.0.1:4000"
+# `failOnError` keeps Blocky in initialisation when a list source is unreachable,
+# so the DNS port never opens after a power cut without connectivity.
+LOADING_STRATEGY = "fast"
 
 
 class UniqueLoader(yaml.SafeLoader):
@@ -63,17 +73,39 @@ def credentials(directory):
     return password
 
 
-def configure(path, password):
+def parse_version(text):
+    """Return (major, minor, patch) for a stable tag, or None when it is not one."""
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", (text or "").strip())
+    return tuple(map(int, match.groups())) if match else None
+
+
+def port_of(value):
+    """Accept both a bare port and an [IP]:Port listener definition."""
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    match = re.fullmatch(r"(?:\[[^\]]+\]|[^:]*):(\d+)", text) or re.fullmatch(r"(\d+)", text)
+    return int(match.group(1)) if match else None
+
+
+def configure(path, password, blocky_version=None, keep_api_lan=False):
     original = path.read_text()
     config = yaml.load(original, Loader=UniqueLoader)
     if not isinstance(config, dict):
         raise ValueError("Konfiguracja Blocky musi być mapą YAML")
-    if config.get("ports", {}).get("dns") != 53 or config.get("ports", {}).get("http") != 4000:
+    ports = config.get("ports") or {}
+    if port_of(ports.get("dns")) != 53 or port_of(ports.get("http")) != 4000:
         raise ValueError("Instalator wymaga ports.dns: 53 i ports.http: 4000")
     before = yaml.load(original, Loader=UniqueLoader)
     config.setdefault("prometheus", {}).update(enable=True, path="/metrics")
-    downloads = config.setdefault("blocking", {}).setdefault("loading", {}).setdefault("downloads", {})
-    downloads["cachePath"] = "/app/cache/lists"
+    loading = config.setdefault("blocking", {}).setdefault("loading", {})
+    loading.setdefault("downloads", {})["cachePath"] = "/app/cache/lists"
+    loading["strategy"] = LOADING_STRATEGY
+    version = parse_version(blocky_version)
+    if version is not None and version >= PPROF_MIN_VERSION:
+        config.setdefault("pprof", {})["enable"] = False
+    if not keep_api_lan:
+        config.setdefault("ports", {})["http"] = API_LOCALHOST
     config["queryLog"] = {
         "type": "mysql",
         "target": f"blocky:{password}@tcp(127.0.0.1:3307)/blocky?charset=utf8mb4&parseTime=True&loc=UTC&timeout=15s",
@@ -96,11 +128,15 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=["credentials", "config"])
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--blocky-version",
+                        help="Wersja obrazu Blocky, który będzie używał tej konfiguracji")
+    parser.add_argument("--keep-api-lan", action="store_true",
+                        help="Nie wiąż API HTTP Blocky z 127.0.0.1 (zostaw dostęp z LAN)")
     args = parser.parse_args()
     try:
         password = credentials(args.directory)
         if args.mode == "config":
-            backup = configure(args.config, password)
+            backup = configure(args.config, password, args.blocky_version, args.keep_api_lan)
             print(backup or "")
     except (OSError, ValueError, yaml.YAMLError) as error:
         # YAML parser errors may contain a DSN/password; do not print their excerpts.

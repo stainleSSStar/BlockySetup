@@ -1,0 +1,11 @@
+[Unit]
+Description=BlockySetup — cotygodniowe sprawdzenie aktualizacji
+
+[Timer]
+OnCalendar=Mon *-*-* 03:17:00
+Persistent=true
+AccuracySec=5m
+Unit=blockysetup-update-check.service
+
+[Install]
+WantedBy=timers.target

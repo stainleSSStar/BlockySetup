@@ -2,11 +2,31 @@
 set -euo pipefail
 
 [[ $EUID == 0 ]] || { echo 'Uruchom jako root.' >&2; exit 1; }
-mode=${1:-all}
-[[ $mode == all || $mode == --monitoring-only ]] || { echo 'Użycie: bash install.sh [--monitoring-only]'; exit 1; }
+
+mode=all
+keep_api_lan=false
+with_watchdog=false
+with_update_timer=false
+for argument in "$@"; do
+    case $argument in
+        --monitoring-only) mode=monitoring ;;
+        --keep-api-lan) keep_api_lan=true ;;
+        --with-watchdog) with_watchdog=true ;;
+        --with-update-timer) with_update_timer=true ;;
+        *) echo 'Użycie: bash install.sh [--monitoring-only] [--keep-api-lan] [--with-watchdog] [--with-update-timer]' >&2; exit 1 ;;
+    esac
+done
+
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 base=/opt/blocky
 monitoring=$base/monitoring
+blocky_version=v0.38.0
+blocky_image=ghcr.io/0xerr0r/blocky:$blocky_version
+db_image=mariadb:11.4.14
+prom_image=prom/prometheus:v3.16.0
+grafana_image=grafana/grafana:13.4.0
+min_free_kb=$((2 * 1024 * 1024))
+
 if ! command -v docker >/dev/null; then
     command -v dietpi-software >/dev/null || { echo 'Zainstaluj Docker Engine przed instalacją.'; exit 1; }
     dietpi-software install 162
@@ -17,28 +37,41 @@ if ! python3 -c 'import yaml' >/dev/null 2>&1 || ! command -v curl >/dev/null; t
 fi
 systemctl enable --now docker
 docker info >/dev/null
+
+free_kb=$(df -Pk /opt | awk 'NR==2 {print $4}')
+(( free_kb >= min_free_kb )) || { echo "Za mało wolnego miejsca w /opt (wymagane 2 GiB)."; exit 1; }
+
 mkdir -p "$monitoring"
 if [[ ! -f $base/config.yml ]]; then
     [[ $mode == all ]] || { echo 'Brak /opt/blocky/config.yml'; exit 1; }
     install -m 0644 "$repo/config.yml" "$base/config.yml"
 fi
+
+# Wersja obrazu, który faktycznie będzie używał konfiguracji: pprof wymaga Blocky >= v0.36.
+running_version=$blocky_version
 if docker container inspect blocky >/dev/null 2>&1; then
+    running_image=$(docker inspect --format '{{.Config.Image}}' blocky)
     docker inspect blocky | python3 -c '
 import json,sys
 c=json.load(sys.stdin)[0]
+image=c["Config"]["Image"]
+if not (image.startswith("ghcr.io/0xerr0r/blocky") or image.startswith("ghcr.io/0xERR0R/blocky")
+        or image.startswith("spx01/blocky")):
+    sys.exit("Istniejący kontener musi używać obrazu ghcr.io/0xerr0r/blocky lub spx01/blocky")
 if c["HostConfig"]["NetworkMode"] != "host" or not any(
     m.get("Source")=="/opt/blocky/config.yml" and m.get("Destination")=="/app/config.yml" for m in c["Mounts"]):
     sys.exit("Istniejący blocky musi używać host network i /opt/blocky/config.yml")
 if not any(m.get("Name")=="blocky_cache" and m.get("Destination")=="/app/cache" for m in c["Mounts"]):
-    sys.exit("Istniejący blocky musi używać wolumenu blocky_cache w /app/cache")
-if c["Config"]["Image"] not in ("ghcr.io/0xerr0r/blocky:v0.35.0", "spx01/blocky:v0.35.0"):
-    sys.exit("Instalator obsługuje istniejący kontener Blocky v0.35.0")'
+    sys.exit("Istniejący blocky musi używać wolumenu blocky_cache w /app/cache")'
+    running_version=${running_image##*:}
+    running_version=${running_version%%@*}
 else
     [[ $mode == all ]] || { echo 'Brak kontenera blocky'; exit 1; }
     if ss -H -lntup '( sport = :53 or sport = :4000 )' | grep -q .; then
         echo 'Port 53 lub 4000 zajęty. Rozwiąż konflikt przed instalacją.'; exit 1
     fi
 fi
+
 python3 "$repo/scripts/configure.py" credentials --directory "$monitoring"
 python3 "$repo/scripts/check-containers.py" "$monitoring"
 for item in blocky-db:3307 blocky-prometheus:9090 blocky-grafana:3001; do
@@ -47,18 +80,35 @@ for item in blocky-db:3307 blocky-prometheus:9090 blocky-grafana:3001; do
         echo "Port $port zajęty przez inną usługę. Rozwiąż konflikt przed instalacją."; exit 1
     fi
 done
+
+# Przerwany w połowie poprzedni przebieg zostawia wolumen bez kontenera blocky-db.
+# Odzyskujemy tylko wtedy, gdy zachowany kontener potwierdza hasło z mariadb.env.
 if docker volume inspect blocky_db_data >/dev/null 2>&1 && ! docker inspect blocky-db >/dev/null 2>&1; then
-    echo 'Istnieje wolumen bazy bez kontenera blocky-db. Najpierw odtwórz kontener z jego oryginalnym hasłem.'; exit 1
+    retired=$(docker ps -a --format '{{.Names}}' | grep -E '^blocky-db-before-' | head -n 1 || true)
+    if [[ -z $retired ]]; then
+        echo 'Istnieje wolumen bazy bez kontenera blocky-db. Najpierw odtwórz kontener z jego oryginalnym hasłem.'; exit 1
+    fi
+    if ! python3 - "$monitoring/mariadb.env" "$retired" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+env = dict(line.split("=", 1) for line in Path(sys.argv[1]).read_text().splitlines()
+           if line and not line.startswith("#"))
+raw = subprocess.run(["docker", "inspect", "--format", "{{json .Config.Env}}", sys.argv[2]],
+                     capture_output=True, text=True, check=True).stdout
+actual = dict(value.split("=", 1) for value in json.loads(raw) if "=" in value)
+sys.exit(0 if actual.get("MARIADB_PASSWORD") == env.get("MARIADB_PASSWORD") else 1)
+PY
+    then
+        echo "Kontener $retired ma inne hasło niż mariadb.env. Nie odtwarzam bazy automatycznie."; exit 1
+    fi
+    echo "Odzyskuję bazę z zachowanego kontenera $retired."
 fi
 
 # Retain existing monitoring images; fetch images for new services before replacement.
-db_image=mariadb:11.4.13
-prom_image=prom/prometheus:v3.5.0
-grafana_image=grafana/grafana:12.1.1
 if docker inspect blocky-db >/dev/null 2>&1; then db_image=$(docker inspect --format '{{.Image}}' blocky-db); fi
 if docker inspect blocky-prometheus >/dev/null 2>&1; then prom_image=$(docker inspect --format '{{.Image}}' blocky-prometheus); fi
 if docker inspect blocky-grafana >/dev/null 2>&1; then grafana_image=$(docker inspect --format '{{.Image}}' blocky-grafana); fi
-for image in ghcr.io/0xerr0r/blocky:v0.35.0 "$prom_image" "$grafana_image" "$db_image"; do
+for image in "$blocky_image" "$prom_image" "$grafana_image" "$db_image"; do
     [[ $image == sha256:* ]] && continue
     docker pull "$image"
 done
@@ -70,13 +120,19 @@ cp -R "$repo/monitoring/grafana/provisioning" "$repo/monitoring/grafana/dashboar
 find "$monitoring/grafana" -type d -exec chmod 755 {} +
 find "$monitoring/grafana" -type f -exec chmod 644 {} +
 log_opts=(--log-driver json-file --log-opt max-size=10m --log-opt max-file=3)
-replace() {
+stamp=$(date -u +%Y%m%dT%H%M%S%6NZ)
+
+# Stare kontenery są zachowywane pod nazwą NAZWA-before-DATA zamiast usuwane:
+# przerwany przebieg (np. zanik prądu) nie zostawia osieroconego wolumenu.
+retire() {
     if docker inspect "$1" >/dev/null 2>&1; then
         docker stop "$1" >/dev/null
-        docker rm "$1" >/dev/null
+        docker rename "$1" "$1-before-$stamp"
+        docker update --restart=no "$1-before-$stamp" >/dev/null
     fi
 }
-replace blocky-db
+
+retire blocky-db
 docker run -d --name blocky-db --label io.blockysetup.managed=true --restart unless-stopped "${log_opts[@]}" \
     -p 127.0.0.1:3307:3306 --env-file "$monitoring/mariadb.env" \
     --mount type=volume,src=blocky_db_data,dst=/var/lib/mysql "$db_image"
@@ -88,13 +144,15 @@ done
 $ready || { echo 'MariaDB nie jest gotowa. Sprawdź docker logs blocky-db'; exit 1; }
 docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SELECT 1"' >/dev/null
 
-backup=$(python3 "$repo/scripts/configure.py" config --directory "$monitoring" --config "$base/config.yml")
+configure_args=(config --directory "$monitoring" --config "$base/config.yml" --blocky-version "$running_version")
+$keep_api_lan && configure_args+=(--keep-api-lan)
+backup=$(python3 "$repo/scripts/configure.py" "${configure_args[@]}")
 restore_config() {
     if [[ -n $backup ]]; then cat "$backup" > "$base/config.yml"; fi
     echo 'Przywrócono wcześniejszą konfigurację Blocky.' >&2
 }
 if ! docker run --rm --network host --mount type=bind,src="$base/config.yml",dst=/app/config.yml,readonly \
-    ghcr.io/0xerr0r/blocky:v0.35.0 validate --config /app/config.yml; then
+    "$blocky_image" validate --config /app/config.yml; then
     restore_config; exit 1
 fi
 if docker inspect blocky >/dev/null 2>&1; then
@@ -103,7 +161,7 @@ else
     docker run -d --name blocky --restart unless-stopped --network host --cap-add NET_BIND_SERVICE \
         "${log_opts[@]}" -e TZ=Europe/Warsaw \
         --mount type=bind,src="$base/config.yml",dst=/app/config.yml,readonly \
-        --mount type=volume,src=blocky_cache,dst=/app/cache ghcr.io/0xerr0r/blocky:v0.35.0
+        --mount type=volume,src=blocky_cache,dst=/app/cache "$blocky_image"
 fi
 ready=false
 for ((attempt=0; attempt<60; attempt++)); do
@@ -118,15 +176,16 @@ if ! docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=b
     restore_config; docker restart blocky >/dev/null; exit 1
 fi
 
-replace blocky-prometheus
+retire blocky-prometheus
 docker run -d --name blocky-prometheus --label io.blockysetup.managed=true --restart unless-stopped --network host "${log_opts[@]}" \
     --mount type=bind,src="$monitoring/prometheus.yml",dst=/etc/prometheus/prometheus.yml,readonly \
     --mount type=volume,src=blocky_prometheus_data,dst=/prometheus "$prom_image" \
     --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus \
     --storage.tsdb.retention.time=15d --storage.tsdb.retention.size=2GB --web.listen-address=127.0.0.1:9090
-replace blocky-grafana
+retire blocky-grafana
 docker run -d --name blocky-grafana --label io.blockysetup.managed=true --restart unless-stopped --network host "${log_opts[@]}" \
     --env-file "$monitoring/grafana.env" -e GF_SERVER_HTTP_PORT=3001 -e GF_USERS_ALLOW_SIGN_UP=false \
+    -e GF_SECURITY_COOKIE_SAMESITE=lax -e GF_AUTH_ANONYMOUS_ENABLED=false \
     --mount type=volume,src=blocky_grafana_data,dst=/var/lib/grafana \
     --mount type=bind,src="$monitoring/grafana/provisioning",dst=/etc/grafana/provisioning,readonly \
     --mount type=bind,src="$monitoring/grafana/dashboards",dst=/var/lib/grafana/dashboards,readonly \
@@ -143,7 +202,32 @@ wait_http() {
 }
 wait_http http://127.0.0.1:9090/-/ready blocky-prometheus
 wait_http http://127.0.0.1:3001/api/health blocky-grafana
+
+install_units() {
+    install -m 0755 "$repo/scripts/watchdog.sh" /usr/local/sbin/blockysetup-watchdog
+    install -d -m 0755 /etc/blockysetup
+    printf 'BLOCKYSETUP_REPO=%s\n' "$repo" > /etc/blockysetup/repo.env
+    install -m 0644 "$repo/systemd/blockysetup-watchdog.service" /etc/systemd/system/
+    install -m 0644 "$repo/systemd/blockysetup-update-check.service" /etc/systemd/system/
+    install -m 0644 "$repo/systemd/blockysetup-watchdog.timer" /etc/systemd/system/
+    install -m 0644 "$repo/systemd/blockysetup-update-check.timer" /etc/systemd/system/
+    systemctl daemon-reload
+}
+if $with_watchdog || $with_update_timer; then
+    install_units
+    $with_watchdog && systemctl enable --now blockysetup-watchdog.timer
+    $with_update_timer && systemctl enable --now blockysetup-update-check.timer
+fi
+
+python3 "$repo/scripts/retention.py" --backups /opt/blocky-backups --containers \
+    --keep-backups 5 --keep-containers 3 >/dev/null || echo 'Nie posprzątano historii kopii.' >&2
+
 echo 'Gotowe. Grafana: http://IP_RPI:3001 — login admin.'
 echo 'Nowa instalacja: hasło w /opt/blocky/monitoring/grafana.env (GF_SECURITY_ADMIN_PASSWORD).'
 echo 'Istniejąca Grafana: zachowano dotychczasowe hasło i dane.'
 echo 'Dashboards → Blocky: statystyki oraz historia DNS. Historia zaczyna się od włączenia queryLog.'
+if $keep_api_lan; then
+    echo 'API Blocky pozostało dostępne z LAN (--keep-api-lan).'
+else
+    echo 'API i metryki Blocky są teraz tylko na 127.0.0.1:4000; pprof wyłączony.'
+fi

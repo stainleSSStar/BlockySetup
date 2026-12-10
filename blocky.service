@@ -1,14 +1,19 @@
 [Unit]
 Description=Blocky DNS Proxy
-After=network-online.target
-Wants=network-online.target
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+# Nie restartuj w nieskończoność, gdy konfiguracja jest zepsuta.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=exec
 User=blocky
 Group=blocky
+# Nie otwieraj portu 53 z konfiguracją, która nie przechodzi walidacji.
+ExecStartPre=/usr/local/bin/blocky validate --config /etc/blocky/config.yml
 ExecStart=/usr/local/bin/blocky --config /etc/blocky/config.yml
-Restart=on-failure
+Restart=always
 RestartSec=5
 CacheDirectory=blocky
 AmbientCapabilities=CAP_NET_BIND_SERVICE

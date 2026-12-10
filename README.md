@@ -1,6 +1,6 @@
 # BlockySetup — DNS i monitoring na DietPi
 
-Konfiguracja Blocky v0.35.0 dla Raspberry Pi 5 / 64-bitowego DietPi.
+Konfiguracja Blocky v0.38.0 dla Raspberry Pi 5 / 64-bitowego DietPi.
 Instalator uruchamia cztery kontenery Docker: Blocky, Prometheus, Grafana OSS i MariaDB.
 Grafana automatycznie dostaje źródła danych oraz panele **Blocky — statystyki** i **Blocky — historia DNS**.
 
@@ -20,9 +20,16 @@ Jeśli Docker nie jest zainstalowany, skrypt instaluje go przez `dietpi-software
 Nie wykonuje aktualizacji systemu ani `apt upgrade`.
 Poza DietPi zainstaluj najpierw Docker Engine. Instalator wymaga systemd, apt, Python 3 z PyYAML, curl i ss.
 
-## Dodanie monitoringu do istniejącego Blocky
+Flagi instalatora:
 
-Dla kontenera utworzonego według wcześniejszych instrukcji:
+| Flaga | Działanie |
+|---|---|
+| `--monitoring-only` | dodaje monitoring do istniejącego kontenera Blocky |
+| `--keep-api-lan` | nie wiąże API HTTP Blocky z `127.0.0.1` (domyślnie API jest tylko lokalne) |
+| `--with-watchdog` | instaluje i włącza timer systemd pilnujący kontenerów |
+| `--with-update-timer` | instaluje i włącza cotygodniowe sprawdzanie dostępnych aktualizacji |
+
+## Dodanie monitoringu do istniejącego Blocky
 
 ```bash
 git clone https://github.com/stainleSSStar/BlockySetup.git /root/BlockySetup
@@ -32,20 +39,36 @@ bash install.sh --monitoring-only
 
 Jeśli checkout już istnieje, zamiast klonowania wykonaj `cd /root/BlockySetup && git pull --ff-only`.
 
-Instalator wymaga kontenera `blocky` v0.35.0 z `--network host`, pliku `/opt/blocky/config.yml`
-zamontowanego jako `/app/config.yml` i wolumenu `blocky_cache` w `/app/cache`.
-Porty DNS i HTTP w konfiguracji muszą wynosić odpowiednio 53 i 4000.
+Instalator wymaga kontenera `blocky` z obrazem `ghcr.io/0xerr0r/blocky` lub `spx01/blocky`,
+z `--network host`, pliku `/opt/blocky/config.yml` zamontowanego jako `/app/config.yml`
+i wolumenu `blocky_cache` w `/app/cache`. Porty DNS i HTTP w konfiguracji muszą wynosić 53 i 4000.
 
 Zachowuje upstreamy, listy i grupy klientów. Włącza eksport metryk oraz historię do MariaDB,
 ustawia cache na `/app/cache/lists`, a przed zmianą zapisuje kopię `/opt/blocky/config.yml.backup-*`.
 Istniejącą sekcję `queryLog` zastępuje, zamiast dopisywać powtórzony klucz YAML.
 Waliduje konfigurację i sprawdza DNS; przy nieudanym starcie przywraca poprzednią konfigurację.
-Włączenie historii wymaga jednego krótkiego restartu Blocky.
 
 Kontenery monitoringu o nazwach `blocky-db`, `blocky-prometheus` i `blocky-grafana` są odtwarzane
 z zachowaniem ich wolumenów i istniejących obrazów. Dotychczasowe hasło Grafany pozostaje aktywne.
 Skrypt sprawdza obrazy, wolumeny oraz hasło bazy przed zastąpieniem istniejących kontenerów.
 Nie usuwa wolumenów. Nie nadpisuje pliku `mariadb.env` z wcześniejszej instrukcji.
+
+Stare kontenery nie są usuwane, tylko zachowywane pod nazwą `NAZWA-before-DATA` z wyłączonym
+autostartem. Dzięki temu przerwany przebieg (np. zanik prądu w połowie instalacji) nie zostawia
+osieroconego wolumenu bazy — kolejne uruchomienie odzyskuje kontener, jeśli jego hasło zgadza się
+z `mariadb.env`.
+
+## Utwardzenie konfiguracji (odporne na zanik prądu)
+
+| Ustawienie | Dlaczego |
+|---|---|
+| `blocking.loading.strategy: fast` | Przy `failOnError` Blocky, któremu po restarcie nie uda się pobrać list, **nigdy nie otwiera portu 53** — kontener działa, healthcheck zgłasza błąd, a Docker go nie restartuje. Przy `fast` DNS odpowiada od razu, a listy ładują się w tle z cache na dysku. |
+| `pprof.enable: false` | Profiler Go pod `/debug` jest domyślnie włączony i byłby wystawiony na port HTTP. Wymaga Blocky ≥ v0.36 — starszy obraz odrzuca ten klucz. |
+| `ports.http: 127.0.0.1:4000` | REST API Blocky nie ma autoryzacji: każdy host w LAN mógł wyłączyć blokowanie (`/api/blocking/disable`) albo wyczyścić cache. Prometheus i healthcheck używają `127.0.0.1`, więc działają dalej. |
+
+Aby przywrócić dostęp do API z LAN, użyj `bash install.sh --keep-api-lan` albo ustaw w aktywnej
+konfiguracji `ports.http: 4000`. Healthcheck obrazu sprawdza wyłącznie port DNS, więc zmiana
+powiązania API nie wpływa na gotowość kontenera.
 
 ## Panel WWW
 
@@ -62,15 +85,15 @@ Statystyki zaczynają się od uruchomienia Prometheusa; historia DNS od włącze
 Historia jest zapisywana co 10 sekund i przechowywana 7 dni; panele odświeżają się co 15 sekund.
 Każda tabela pokazuje najwyżej 1000 najnowszych wpisów z wybranego zakresu czasu.
 
-Prometheus przechowuje metryki maksymalnie 15 dni lub do osiągnięcia limitu 2 GB danych blokowych
-(WAL i bieżące dane mogą wymagać dodatkowego miejsca). Dane Grafany, metryk i bazy są w trwałych wolumenach.
+Prometheus przechowuje metryki maksymalnie 15 dni lub do osiągnięcia limitu 2 GB danych blokowych.
+Dane Grafany, metryk i bazy są w trwałych wolumenach.
 
 ## Sieć i działanie DNS
 
 Ustaw stały IP RPi lub rezerwację DHCP. W routerze ustaw ten IP jako DNS przekazywany klientom przez DHCP.
 Klienci muszą mieć dostęp do RPi na UDP/TCP 53; przeglądarka do TCP 3001.
 Prometheus (`127.0.0.1:9090`) i MariaDB (`127.0.0.1:3307`) są dostępne lokalnie.
-Blocky API i metryki są na porcie 4000. Kontener DNS działa w host network.
+API i metryki Blocky są na `127.0.0.1:4000`. Kontener DNS działa w host network.
 
 ```bash
 dig @IP_RPI example.com +short
@@ -103,37 +126,23 @@ docker exec blocky /app/blocky validate --config /app/config.yml && docker resta
 Skrypt generuje dane dostępowe lokalnie w `/opt/blocky/monitoring`, poza repozytorium.
 Nie dodawaj aktywnej konfiguracji zawierającej hasło bazy do publicznego repo.
 
-## Diagnostyka
+## Migracja istniejącego serwera
+
+`migrate.sh` wykrywa stan instalacji i wypisuje plan. Domyślnie **niczego nie zmienia**:
 
 ```bash
-docker ps
-docker logs --tail 100 blocky
-docker logs --tail 100 blocky-db
-docker logs --tail 100 blocky-prometheus
-docker logs --tail 100 blocky-grafana
-curl -fsS http://127.0.0.1:4000/api/blocking/status
-curl -fsS http://127.0.0.1:9090/-/ready
-curl -fsS http://127.0.0.1:3001/api/health
+bash /root/BlockySetup/migrate.sh            # podgląd stanu i planu
+bash /root/BlockySetup/migrate.sh --apply    # wykonanie bezpiecznych kroków
+bash /root/BlockySetup/migrate.sh --apply --update   # migracja + aktualizacja obrazów
 ```
 
-Więcej: [MONITORING.md](MONITORING.md).
+Wykrywane są: obrazy i wersje kontenerów, tryb sieci, montowania, wolumeny, zachowane kontenery
+`NAZWA-before-DATA`, uprawnienia plików z hasłami oraz kluczowe ustawienia konfiguracji.
+Wykonywane kroki są idempotentne: ponowne uruchomienie po przerwaniu kończy bezpiecznie.
 
-## Alternatywa: sam Blocky jako usługa systemd
-
-`blocky.service` jest przeznaczony dla binarki `/usr/local/bin/blocky`, konfiguracji `/etc/blocky/config.yml`
-i użytkownika systemowego `blocky`. Używa `CacheDirectory=blocky` dla `/var/cache/blocky`.
-Nie uruchamiaj go jednocześnie z kontenerem na tym samym porcie 53.
-Ten wariant nie jest używany przez `install.sh`.
-
-## Weryfikacja repozytorium
-
-```bash
-bash -n install.sh
-python3 -m unittest discover -s tests -v
-```
-
-Instalator przypina wersje nowych usług; ponowne uruchomienie zachowuje obrazy już istniejących kontenerów.
-Nie pobiera konfiguracji ani dashboardów z zewnętrznych serwisów podczas instalacji.
+Skrypt **odmawia** automatycznej zmiany przy nieznanym stanie (obcy obraz Blocky, inna sieć,
+wolumen bazy bez kontenera i bez zachowanego kontenera, zbyt szerokie uprawnienia `mariadb.env`)
+i wypisuje powód. Aktualizację obrazów wykonuje `update.sh`.
 
 ## Aktualizacja istniejącego środowiska
 
@@ -156,29 +165,62 @@ rozpoznanej wersji są odrzucane. Wymaga dostępu do GitHub API, Docker Hub i re
 błąd pobrania metadanych lub obrazu przerywa pracę przed zatrzymaniem usług. Nie aktualizuje
 DietPi, pakietów APT ani Docker Engine.
 
-Pobiera wszystkie obrazy i waliduje aktywną konfigurację Blocky z istniejącymi montowaniami,
-w tym lokalnymi whitelist/blacklist w `/root/blocky`. Zachowuje porty, sieć, hasła, wolumeny,
-mocowania plików, politykę restartu i limity logów istniejących kontenerów. Nie kopiuje konfiguracji
-z repo na serwer. Usługi z niezmienionym obrazem nie są restartowane.
+| Flaga | Działanie |
+|---|---|
+| `--check` | tylko podgląd wybranych wersji |
+| `--allow-major` | zezwala na zmianę wersji głównej (np. Grafana 12 → 13) |
+| `--min-free-gb N` | wymagane wolne miejsce przed kopią i pobieraniem obrazów (domyślnie 2) |
+| `--keep-backups N` | ile najnowszych kopii zachować (domyślnie 5) |
+| `--keep-containers N` | ile najnowszych kontenerów `NAZWA-before-DATA` zachować na usługę (domyślnie 3) |
+
+**Zmiana wersji głównej wymaga `--allow-major`.** Grafana 13 migruje dashboardy do „unified storage"
+jednokierunkowo: po migracji starsza wersja czyta nieaktualne tabele i powrót wymaga odtworzenia
+kopii danych. Bez tej flagi aktualizator przerywa pracę **przed** pobraniem obrazów i bez zmian
+w usługach.
+
+Dla serwerów za wspólnym adresem IP można podać token GitHub w zmiennej środowiskowej
+`BLOCKYSETUP_GITHUB_TOKEN` (lub `GITHUB_TOKEN`), aby nie wpadać w limit 60 zapytań na godzinę.
+Token jest czytany wyłącznie ze środowiska i nigdy nie trafia do logów ani argumentów poleceń.
+Pobieranie metadanych i obrazów jest ponawiane.
 
 Przed aktualizacją tworzy prywatny katalog `/opt/blocky-backups/DATA/`: konfiguracja, lokalne
 pliki Blocky, opis kontenerów i pełny zrzut SQL MariaDB. Przed zmianą obrazu MariaDB lub Grafany
 kopiuje także ich katalog danych po zatrzymaniu danego kontenera. Kopie i stare kontenery
-`NAZWA-before-DATA` nie są automatycznie usuwane. Udane stare kontenery mają wyłączony autostart.
-Kopie zawierają hasła i historię DNS: katalog dostępny tylko dla roota.
+`NAZWA-before-DATA` nie są automatycznie usuwane po jednej aktualizacji; sprzątanie zachowuje
+ostatnie N wpisów. Kopie zawierają hasła i historię DNS: katalog dostępny tylko dla roota.
 
 Aktualizacja powoduje krótkie przerwy w usługach; DNS podczas wymiany Blocky, zapis historii
 podczas wymiany MariaDB. Grafana może potrzebować kilku minut na migrację bazy; skrypt czeka
 do 10 minut na gotowość każdej usługi. Nie przerywaj go podczas wymiany kontenerów.
 
 Gdy utworzenie kontenera się nie uda, przywraca nazwę i uruchamia poprzedni kontener.
-Jeśli nowa wersja już wystartowała, lecz nie przejdzie kontroli gotowości, skrypt przerywa dalsze
-aktualizacje i podaje ścieżkę kopii oraz nazwę starego kontenera. Nie wykonuje automatycznego
-downgrade: MariaDB lub Grafana mogły już zmigrować dane. Przy takim powrocie należy odtworzyć
-kopię danych z tego samego uruchomienia, a dopiero potem uruchomić poprzedni obraz.
+Jeśli **nowy Blocky** nie przejdzie kontroli gotowości, aktualizator automatycznie usuwa nowy
+kontener, przywraca poprzedni i czeka na jego gotowość — DNS wraca bez interwencji.
+Dla MariaDB i Grafany nie wykonuje automatycznego downgrade: mogły już zmigrować dane.
+Przy takim powrocie należy odtworzyć kopię danych z tego samego uruchomienia, a dopiero potem
+uruchomić poprzedni obraz.
 
-Po aktualizacji używaj `update.sh`, nie instalatora przypiętego do Blocky v0.35.0.
+Po aktualizacji używaj `update.sh`, nie instalatora.
 Lista blokowania odświeża się niezależnie, według `refreshPeriod` (domyślnie 24h).
+
+## Odtwarzanie z kopii
+
+```bash
+bash /root/BlockySetup/restore.sh --backup /opt/blocky-backups/DATA --config
+bash /root/BlockySetup/restore.sh --backup /opt/blocky-backups/DATA --database --yes
+bash /root/BlockySetup/restore.sh --backup /opt/blocky-backups/DATA --grafana --yes
+```
+
+Odtworzenie konfiguracji zachowuje poprzedni plik jako `config.yml.pre-restore-DATA`, waliduje
+kopię obrazem Blocky i przy błędzie wraca do poprzedniej wersji. Odtworzenie bazy i wolumenu
+Grafany nadpisuje dane, dlatego wymaga `--yes`.
+
+## Pilnowanie usług po zaniku prądu
+
+`--with-watchdog` instaluje `/usr/local/sbin/blockysetup-watchdog` oraz timer systemd uruchamiany
+co 5 minut. Skrypt startuje zatrzymane kontenery i restartuje te, które zgłosiły co najmniej trzy
+kolejne nieudane kontrole healthcheck (Docker sam nie restartuje kontenera „unhealthy").
+`--with-update-timer` włącza cotygodniowe `update.sh --check`, które tylko raportuje dostępne wersje.
 
 ## Osobna aktualizacja Docker Engine
 
@@ -208,3 +250,38 @@ aktualizacji silnika i kontenerów.
 
 `--check` odświeża indeksy APT, lecz nie instaluje pakietów ani nie restartuje usług.
 Skrypt wymaga lokalnego Docker CE, systemd i APT; nie migruje instalacji `docker.io`.
+
+## Diagnostyka
+
+```bash
+docker ps
+docker logs --tail 100 blocky
+docker logs --tail 100 blocky-db
+docker logs --tail 100 blocky-prometheus
+docker logs --tail 100 blocky-grafana
+curl -fsS http://127.0.0.1:4000/api/blocking/status
+curl -fsS http://127.0.0.1:9090/-/ready
+curl -fsS http://127.0.0.1:3001/api/health
+```
+
+Więcej: [MONITORING.md](MONITORING.md).
+
+## Alternatywa: sam Blocky jako usługa systemd
+
+`blocky.service` jest przeznaczony dla binarki `/usr/local/bin/blocky`, konfiguracji `/etc/blocky/config.yml`
+i użytkownika systemowego `blocky`. Używa `CacheDirectory=blocky` dla `/var/cache/blocky`.
+Nie uruchamiaj go jednocześnie z kontenerem na tym samym porcie 53.
+Ten wariant nie jest używany przez `install.sh`.
+
+## Weryfikacja repozytorium
+
+```bash
+shellcheck install.sh update.sh update-docker-engine.sh migrate.sh restore.sh scripts/watchdog.sh
+python3 -m unittest discover -s tests -v
+```
+
+Te same kontrole uruchamia CI (`.github/workflows/ci.yml`) przy każdym pushu i pull requeście;
+dodatkowo waliduje `config.yml` obrazem Blocky v0.38.0.
+
+Instalator przypina wersje nowych usług; ponowne uruchomienie zachowuje obrazy już istniejących kontenerów.
+Nie pobiera konfiguracji ani dashboardów z zewnętrznych serwisów podczas instalacji.

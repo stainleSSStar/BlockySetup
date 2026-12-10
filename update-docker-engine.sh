@@ -66,7 +66,8 @@ apt-get --simulate --no-remove --no-install-recommends install --only-upgrade "$
 $check && exit 0
 
 backup="/opt/docker-engine-backups/$(date -u +%Y%m%dT%H%M%S)-$$"
-mkdir -p -m 700 "$backup"
+mkdir -p "$backup"
+chmod 700 "$backup"
 printf '%s\n' "${versions[@]}" > "$backup/packages-before.txt"
 docker version > "$backup/docker-version-before.txt"
 docker ps -a --format '{{.Names}}\t{{.Status}}' > "$backup/containers-before.txt"

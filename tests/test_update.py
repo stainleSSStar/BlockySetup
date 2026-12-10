@@ -1,11 +1,13 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import types
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('updater', Path(__file__).parents[1] / 'scripts/update.py')
@@ -84,14 +86,68 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             u.version('v1.2.3-rc1')
 
-    def simulate(self, backup_failure=False, validate_failure=False, create_failure=False, ready_failure=False, unchanged=False):
+    def test_major_upgrade_requires_explicit_flag(self):
+        with self.assertRaises(ValueError):
+            u.check_major('blocky-grafana', [(12, 1, 1)], 'grafana/grafana:13.4.0', False)
+        u.check_major('blocky-grafana', [(12, 1, 1)], 'grafana/grafana:13.4.0', True)
+        # Blocky 0.35 -> 0.38 stays inside the same major line.
+        u.check_major('blocky', [(0, 35, 0)], 'ghcr.io/0xerr0r/blocky:v0.38.0', False)
+        with self.assertRaises(ValueError):
+            u.check_major('blocky-grafana', [], 'grafana/grafana:13.4.0', False)
+
+    def test_metadata_uses_token_and_retries_without_leaking_it(self):
+        calls = []
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({'tag_name': 'v1.2.3'}).encode()
+
+        def fake_urlopen(request, timeout=None):
+            calls.append(request)
+            if len(calls) == 1:
+                raise urllib.error.URLError('temporary')
+            return Response()
+
+        with patch.dict(os.environ, {'BLOCKYSETUP_GITHUB_TOKEN': 'sekret-token'}), \
+                patch.object(u.urllib.request, 'urlopen', side_effect=fake_urlopen), \
+                patch.object(u.time, 'sleep'):
+            self.assertEqual(u.get_json('https://api.github.com/repos/x/y/releases/latest'),
+                             {'tag_name': 'v1.2.3'})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].get_header('Authorization'), 'Bearer sekret-token')
+
+        with patch.dict(os.environ, {'BLOCKYSETUP_GITHUB_TOKEN': 'sekret-token'}), \
+                patch.object(u.urllib.request, 'urlopen', side_effect=urllib.error.URLError('down')), \
+                patch.object(u.time, 'sleep'):
+            with self.assertRaises(ValueError) as caught:
+                u.get_json('https://api.github.com/repos/x/y/releases/latest')
+        self.assertNotIn('sekret-token', str(caught.exception))
+
+    def test_free_space_guard_aborts_before_changes(self):
+        usage = types.SimpleNamespace(free=1024)
+        with patch.object(u.shutil, 'disk_usage', return_value=usage):
+            with self.assertRaises(ValueError):
+                u.require_free_space(2)
+
+    def simulate(self, backup_failure=False, validate_failure=False, create_failure=False,
+                 ready_failure=False, ready_failure_for=None, unchanged=False, allow_major=False,
+                 releases=None, expect_failure=False):
         calls = []
         containers = {name: container(name) for name in u.SERVICES}
+        failed = set()
+
         def fake_inspect(kind, name):
             if kind == 'container':
                 return containers[name]
             is_old = name.startswith('sha256:old-')
             return {'Id': name if is_old else ('sha256:old-' + next(n for n, (repo, _, _) in u.SERVICES.items() if name.startswith(repo + ':'))) if unchanged else 'sha256:new', 'Config': {}}
+
         def fake_docker(*args, **kwargs):
             calls.append(args)
             if args[:3] == ('exec', 'blocky-db', 'mariadbd'):
@@ -103,23 +159,38 @@ class UpdateTests(unittest.TestCase):
                     raise subprocess.CalledProcessError(1, args)
                 kwargs['stdout'].write(b'-- SQL backup')
             return types.SimpleNamespace(stdout='1.51')
-        releases = {'blocky': 'v1.2.4', 'prometheus': 'v1.2.4', 'grafana': 'v1.2.4'}
+
+        def fake_ready(name, timeout=600):
+            calls.append(('ready', name))
+            if ready_failure or (ready_failure_for == name and name not in failed):
+                failed.add(name)
+                raise RuntimeError('not ready')
+
+        tags = releases or {'blocky': 'v1.2.4', 'prometheus': 'v1.2.4', 'grafana': 'v1.2.4'}
+
         def fake_json(url):
             repo = url.split('/')[-3]
-            return {'tag_name': releases[repo], 'prerelease': False, 'draft': False}
+            return {'tag_name': tags[repo], 'prerelease': False, 'draft': False}
+
         with tempfile.TemporaryDirectory() as directory:
             real_path = Path
+
             def fake_path(path):
                 return real_path(directory) if path == '/opt/blocky-backups' else real_path(path)
+
             with patch.object(u, 'inspect', side_effect=fake_inspect), patch.object(u, 'docker', side_effect=fake_docker), \
                  patch.object(u, 'database_tag', return_value='11.4.13'), patch.object(u, 'get_json', side_effect=fake_json), \
                  patch.object(u, 'Path', side_effect=fake_path), patch.object(u.shutil, 'copytree'), patch.object(u.shutil, 'copy2'), \
-                 patch.object(u, 'create_container', return_value='new-id', side_effect=RuntimeError('create failed') if create_failure else None), patch.object(u, 'ready', side_effect=RuntimeError('not ready') if ready_failure else None):
-                if backup_failure or validate_failure or create_failure or ready_failure:
-                    with self.assertRaises((subprocess.CalledProcessError, RuntimeError)):
-                        u.run_update(types.SimpleNamespace(check=False))
+                 patch.object(u, 'require_free_space'), patch.object(u, 'prune_history'), \
+                 patch.object(u, 'create_container', return_value='new-id', side_effect=RuntimeError('create failed') if create_failure else None), \
+                 patch.object(u, 'ready', side_effect=fake_ready):
+                args = types.SimpleNamespace(check=False, allow_major=allow_major)
+                if (backup_failure or validate_failure or create_failure or ready_failure
+                        or ready_failure_for or expect_failure):
+                    with self.assertRaises((subprocess.CalledProcessError, RuntimeError, ValueError)):
+                        u.run_update(args)
                 else:
-                    u.run_update(types.SimpleNamespace(check=False))
+                    u.run_update(args)
         return calls
 
     def test_create_failure_restores_previous_container(self):
@@ -133,6 +204,13 @@ class UpdateTests(unittest.TestCase):
         calls = self.simulate(ready_failure=True)
         self.assertNotIn(('start', 'blocky-db'), calls)
         self.assertEqual(len([c for c in calls if c[0] == 'stop']), 1)
+
+    def test_failed_blocky_rolls_back_to_previous_container(self):
+        calls = self.simulate(ready_failure_for='blocky')
+        self.assertIn(('rm', '-f', 'new-id'), calls)
+        renames = [c for c in calls if c[0] == 'rename']
+        self.assertEqual(renames[-1][-1], 'blocky')
+        self.assertIn(('start', 'blocky'), calls)
 
     def test_unchanged_images_skip_backups_and_restarts(self):
         calls = self.simulate(unchanged=True)
@@ -155,6 +233,11 @@ class UpdateTests(unittest.TestCase):
         self.assertLess(dump_index, stop_index)
         self.assertFalse(any(c[0] in ('rm', 'volume') for c in calls))
         self.assertEqual([c[-1] for c in calls if c[0] == 'stop'], list(u.SERVICES))
+
+    def test_major_upgrade_is_refused_before_any_change(self):
+        calls = self.simulate(expect_failure=True,
+                              releases={'blocky': 'v1.2.4', 'prometheus': 'v1.2.4', 'grafana': 'v13.4.0'})
+        self.assertFalse(any(c[0] in ('pull', 'stop', 'run', 'rename', 'start') for c in calls))
 
 
 if __name__ == '__main__':
