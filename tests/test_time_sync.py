@@ -118,6 +118,36 @@ class TimeSyncTests(unittest.TestCase):
         self.assertIn('apt-get install -y --no-install-recommends systemd-timesyncd', calls)
         self.assertEqual(len([call for call in calls if 'set-ntp' in call]), 2)
 
+    def test_package_install_refreshes_apt_lists_first(self):
+        # Świeży system ma puste listy pakietów: bez `apt-get update` instalacja kończy się
+        # „Unable to locate package”, a instalator przerywa pracę przed własnym `apt-get update`.
+        result, calls = self.run_helper(FAKE_SETNTP='fail')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('apt-get update', calls)
+        self.assertLess(calls.index('apt-get update'),
+                        calls.index('apt-get install -y --no-install-recommends systemd-timesyncd'))
+
+    def test_check_mode_reports_unsynchronised_clock_without_changing_anything(self):
+        result, calls = self.run_helper('--check')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('tryb --check', result.stderr)
+        self.assertFalse(any('set-ntp' in call for call in calls))
+        self.assertFalse(any(call.startswith(('apt-get', 'sleep', 'systemctl')) for call in calls))
+
+    def test_check_mode_passes_on_a_synchronised_clock(self):
+        (self.state / 'sync').write_text('yes\n')
+        result, calls = self.run_helper('--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('zsynchronizowany', result.stdout)
+        self.assertFalse(any(call.startswith(('apt-get', 'sleep')) for call in calls))
+        self.assertFalse(any('set-ntp' in call for call in calls))
+
+    def test_check_mode_cannot_be_combined_with_wait(self):
+        result, calls = self.run_helper('--check', '--wait', '30')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Użycie', result.stderr)
+        self.assertEqual(calls, [])
+
     def test_fails_when_the_package_cannot_be_installed(self):
         result, _ = self.run_helper(FAKE_SETNTP='fail', FAKE_APT='fail')
         self.assertEqual(result.returncode, 1)
@@ -187,13 +217,15 @@ class TimeSyncTests(unittest.TestCase):
 
     def test_update_checks_time_before_the_first_docker_call(self):
         source = (ROOT / 'scripts' / 'update.py').read_text()
-        self.assertIn('time-sync.sh', source)
-        self.assertLess(source.index('time-sync.sh'), source.index("context = docker('context'"))
+        self.assertIn('check_clock(read_only=args.check)', source)
+        self.assertLess(source.index('check_clock(read_only=args.check)'),
+                        source.index("context = docker('context'"))
 
     def test_migrate_checks_time_before_reading_state(self):
         source = (ROOT / 'scripts' / 'migrate.py').read_text()
-        self.assertIn('time-sync.sh', source)
-        self.assertLess(source.index('time-sync.sh'), source.index('state = detect()'))
+        self.assertIn('check_clock(read_only=not args.apply)', source)
+        self.assertLess(source.index('check_clock(read_only=not args.apply)'),
+                        source.index('state = detect()'))
 
 
 if __name__ == '__main__':

@@ -12,6 +12,7 @@ case "$1" in
   inspect)
     if [ "$2" = "--format" ]; then
       fmt=$3; name=$4
+      [ -f "$FIXTURES/$name.vanish" ] && exit 1
       case "$fmt" in
         *State.Running*) cat "$FIXTURES/$name.running" ;;
         *Health.Status*) cat "$FIXTURES/$name.health" ;;
@@ -90,6 +91,16 @@ class WatchdogTests(unittest.TestCase):
         result, actions, _ = self.run_watchdog({})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(actions, '')
+
+    def test_vanished_container_does_not_stop_the_remaining_checks(self):
+        # Kontener może zniknąć między wywołaniami (aktualizacja, sprzątanie historii):
+        # pozostałe usługi nadal muszą zostać sprawdzone w tej iteracji.
+        result, actions, _ = self.run_watchdog({
+            'blocky-db': {'exists': 1, 'vanish': 1},
+            'blocky': {'exists': 1, 'health': 'unhealthy', 'streak': 4, 'running': 'true'},
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('restart blocky', actions)
 
     def test_restart_counter_is_kept_between_runs(self):
         unhealthy = {'blocky': {'exists': 1, 'health': 'unhealthy', 'streak': 4, 'running': 'true'}}

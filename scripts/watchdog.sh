@@ -16,10 +16,12 @@ state_dir=${BLOCKYSETUP_WATCHDOG_STATE:-/run/blockysetup-watchdog}
 mkdir -p "$state_dir" 2>/dev/null || state_dir=''
 
 for name in blocky-db blocky blocky-prometheus blocky-grafana; do
+    # Kontener może zniknąć między wywołaniami (aktualizacja, sprzątanie historii): pomijamy
+    # wtedy tę usługę, zamiast kończyć całą pętlę i zostawiać pozostałe bez kontroli.
     docker inspect "$name" >/dev/null 2>&1 || continue
-    health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$name")
-    streak=$(docker inspect --format '{{if .State.Health}}{{.State.Health.FailingStreak}}{{else}}0{{end}}' "$name")
-    running=$(docker inspect --format '{{.State.Running}}' "$name")
+    health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$name" 2>/dev/null) || continue
+    streak=$(docker inspect --format '{{if .State.Health}}{{.State.Health.FailingStreak}}{{else}}0{{end}}' "$name" 2>/dev/null) || continue
+    running=$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) || continue
     # Three consecutive failed checks avoid restarting a container that is only warming up.
     if [[ $health == unhealthy && $streak -ge 3 && $running == true ]]; then
         restarts=0

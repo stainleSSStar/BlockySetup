@@ -16,6 +16,7 @@ case "$1" in
     ;;
   run)
     case "$*" in
+      *'id -u'*) printf '%s\\n' "${FAKE_OWNER-472:0}"; exit 0 ;;
       *blocky_grafana_data*) [ "$FAKE_GRAFANA" = ok ] && exit 0 || exit 1 ;;
       *) [ "$FAKE_VALIDATE" = ok ] && exit 0 || exit 1 ;;
     esac
@@ -40,6 +41,12 @@ SLEEP = """#!/bin/sh
 exit 0
 """
 
+# flock(1) nie istnieje na macOS: atrapa pozwala sprawdzić, że skrypt bierze blokadę.
+FLOCK = """#!/bin/sh
+[ "$FAKE_LOCK" = busy ] && exit 1
+exit 0
+"""
+
 GUARD = "[[ $EUID -eq 0 ]] || { echo 'Uruchom jako root.' >&2; exit 1; }"
 
 
@@ -55,7 +62,7 @@ class RestoreTests(unittest.TestCase):
         (self.base / 'config.yml').write_text('ports: {dns: 53, http: 4000}\n')
         self.backup = self.folder / 'backup'
         self.backup.mkdir()
-        for name, body in (('docker', DOCKER), ('curl', CURL), ('sleep', SLEEP)):
+        for name, body in (('docker', DOCKER), ('curl', CURL), ('sleep', SLEEP), ('flock', FLOCK)):
             (self.folder / name).write_text(body)
             (self.folder / name).chmod(0o755)
         # restore.sh sprawdza zegar hosta przed pierwszą zmianą; atrapa potwierdza wywołanie.
@@ -70,6 +77,8 @@ class RestoreTests(unittest.TestCase):
         script = script.replace(GUARD, '# root guard usunięty w kopii testowej')
         self.assertIn('base=/opt/blocky', script)
         script = script.replace('base=/opt/blocky', f'base={self.base}')
+        self.assertIn('/run/blockysetup-update.lock', script)
+        script = script.replace('/run/blockysetup-update.lock', str(self.folder / 'update.lock'))
         patched = self.folder / 'restore-test.sh'
         patched.write_text(script)
         for name in fixtures:
@@ -261,6 +270,46 @@ class RestoreTests(unittest.TestCase):
                                   fixtures=('blocky-grafana',), fake_grafana_health='fail')
         self.assertEqual(result.returncode, 1)
         self.assertIn('nie odpowiada', result.stderr)
+
+    def test_grafana_restore_fixes_file_ownership(self):
+        # Kopia z `docker cp` bez -a jest własnością roota: bez chown Grafana (UID 472) nie wstaje.
+        (self.backup / 'blocky-grafana-data').mkdir()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Skrypt kontenera jest wielolinijkowy, więc szukamy w całym logu wywołań.
+        self.assertIn('chown -R 472:0 /dst', '\n'.join(self.calls()))
+
+    def test_grafana_restore_refuses_when_the_image_owner_is_unknown(self):
+        (self.backup / 'blocky-grafana-data').mkdir()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_owner='unknown')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('właściciela plików', result.stderr)
+        self.assertFalse(any(call.startswith('stop') for call in self.calls()))
+
+    def test_incomplete_backup_is_refused(self):
+        (self.backup / 'mariadb.sql').write_text('INSERT INTO log_entries VALUES (1);\n')
+        (self.backup / 'mariadb.sql.scope').write_text('incomplete\n')
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('niekompletna', result.stderr)
+        self.assertFalse(any('mariadb -u' in call for call in self.calls()))
+
+    def test_backup_option_without_value_is_a_usage_error(self):
+        result = self.run_restore('--backup')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Użycie', result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_restore_refuses_to_run_while_another_update_holds_the_lock(self):
+        self.write_config_backup()
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',),
+                                  fake_lock='busy')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Inna aktualizacja', result.stderr)
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == '__main__':

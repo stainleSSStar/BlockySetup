@@ -30,6 +30,35 @@ RELEASES = {'blocky': '0xERR0R/blocky', 'blocky-prometheus': 'prometheus/prometh
 BLOCKY_ALIASES = ('spx01/blocky',)
 BACKUP_ROOT = '/opt/blocky-backups'
 DEFAULT_MIN_FREE_GB = 2
+# Czy zatrzymano już jakąkolwiek usługę: komunikat końcowy nie może wtedy twierdzić, że nic się nie zmieniło.
+TOUCHED_SERVICES = False
+
+
+def check_clock(read_only):
+    """Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany.
+
+    Przed zmianami zegar musi być zsynchronizowany, więc błąd przerywa pracę. Tryby tylko do
+    odczytu (`--check`, podgląd planu) nie mogą zmieniać hosta: `time-sync.sh --check` jedynie
+    raportuje stan, a brak synchronizacji zostaje ostrzeżeniem.
+    """
+    command = ['bash', str(Path(__file__).resolve().parent / 'time-sync.sh')]
+    if not read_only:
+        subprocess.run(command, check=True)
+        return
+    if subprocess.run(command + ['--check']).returncode != 0:
+        print('Ostrzeżenie: zegar hosta nie jest zsynchronizowany. Aktualizacja obrazów wymaga '
+              'poprawnego zegara (DoH, listy, wykresy Grafany).', file=sys.stderr, flush=True)
+
+
+def report_failure(error):
+    """Komunikat końcowy: treść wyjątku bywa sekretem z demona, więc wypisujemy tylko jej typ."""
+    if isinstance(error, (ValueError, RuntimeError)):
+        print(str(error), file=sys.stderr)
+    elif TOUCHED_SERVICES:
+        print(f'Aktualizacja przerwana ({type(error).__name__}); usługi były zatrzymywane — '
+              'sprawdź stan: docker ps.', file=sys.stderr)
+    else:
+        print(f'Aktualizacja przerwana ({type(error).__name__}); usług nie zmieniono.', file=sys.stderr)
 
 
 def docker(*args, **kwargs):
@@ -323,6 +352,31 @@ def rollback_blocky(previous, created, name, policy='unless-stopped'):
     ready(name)
 
 
+def restore_previous(name, previous, policy, renamed):
+    """Wracamy do poprzedniego kontenera po błędzie przed uruchomieniem nowego.
+
+    Nowy kontener nie powstał albo nie zapisał do wolumenu, więc powrót jest bezpieczny także
+    dla bazy i Grafany. `renamed` mówi, czy nazwa `name` została już zwolniona: kontenera,
+    który nadal nazywa się `name`, nie wolno usunąć — to on jest poprzednim kontenerem.
+    """
+    try:
+        if renamed:
+            # A partially created container can still hold the name; clear it first.
+            try_remove(name)
+            docker('rename', previous, name)
+        docker('update', f'--restart={policy}', name)
+        docker('start', name)
+    except BaseException as error:
+        raise RuntimeError(f'{name}: nie udało się przywrócić poprzedniego kontenera {previous} '
+                           f'({type(error).__name__}); usługa może być zatrzymana. '
+                           f'Sprawdź docker ps -a.') from error
+    try:
+        ready(name)
+    except BaseException as error:
+        raise RuntimeError(f'{name}: poprzedni kontener {previous} działa, ale nie osiągnął '
+                           f'gotowości ({type(error).__name__}). Sprawdź docker logs {name}.') from error
+
+
 def current_versions(name, container, image):
     """Versions from image references, falling back to the image's own version label.
 
@@ -371,8 +425,8 @@ def main():
     if os.geteuid() != 0:
         raise ValueError('Uruchom jako root')
     # Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany; kontrola przed pierwszym
-    # wywołaniem dockera. Aktualizator przerywa, gdy zegara nie da się zsynchronizować.
-    subprocess.run(['bash', str(Path(__file__).resolve().parent / 'time-sync.sh')], check=True)
+    # wywołaniem dockera. Tryb --check niczego nie zmienia, więc zegar tylko raportuje.
+    check_clock(read_only=args.check)
     if os.environ.get('DOCKER_HOST') or os.environ.get('DOCKER_CONTEXT'):
         raise ValueError('Aktualizator obsługuje tylko lokalny Docker')
     context = docker('context', 'show', capture_output=True, text=True).stdout.strip()
@@ -387,6 +441,8 @@ def main():
 
 
 def run_update(args):
+    global TOUCHED_SERVICES
+    TOUCHED_SERVICES = False
     allow_major = getattr(args, 'allow_major', False)
     containers = {}
     for name in SERVICES:
@@ -458,6 +514,9 @@ def run_update(args):
     (backup / 'containers.json').write_text(json.dumps(containers, indent=2))
     (backup / 'plan.json').write_text(json.dumps(targets, indent=2))
     print(f'Kopia: {backup}', flush=True)
+    # Znacznik zakresu piszemy przed zrzutem: przerwany zrzut zostawia w katalogu kopii plik,
+    # który restore.sh rozpozna jako niekompletną kopię i odmówi odtworzenia.
+    (backup / 'mariadb.sql.scope').write_text('incomplete\n')
     with (backup / 'mariadb.sql').open('wb') as output:
         scope = dump_database(output)
     if not (backup / 'mariadb.sql').stat().st_size:
@@ -469,6 +528,7 @@ def run_update(args):
         previous = f'{name}-before-{stamp}'
         policy = restart_policy(containers[name])
         print(f'Aktualizacja {name}...', flush=True)
+        TOUCHED_SERVICES = True
         docker('stop', '--timeout', '60', name)
         # These copies are made while the writers are stopped; safe for migration rollback.
         try:
@@ -476,23 +536,26 @@ def run_update(args):
                 size = data_sizes.get(name)
                 if size is not None:
                     require_free_bytes(size * 1024 + DEFAULT_MIN_FREE_GB * 1024 ** 3, ('/opt',))
-                docker('cp', f'{name}:{SERVICES[name][1]}', str(backup / (name + '-data')))
+                # -a zachowuje właściciela plików (Grafana 472, MariaDB mysql): bez tego kopia
+                # jest własnością roota i odtworzony wolumen nie wstaje pod użytkownikiem obrazu.
+                docker('cp', '-a', f'{name}:{SERVICES[name][1]}', str(backup / (name + '-data')))
         except BaseException:
             # Nieudana kopia nie może zostawić pełnego dysku ani półproduktu w katalogu kopii.
             shutil.rmtree(backup / (name + '-data'), ignore_errors=True)
             docker('start', name)
             raise
-        docker('rename', name, previous)
-        # Archiwalny kontener nie może wstać razem z nowym po restarcie hosta.
-        docker('update', '--restart=no', previous)
+        # Całe okno od zmiany nazwy do utworzenia kontenera musi mieć powrót: błąd w połowie
+        # zostawiłby usługę zatrzymaną pod nazwą archiwalną, bez kontenera o nazwie `name`.
+        renamed = False
         try:
+            docker('rename', name, previous)
+            renamed = True
+            # Archiwalny kontener nie może wstać razem z nowym po restarcie hosta.
+            docker('update', '--restart=no', previous)
             created = create_container(name, payloads[name], api)
         except BaseException:
-            # A partially created container can still hold the name; clear it first.
-            try_remove(name)
-            docker('rename', previous, name)
-            docker('update', f'--restart={policy}', name)
-            docker('start', name)
+            # Nowy kontener nie zapisał do wolumenu: powrót do poprzedniego jest bezpieczny.
+            restore_previous(name, previous, policy, renamed)
             raise
         try:
             docker('start', created)
@@ -519,9 +582,5 @@ if __name__ == '__main__':
     try:
         main()
     except (Exception, KeyboardInterrupt) as error:
-        # CLI exception text can contain credentials returned by the daemon; suppress it.
-        if isinstance(error, (ValueError, RuntimeError)):
-            print(str(error), file=sys.stderr)
-        else:
-            print(f'Aktualizacja przerwana ({type(error).__name__}); usług dalej nie zmieniano.', file=sys.stderr)
+        report_failure(error)
         sys.exit(1)

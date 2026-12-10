@@ -16,7 +16,7 @@ do_grafana=false
 confirmed=false
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --backup) backup=${2:-}; shift 2 ;;
+        --backup) [[ $# -ge 2 ]] || { usage; exit 2; }; backup=$2; shift 2 ;;
         --config) do_config=true; shift ;;
         --database) do_database=true; shift ;;
         --grafana) do_grafana=true; shift ;;
@@ -33,6 +33,10 @@ if ($do_database || $do_grafana) && ! $confirmed; then
 fi
 command -v docker >/dev/null || { echo 'Brak programu: docker' >&2; exit 1; }
 command -v curl >/dev/null || { echo 'Brak programu: curl' >&2; exit 1; }
+# Wspólna blokada z update.sh, migrate.sh i update-docker-engine.sh: odtwarzanie nie może
+# trafić w trwającą aktualizację, która właśnie zmienia nazwy i obrazy tych kontenerów.
+exec 9>/run/blockysetup-update.lock
+flock -n 9 || { echo 'Inna aktualizacja BlockySetup już działa.' >&2; exit 1; }
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany. Kontrola przed pierwszą
 # zmianą: skrypt przerywa, gdy zegara nie da się zsynchronizować.
@@ -84,6 +88,10 @@ if $do_database; then
     docker inspect blocky-db >/dev/null 2>&1 || { echo 'Brak kontenera blocky-db.' >&2; exit 1; }
     scope=''
     if [[ -f $backup/mariadb.sql.scope ]]; then scope=$(<"$backup/mariadb.sql.scope"); fi
+    if [[ $scope == incomplete ]]; then
+        echo 'Ta kopia jest niekompletna: zrzut bazy został przerwany w trakcie aktualizacji. Nie odtwarzam.' >&2
+        exit 1
+    fi
     if [[ -z $scope ]]; then
         # Starsze kopie nie mają znacznika. Pełny zrzut (--all-databases) rozpoznajemy po schemacie
         # mysql: samo CREATE DATABASE występuje również w zrzucie --databases blocky.
@@ -151,6 +159,10 @@ if $do_grafana; then
     [[ -d $data ]] || { echo "Brak katalogu $data w kopii." >&2; exit 1; }
     docker inspect blocky-grafana >/dev/null 2>&1 || { echo 'Brak kontenera blocky-grafana.' >&2; exit 1; }
     image=$(docker inspect --format '{{.Config.Image}}' blocky-grafana)
+    # Właściciel plików musi zgadzać się z użytkownikiem obrazu: kopie z `docker cp` bez -a są
+    # własnością roota, a Grafana (UID 472) nie zapisałaby wtedy swojej bazy i nie wstałaby.
+    owner=$(docker run --rm --entrypoint sh "$image" -c 'echo "$(id -u):$(id -g)"' 2>/dev/null || true)
+    [[ $owner =~ ^[0-9]+:[0-9]+$ ]] || { echo "Nie udało się ustalić właściciela plików obrazu $image." >&2; exit 1; }
     docker stop blocky-grafana >/dev/null
     # Najpierw kopiujemy do katalogu tymczasowego w wolumenie i dopiero potem
     # podmieniamy zawartość: nieudana kopia nie może zostawić pustego wolumenu.
@@ -158,13 +170,14 @@ if $do_grafana; then
     if ! docker run --rm --user 0 --entrypoint sh \
         --mount type=volume,src=blocky_grafana_data,dst=/dst \
         --mount "type=bind,src=$data,dst=/src,readonly" \
-        "$image" -c 'set -e
+        "$image" -c "set -e
             rm -rf /dst/.restore-tmp
             mkdir /dst/.restore-tmp
             cp -a /src/. /dst/.restore-tmp/
             find /dst -mindepth 1 -maxdepth 1 ! -name .restore-tmp -exec rm -rf {} +
             find /dst/.restore-tmp -mindepth 1 -maxdepth 1 -exec mv {} /dst/ \;
-            rmdir /dst/.restore-tmp'; then
+            rmdir /dst/.restore-tmp
+            chown -R $owner /dst"; then
         docker start blocky-grafana >/dev/null
         echo 'Odtwarzanie wolumenu Grafany nie powiodło się; dane pozostały bez zmian.' >&2
         exit 1

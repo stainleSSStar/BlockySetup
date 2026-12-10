@@ -30,6 +30,11 @@ Flagi instalatora:
 | `--bind-api-local` | wiąże API HTTP Blocky z `127.0.0.1` (domyślnie **zachowuje obecne ustawienie**) |
 | `--with-watchdog` | instaluje i włącza timer systemd pilnujący kontenerów |
 | `--with-update-timer` | instaluje i włącza cotygodniowe sprawdzanie dostępnych aktualizacji |
+| `--units-only` | instaluje wyłącznie jednostki systemd i kończy pracę — bez odtwarzania kontenerów, bez zmian w konfiguracji i bez kontroli zegara |
+
+Na działającym serwerze watchdog włączysz bez przerywania usług:
+`bash install.sh --units-only --with-watchdog`. Pełny `install.sh --with-watchdog` odtwarza
+przy okazji kontenery monitoringu na ich dotychczasowych wolumenach i obrazach.
 
 ## Dodanie monitoringu do istniejącego Blocky
 
@@ -109,13 +114,18 @@ Dane Grafany, metryk i bazy są w trwałych wolumenach.
 Ustaw stały IP RPi lub rezerwację DHCP. W routerze ustaw ten IP jako DNS przekazywany klientom przez DHCP.
 Klienci muszą mieć dostęp do RPi na UDP/TCP 53; przeglądarka do TCP 3001.
 Prometheus (`127.0.0.1:9090`) i MariaDB (`127.0.0.1:3307`) są dostępne lokalnie.
-API i metryki Blocky są na `127.0.0.1:4000`. Kontener DNS działa w host network.
+API i metryki Blocky są na `127.0.0.1:4000` w nowej instalacji; na istniejącym serwerze
+powiązanie zmienia dopiero `--bind-api-local` (opis: „Utwardzenie konfiguracji”).
+Kontener DNS działa w host network.
 
 ```bash
 dig @IP_RPI example.com +short
 dig @IP_RPI googlesyndication.com +short
 dig @IP_RPI ad2.doubleclick.net +short
 ```
+
+`dig` pochodzi z pakietu `dnsutils`, którego instalator nie instaluje — doinstaluj go
+(`apt-get install -y dnsutils`) albo użyj `nslookup` lub `getent hosts`.
 
 Pierwszy test powinien zwrócić adres, dwa pozostałe `0.0.0.0`, o ile domeny nadal figurują na listach.
 Sam `doubleclick.net` lub `ad.doubleclick.net` nie jest wiarygodnym testem tych list.
@@ -141,10 +151,17 @@ docker exec blocky /app/blocky validate --config /app/config.yml && docker resta
 
 Skrypt generuje dane dostępowe lokalnie w `/opt/blocky/monitoring`, poza repozytorium.
 Nie dodawaj aktywnej konfiguracji zawierającej hasło bazy do publicznego repo.
+`/opt/blocky/config.yml` ma tryb 0644, bo kontener Blocky czyta ten plik jako nieuprzywilejowany
+użytkownik obrazu (UID 100) — zawężenie uprawnień do 0600 zatrzymałoby start DNS. Hasło bazy
+w DSN jest więc czytelne dla lokalnych kont na hoście; sama baza jest wystawiona tylko na
+`127.0.0.1:3307`. Pliki z hasłami (`mariadb.env`, `grafana.env`) mają tryb 0600.
 
 ## Migracja istniejącego serwera
 
-`migrate.sh` wykrywa stan instalacji i wypisuje plan. Domyślnie **niczego nie zmienia**:
+`migrate.sh` wykrywa stan instalacji i wypisuje plan. Domyślnie **niczego nie zmienia** —
+także na hoście: podgląd sprawdza zegar przez `time-sync.sh --check`, który nic nie włącza
+i nic nie instaluje. Kontrola zegara z pełnym działaniem (włączenie usługi NTP, ewentualna
+instalacja pakietu) uruchamia się dopiero z `--apply`.
 
 ```bash
 bash /root/BlockySetup/migrate.sh            # podgląd stanu i planu
@@ -156,11 +173,20 @@ bash /root/BlockySetup/migrate.sh --apply --update   # migracja + aktualizacja o
 Wykrywane są: obrazy i wersje kontenerów, tryb sieci, montowania, wolumeny, zachowane kontenery
 `NAZWA-before-DATA`, uprawnienia plików z hasłami oraz kluczowe ustawienia konfiguracji.
 Wykonywane kroki są idempotentne: ponowne uruchomienie po przerwaniu kończy bezpiecznie.
+`--apply` bierze tę samą blokadę co `update.sh`, `restore.sh` i `update-docker-engine.sh`,
+więc równoległa aktualizacja kończy się odmową bez zmian.
+
+Plan zawiera też krok `start-NAZWA` dla kontenera, który istnieje, ale nie działa (np. odzysk
+przerwany między zmianą nazwy a startem, z `--restart=no`). `--apply` uruchamia go, przywraca
+autostart `unless-stopped` i czeka na gotowość. Jeśli kontener zatrzymałeś celowo, sprawdź plan
+przed wykonaniem.
 
 Skrypt **odmawia** automatycznej zmiany przy nieznanym stanie (obcy obraz Blocky, inna sieć,
 brak wolumenu `blocky_cache`, wolumen bazy bez kontenera i bez zachowanego kontenera, hasło
 zachowanego kontenera inne niż w `mariadb.env`, zbyt szerokie uprawnienia `mariadb.env`
 lub `grafana.env`, uszkodzony lub nieparsowalny `config.yml`) i wypisuje powód.
+Zbyt szerokie uprawnienia naprawisz przed ponownym uruchomieniem:
+`chmod 600 /opt/blocky/monitoring/mariadb.env /opt/blocky/monitoring/grafana.env`.
 Aktualizację obrazów wykonuje `update.sh`.
 
 Odzysk zachowanego kontenera przywraca mu też politykę `unless-stopped` (kontenery archiwalne mają
@@ -194,6 +220,9 @@ dopóki nie da się potwierdzić hasła, którym wolumen został zainicjalizowan
    Odtwórz kontener ręcznie tym samym obrazem i hasłem, których używał wolumen, albo zresetuj hasło
    użytkownika `blocky` w bazie: uruchom tymczasowy kontener na tym wolumenie z `--skip-grant-tables`
    i `--skip-networking`, wykonaj `FLUSH PRIVILEGES`, a potem `ALTER USER 'blocky'@'%' IDENTIFIED BY 'nowe'`.
+   Kontener tymczasowy nazwij inaczej niż `blocky-db` i **usuń go przed `bash install.sh`**
+   (`docker rm -f NAZWA_TYMCZASOWA`): instalator obsługuje wyłącznie kontener o nazwie `blocky-db`,
+   a działający kontener tymczasowy trzymałby wolumen i pisał do niego.
    Po zmianie hasła zaktualizuj `mariadb.env` i uruchom `bash install.sh`, który przepisze DSN
    w `/opt/blocky/config.yml`. **Tej procedury nie uruchamialiśmy w kontenerze** — wykonaj ją
    świadomie, z kopią wolumenu.
@@ -211,6 +240,10 @@ Sam podgląd wybranych wersji, bez pobierania obrazów i restartowania kontener�
 ```bash
 bash /root/BlockySetup/update.sh --check
 ```
+
+`--check` wymaga działających czterech kontenerów (czyta ich stan, wolumeny i wersje obrazów),
+ale niczego nie zmienia — także na hoście: zegar sprawdza `time-sync.sh --check`, który tylko
+raportuje stan. Brak synchronizacji jest w tym trybie ostrzeżeniem, nie błędem.
 
 Aktualizator wybiera najnowsze stabilne wydania Blocky, Prometheusa i Grafany z oficjalnych
 GitHub Releases. MariaDB dostaje najnowszą poprawkę w **obecnej serii major.minor**
@@ -248,7 +281,12 @@ z chwili kopii. Gdy kontener bazy nie zna hasła root (starsze instalacje
 z `MARIADB_RANDOM_ROOT_PASSWORD`), zrzut wykonuje właściciel bazy. Przed zmianą obrazu MariaDB
 lub Grafany kopiuje także ich katalog danych po zatrzymaniu danego kontenera — wcześniej mierzy
 jego rozmiar i wymaga odpowiedniego zapasu miejsca; nieudana kopia jest usuwana, a usługa wraca
-do działania. Kopie i stare kontenery `NAZWA-before-DATA` nie są automatycznie usuwane po jednej
+do działania. Kopię wykonuje `docker cp -a`, więc zachowuje właściciela plików (Grafana 472,
+MariaDB `mysql`) — bez tego odtworzony wolumen nie wstałby pod użytkownikiem obrazu.
+Znacznik `mariadb.sql.scope` powstaje **przed** zrzutem jako `incomplete` i dopiero po udanym
+zrzucie zostaje nadpisany właściwym zakresem: przerwany zrzut zostawia w katalogu kopii
+`incomplete`, a `restore.sh` takiej kopii nie odtworzy.
+Kopie i stare kontenery `NAZWA-before-DATA` nie są automatycznie usuwane po jednej
 aktualizacji; sprzątanie zachowuje ostatnie N wpisów. Kopie zawierają hasła i historię DNS:
 katalog dostępny tylko dla roota.
 
@@ -259,45 +297,69 @@ do 10 minut na gotowość każdej usługi. Nie przerywaj go podczas wymiany kont
 Konfigurację Blocky waliduje **tylko wtedy, gdy zmienia się obraz Blocky** — aktualizacja samej
 bazy albo Grafany nie jest blokowana przez walidację niezwiązaną z tymi usługami.
 
-Gdy utworzenie kontenera się nie uda, przywraca nazwę, pierwotną politykę restartu i uruchamia
-poprzedni kontener. Jeśli **nowy Blocky** nie przejdzie kontroli gotowości, aktualizator
-automatycznie usuwa nowy kontener, przywraca poprzedni i czeka na jego gotowość — DNS wraca bez
-interwencji. Dla MariaDB i Grafany nie wykonuje automatycznego downgrade: mogły już zmigrować
-dane. Poprzedni kontener zostaje wtedy zatrzymany pod nazwą `NAZWA-before-DATA`, a odzysk wygląda tak:
+Gdy utworzenie kontenera się nie uda — także przy błędzie zmiany nazwy albo wyłączenia autostartu
+kontenera archiwalnego — aktualizator przywraca nazwę, pierwotną politykę restartu, uruchamia
+poprzedni kontener i czeka na jego gotowość. Jeśli **nowy Blocky** nie przejdzie kontroli
+gotowości, aktualizator automatycznie usuwa nowy kontener, przywraca poprzedni i czeka na jego
+gotowość — DNS wraca bez interwencji. Dla MariaDB i Grafany nie wykonuje automatycznego
+downgrade: mogły już zmigrować dane. Poprzedni kontener zostaje wtedy zatrzymany pod nazwą
+`NAZWA-before-DATA`, a nowy działa pod nazwą `NAZWA`.
+
+Powrót do poprzedniej wersji silnika bazy wymaga odtworzenia **katalogu danych** z kopii
+`blocky-db-data`, zrobionej przed uruchomieniem nowego obrazu. `restore.sh --database` tego nie
+robi: importuje zrzut SQL do istniejącego kontenera `blocky-db`, więc przywraca zawartość
+schematu, a nie wersję silnika. Kolejność jest istotna: nowy kontener musi zniknąć, zanim stary
+obraz dostanie wolumen.
 
 ```bash
-bash /root/BlockySetup/restore.sh --backup /opt/blocky-backups/DATA --database --yes   # albo --grafana --yes
-docker rm -f blocky-db                                                                 # usuń nowy kontener
-docker rename blocky-db-before-DATA blocky-db
-docker update --restart=unless-stopped blocky-db
-docker start blocky-db
-```
-
-Przy **Grafanie** kolejność jest inna: nowy obraz nie może ponownie dotknąć wolumenu po
-odtworzeniu, więc najpierw usuń nowy kontener, odtwórz wolumen tymczasowym kontenerem z obrazem
-zachowanego kontenera, a dopiero potem przywróć nazwę i uruchom stary obraz:
-
-```bash
-docker rm -f blocky-grafana
-image=$(docker inspect --format '{{.Config.Image}}' blocky-grafana-before-DATA)
+backup=/opt/blocky-backups/DATA
+docker rm -f blocky-db                                    # nowy kontener nie może zapisać do wolumenu
+image=$(docker inspect --format '{{.Config.Image}}' blocky-db-before-DATA)
 docker run --rm --user 0 --entrypoint sh \
-  --mount type=volume,src=blocky_grafana_data,dst=/dst \
-  --mount type=bind,src=/opt/blocky-backups/DATA/blocky-grafana-data,dst=/src,readonly \
+  --mount type=volume,src=blocky_db_data,dst=/dst \
+  --mount type=bind,src=$backup/blocky-db-data,dst=/src,readonly \
   "$image" -c 'set -e
       rm -rf /dst/.restore-tmp && mkdir /dst/.restore-tmp
       cp -a /src/. /dst/.restore-tmp/
       find /dst -mindepth 1 -maxdepth 1 ! -name .restore-tmp -exec rm -rf {} +
       find /dst/.restore-tmp -mindepth 1 -maxdepth 1 -exec mv {} /dst/ \;
-      rmdir /dst/.restore-tmp'
+      rmdir /dst/.restore-tmp
+      chown -R mysql:mysql /dst'
+docker rename blocky-db-before-DATA blocky-db
+docker update --restart=unless-stopped blocky-db
+docker start blocky-db
+```
+
+Przy **Grafanie** obowiązuje ta sama kolejność, a właścicielem plików musi zostać użytkownik
+obrazu (UID 472, grupa 0) — inaczej Grafana nie otworzy swojej bazy do zapisu:
+
+```bash
+backup=/opt/blocky-backups/DATA
+docker rm -f blocky-grafana                               # nowy obraz nie może ponownie dotknąć wolumenu
+image=$(docker inspect --format '{{.Config.Image}}' blocky-grafana-before-DATA)
+owner=$(docker run --rm --entrypoint sh "$image" -c 'echo "$(id -u):$(id -g)"')
+docker run --rm --user 0 --entrypoint sh \
+  --mount type=volume,src=blocky_grafana_data,dst=/dst \
+  --mount type=bind,src=$backup/blocky-grafana-data,dst=/src,readonly \
+  "$image" -c "set -e
+      rm -rf /dst/.restore-tmp && mkdir /dst/.restore-tmp
+      cp -a /src/. /dst/.restore-tmp/
+      find /dst -mindepth 1 -maxdepth 1 ! -name .restore-tmp -exec rm -rf {} +
+      find /dst/.restore-tmp -mindepth 1 -maxdepth 1 -exec mv {} /dst/ \;
+      rmdir /dst/.restore-tmp
+      chown -R $owner /dst"
 docker rename blocky-grafana-before-DATA blocky-grafana
 docker update --restart=unless-stopped blocky-grafana
 docker start blocky-grafana
 ```
 
+`restore.sh --grafana --yes` odtwarza **dane** na obrazie bieżącego kontenera — nie zmienia
+wersji Grafany. Powrót z 13 do 12 wymaga procedury powyżej.
+
 Jeśli aktualizacja została przerwana (zanik prądu, Ctrl-C) i kontener nie istnieje albo jest
 zatrzymany, `update.sh` odmawia startu. Najpierw odtwórz stan: `bash migrate.sh --apply` przywraca
-zachowane kontenery (wraz z polityką restartu), a potem uruchom `docker start NAZWA` dla usług,
-które miały działać, i dopiero `bash update.sh`.
+zachowane kontenery (wraz z polityką restartu) i uruchamia te, które istnieją, ale nie działają.
+Potem sprawdź `docker ps` i dopiero uruchom `bash update.sh`.
 
 Po aktualizacji używaj `update.sh`, nie instalatora.
 Lista blokowania odświeża się niezależnie, według `refreshPeriod` (domyślnie 24h).
@@ -311,6 +373,10 @@ bash /root/BlockySetup/restore.sh --backup /opt/blocky-backups/DATA --grafana --
 bash /root/BlockySetup/restore.sh --backup /opt/blocky-backups/DATA --all --yes
 ```
 
+Skrypt bierze tę samą blokadę co `update.sh`, `migrate.sh` i `update-docker-engine.sh` — przy
+trwającej aktualizacji odmawia startu, zamiast odtwarzać dane w trakcie wymiany kontenerów.
+Wymaga roota.
+
 Odtworzenie konfiguracji zachowuje poprzedni plik jako `config.yml.pre-restore-DATA`, waliduje
 kopię obrazem Blocky i przy błędzie wraca do poprzedniej wersji. Jeśli konfiguracja jest poprawna
 składniowo, ale Blocky po restarcie nie wstanie, skrypt również przywraca poprzedni plik
@@ -322,30 +388,72 @@ Zakres zrzutu bazy skrypt odczytuje z `mariadb.sql.scope`:
 |---|---|
 | `blocky-only` (kopie z tej gałęzi) | odtwarza wyłącznie schemat `blocky` — hasła i uprawnienia zostają takie jak teraz |
 | `all-databases` albo stara kopia bez znacznika z `CREATE DATABASE` | odtwarza cały zrzut jako root i **ostrzega**, że tabele uprawnień wrócą do stanu z chwili kopii; wymaga hasła root w kontenerze |
+| `incomplete` | **odmawia** — zrzut bazy został przerwany w trakcie aktualizacji |
 
 Po odtworzeniu skrypt sprawdza, czy użytkownik `blocky` loguje się hasłem z `mariadb.env`
 i czy schemat ma tabele; przy pustym schemacie wypisuje ostrzeżenie, przy złym haśle kończy się
 błędem. Kopia katalogu danych `blocky-db-data` nie jest używana przez `restore.sh` — to surowa
-kopia na wypadek ręcznego odzysku; `blocky-grafana-data` jest używana przez `--grafana`.
+kopia na wypadek ręcznego odzysku (opis: „Aktualizacja istniejącego środowiska”);
+`blocky-grafana-data` jest używana przez `--grafana`.
 Odtworzenie wolumenu Grafany jest dwuetapowe (kopia do katalogu tymczasowego, potem podmiana),
-a skrypt kończy się błędem, jeśli Grafana po odtworzeniu nie odpowie na `/api/health`.
+a właściciela plików skrypt ustala z obrazu kontenera i nadaje go po podmianie — dzięki temu
+działają też kopie zrobione `docker cp` bez `-a`. Skrypt kończy się błędem, jeśli Grafana po
+odtworzeniu nie odpowie na `/api/health`.
+
+Odtworzenie konfiguracji przywraca również DSN `queryLog` z chwili kopii. Jeśli od tamtej pory
+hasło w `mariadb.env` się zmieniło, Blocky wstanie, ale historia DNS przestanie się zapisywać —
+przepisz DSN aktualnym hasłem:
+
+```bash
+python3 /root/BlockySetup/scripts/configure.py config \
+  --directory /opt/blocky/monitoring --config /opt/blocky/config.yml --blocky-version v0.38.0
+docker restart blocky
+```
+
+Skrypt przy okazji ponownie utwardza konfigurację (`fast`, `pprof`) i zachowuje kopię pliku.
 
 ## Wdrożenie na produkcji — procedura
 
 Skrypty były weryfikowane testami jednostkowymi, shellcheckiem i walidacją konfiguracji obrazem
-Blocky; **nie były uruchamiane w Dockerze na docelowym systemie**. Przy wdrożeniu na żywym serwerze:
+Blocky (także konfiguracji wygenerowanej przez `configure.py`); **nie były uruchamiane w Dockerze
+na docelowym systemie**. Całą procedurę wykonuj jako root, w oknie serwisowym. Przy wdrożeniu na
+żywym serwerze:
 
-1. Zrób kopię: `cp -a /opt/blocky /opt/blocky.kopia-$(date -u +%Y%m%dT%H%M%S)` oraz zrzut bazy
-   (`docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump -u root --databases blocky --single-transaction --routines --events --triggers' > kopia.sql`).
-   Zrzut wszystkich baz też jest dopuszczalny, ale `restore.sh` ostrzeże, że przywraca uprawnienia.
-2. Obejrzyj plan: `bash migrate.sh` (nic nie zmienia) i `bash update.sh --check`.
-3. Najpierw jeden serwer. Po aktualizacji sprawdź `docker ps`, `dig @127.0.0.1 example.com`,
+1. Zrób kopię w układzie, który rozumie `restore.sh` — katalog z podkatalogiem `config/`
+   oraz plikami `mariadb.sql` i `mariadb.sql.scope`:
+
+   ```bash
+   DATA=/opt/blocky-backups/$(date -u +%Y%m%dT%H%M%S)
+   mkdir -p "$DATA" && chmod 700 "$DATA"
+   cp -a /opt/blocky "$DATA/config"
+   docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump -u root --databases blocky --single-transaction --routines --events --triggers' > "$DATA/mariadb.sql"
+   printf 'blocky-only\n' > "$DATA/mariadb.sql.scope"
+   ```
+
+   Zrzut wszystkich baz też jest dopuszczalny, ale `restore.sh` ostrzeże, że przywraca
+   uprawnienia — wpisz wtedy `all-databases` w pliku `scope`. Katalogi danych MariaDB i Grafany
+   kopiuje przed zmianą ich obrazów sam `update.sh`.
+   Gdy kontener nie zna hasła root (starsze instalacje z `MARIADB_RANDOM_ROOT_PASSWORD`), zrzut
+   wykonuje właściciel bazy: `docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD"
+   mariadb-dump -u blocky --single-transaction blocky' > "$DATA/mariadb.sql"` — `scope` zostaje
+   `blocky-only`.
+
+2. Obejrzyj plan: `bash migrate.sh` (nic nie zmienia, także zegara) i `bash update.sh --check`
+   (wymaga działających czterech kontenerów).
+3. Zastosuj utwardzenie: `bash migrate.sh --apply` — przełącza `blocking.loading.strategy` na
+   `fast`, wyłącza `pprof` i uruchamia zatrzymane kontenery. Dodaj `--bind-api-local`, jeśli API
+   ma być tylko na loopbacku.
+4. Włącz watchdog bez przerywania usług: `bash install.sh --units-only --with-watchdog`
+   (opcjonalnie `--with-update-timer`).
+5. Zaktualizuj obrazy: `bash update.sh`. Najpierw jeden serwer. Po aktualizacji sprawdź
+   `docker ps`, `dig @127.0.0.1 example.com`,
    `curl -fsS http://127.0.0.1:4000/api/blocking/status` oraz oba dashboardy w Grafanie.
-4. Grafanę 12 → 13 aktualizuj świadomie: `bash update.sh --allow-major`. Powrót do 12 wymaga
-   odtworzenia kopii danych Grafany w kolejności opisanej w sekcji „Aktualizacja istniejącego
-   środowiska” (`restore.sh --grafana --yes` działa, gdy kontener `blocky-grafana` istnieje).
-5. Jeśli coś pójdzie nie tak, masz `restore.sh --backup /opt/blocky-backups/DATA --config`,
-   zachowane kontenery `NAZWA-before-DATA` oraz kopię z punktu 1.
+6. Grafanę 12 → 13 aktualizuj świadomie: `bash update.sh --allow-major`. Powrót do 12 wymaga
+   ręcznego odtworzenia wolumenu z obrazu zachowanego kontenera (sekcja „Aktualizacja
+   istniejącego środowiska”) — `restore.sh --grafana --yes` odtwarza dane na **bieżącym**
+   obrazie i wersji nie zmienia.
+7. Jeśli coś pójdzie nie tak, masz `restore.sh --backup "$DATA" --config`, zachowane kontenery
+   `NAZWA-before-DATA` oraz kopię z punktu 1.
 
 ## Synchronizacja czasu
 
@@ -363,17 +471,27 @@ każdy z nich woła `scripts/time-sync.sh`, który:
 2. gdy zegar nie jest zsynchronizowany, sprawdza, czy działa już `chrony`, `chronyd`, `ntp`, `ntpsec`
    albo `systemd-timesyncd` — działającej usługi **nie restartuje** i czeka na jej efekt,
 3. jeśli żadna usługa NTP nie działa, włącza `systemd-timesyncd` (`timedatectl set-ntp true`,
-   a przy braku pakietu doinstalowuje `systemd-timesyncd`),
+   a przy braku pakietu odświeża listy APT i doinstalowuje `systemd-timesyncd`),
 4. czeka do 60 s na synchronizację; gdy się nie doczeka, **przerywa kodem 1**, zanim cokolwiek
    zmieni, i wypisuje diagnostykę.
 
-Skrypt nigdy nie przestawia zegara ręcznie. Na DietPi oznacza to przełączenie `systemd-timesyncd`
-z trybu jednorazowego (boot + codziennie) na demona — jeśli później zmienisz tryb w `dietpi-config`,
-sprawdź, czy zegar nadal się synchronizuje.
+Tryby, które niczego nie zmieniają, wołają `scripts/time-sync.sh --check`: skrypt tylko raportuje
+stan (kod 1 przy braku synchronizacji), nie włącza usługi, nie instaluje pakietu i nie czeka.
+Korzystają z niego `migrate.sh` bez `--apply` oraz `update.sh --check`, więc podgląd planu działa
+także na serwerze z niezsynchronizowanym zegarem — dostaje ostrzeżenie, nie przerwanie.
+`update-docker-engine.sh` kontroli zegara **nie wykonuje** (aktualizuje pakiety APT i demona
+Dockera); przy podejrzeniu błędnego czasu sprawdź najpierw `timedatectl status`.
+
+Skrypt nigdy nie przestawia zegara ręcznie. Na DietPi `systemd-timesyncd` bywa skonfigurowany
+w trybie jednorazowym (boot + codziennie przez cron `dietpi-config`). `timedatectl set-ntp true`
+włącza i uruchamia usługę, ale **nie zmienia trybu w `/boot/dietpi.txt`** — jeśli cron DietPi
+zatrzyma ją po synchronizacji, zegar przestanie być pilnowany. Po pierwszym uruchomieniu sprawdź
+`timedatectl status` i `systemctl status systemd-timesyncd`, także po restarcie hosta.
+**Nie sprawdziliśmy tego na docelowym DietPi** — zweryfikuj to po instalacji.
 
 Uwaga: samo włączenie usługi NTP może jednorazowo przestawić mocno spóźniony zegar — połączenia TLS
-i znaczniki czasu w bazie mogą na chwilę ucierpieć. Dlatego `install.sh` i `migrate.sh` uruchamiaj
-w oknie serwisowym, a nie w środku pracy użytkowników.
+i znaczniki czasu w bazie mogą na chwilę ucierpieć. Dlatego `install.sh`, `migrate.sh --apply`,
+`update.sh` i `restore.sh` uruchamiaj w oknie serwisowym, a nie w środku pracy użytkowników.
 
 Kontrolę można pominąć świadomie:
 
@@ -405,7 +523,10 @@ Kolejne restarty bez poprawy są liczone w `/run/blockysetup-watchdog`; od trzec
 do journala z priorytetem `user.err`, a obserwacja zdrowego kontenera zeruje licznik. Licznik żyje
 w `/run` (tmpfs), więc restart hosta zeruje eskalację — po ponownym uruchomieniu watchdog znów
 zaczyna liczyć od zera.
-`--with-update-timer` włącza cotygodniowe `update.sh --check`, które tylko raportuje dostępne wersje.
+`--with-update-timer` włącza cotygodniowe `update.sh --check`, które tylko raportuje dostępne wersje
+i nie zmienia hosta (zegar sprawdza w trybie tylko do odczytu).
+Na działającym serwerze jednostki zainstalujesz bez odtwarzania kontenerów:
+`bash install.sh --units-only --with-watchdog`.
 
 ## Osobna aktualizacja Docker Engine
 
@@ -473,9 +594,11 @@ python3 -m unittest discover -s tests -v
 ```
 
 Te same kontrole uruchamia CI (`.github/workflows/ci.yml`) przy pushu na gałęzie `main`
-i `hardening-2026-12` oraz w każdym pull requeście; dodatkowo waliduje `config.yml` obrazem
-Blocky v0.38.0. Testy `update-docker-engine.sh` wymagają roota, więc w CI uruchamia je osobny
-krok przez `sudo`; lokalnie bez roota są pomijane.
+i `hardening-2026-12` oraz w każdym pull requeście; dodatkowo waliduje obrazem Blocky v0.38.0
+zarówno `config.yml` z repozytorium, jak i konfigurację wygenerowaną przez `configure.py`
+(z `queryLog`, `prometheus`, `pprof` i cache list) — bez tego błąd w generatorze wyszedłby dopiero
+na instalacji, czyli przy braku DNS. Testy `update-docker-engine.sh` wymagają roota, więc w CI
+uruchamia je osobny krok przez `sudo`; lokalnie bez roota są pomijane.
 
 Instalator przypina wersje nowych usług; ponowne uruchomienie zachowuje obrazy już istniejących kontenerów.
 Nie pobiera konfiguracji ani dashboardów z zewnętrznych serwisów podczas instalacji.

@@ -9,7 +9,7 @@ import tempfile
 import types
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 spec = importlib.util.spec_from_file_location('updater', Path(__file__).parents[1] / 'scripts/update.py')
 u = importlib.util.module_from_spec(spec)
@@ -159,10 +159,12 @@ class UpdateTests(unittest.TestCase):
 
     def simulate(self, backup_failure=False, validate_failure=False, create_failure=False,
                  ready_failure=False, ready_failure_for=None, unchanged=False, allow_major=False,
-                 releases=None, expect_failure=False):
+                 releases=None, expect_failure=False, rename_failure=False, policy_failure=False,
+                 rollback_failure=False, return_scope=False):
         calls = []
         containers = {name: container(name) for name in u.SERVICES}
         failed = set()
+        self.last_error = None
 
         def fake_inspect(kind, name):
             if kind == 'container':
@@ -182,6 +184,13 @@ class UpdateTests(unittest.TestCase):
                 if backup_failure:
                     raise subprocess.CalledProcessError(1, args)
                 kwargs['stdout'].write(b'-- SQL backup')
+            # Zmiana nazwy w przód (`name` -> `name-before-STAMP`) i powrót (`name-before-STAMP` -> `name`).
+            if rename_failure and args[0] == 'rename' and args[2].startswith(args[1] + '-before-'):
+                raise subprocess.CalledProcessError(1, args)
+            if policy_failure and args[:2] == ('update', '--restart=no'):
+                raise subprocess.CalledProcessError(1, args)
+            if rollback_failure and args[0] == 'rename' and args[1].startswith(args[2] + '-before-'):
+                raise subprocess.CalledProcessError(1, args)
             return types.SimpleNamespace(stdout='1.51')
 
         def fake_ready(name, timeout=600):
@@ -210,12 +219,20 @@ class UpdateTests(unittest.TestCase):
                  patch.object(u, 'ready', side_effect=fake_ready):
                 args = types.SimpleNamespace(check=False, allow_major=allow_major)
                 if (backup_failure or validate_failure or create_failure or ready_failure
-                        or ready_failure_for or expect_failure):
-                    with self.assertRaises((subprocess.CalledProcessError, RuntimeError, ValueError)):
+                        or ready_failure_for or expect_failure or rename_failure or policy_failure
+                        or rollback_failure):
+                    with self.assertRaises((subprocess.CalledProcessError, RuntimeError, ValueError)) as caught:
                         u.run_update(args)
+                    self.last_error = caught.exception
                 else:
                     u.run_update(args)
-        return calls
+            # Katalog tymczasowy ginie przy wyjściu z bloku, więc znacznik czytamy od razu.
+            scope_value = None
+            if return_scope:
+                backup_path = next((path for path in Path(directory).iterdir() if path.is_dir()), None)
+                if backup_path is not None:
+                    scope_value = (backup_path / 'mariadb.sql.scope').read_text().strip()
+        return (calls, scope_value) if return_scope else calls
 
     def test_create_failure_restores_previous_container(self):
         calls = self.simulate(create_failure=True)
@@ -227,6 +244,118 @@ class UpdateTests(unittest.TestCase):
         self.assertIn(('rm', '-f', 'blocky-db'), calls)
         last_rename = max(index for index, call in enumerate(calls) if call[0] == 'rename')
         self.assertLess(calls.index(('rm', '-f', 'blocky-db')), last_rename)
+
+    def test_failed_rename_restarts_the_container_without_removing_it(self):
+        # Kontener nadal nazywa się `name` — to on jest poprzednim kontenerem i nie wolno go usunąć.
+        calls = self.simulate(rename_failure=True)
+        self.assertNotIn(('rm', '-f', 'blocky-db'), calls)
+        self.assertIn(('update', '--restart=unless-stopped', 'blocky-db'), calls)
+        self.assertIn(('start', 'blocky-db'), calls)
+
+    def test_failed_policy_update_renames_back_and_restarts(self):
+        calls = self.simulate(policy_failure=True)
+        renames = [c for c in calls if c[0] == 'rename']
+        self.assertEqual(renames[-1][-1], 'blocky-db')
+        self.assertIn(('start', 'blocky-db'), calls)
+        self.assertIn(('rm', '-f', 'blocky-db'), calls)
+
+    def test_failed_rollback_is_reported_instead_of_claiming_nothing_changed(self):
+        self.simulate(create_failure=True, rollback_failure=True)
+        self.assertIsInstance(self.last_error, RuntimeError)
+        self.assertIn('nie udało się przywrócić', str(self.last_error))
+        self.assertIn('docker ps -a', str(self.last_error))
+
+    def test_interrupted_dump_leaves_a_backup_that_restore_refuses(self):
+        _, scope = self.simulate(backup_failure=True, return_scope=True)
+        self.assertEqual(scope, 'incomplete')
+
+    def test_successful_dump_records_the_scope(self):
+        _, scope = self.simulate(return_scope=True)
+        self.assertEqual(scope, 'blocky-only')
+
+    def test_data_copy_preserves_file_ownership(self):
+        # Bez -a kopia jest własnością roota i odtworzony wolumen nie wstaje pod UID obrazu.
+        calls = self.simulate()
+        copies = [call for call in calls if call[0] == 'cp']
+        self.assertTrue(copies)
+        for call in copies:
+            self.assertEqual(call[1], '-a')
+
+    def test_clock_check_blocks_changes_but_only_warns_in_read_only_mode(self):
+        commands = []
+
+        def fake_run(command, **kwargs):
+            commands.append((command, kwargs.get('check')))
+            return types.SimpleNamespace(returncode=0 if kwargs.get('check') else 1)
+
+        with patch.object(u.subprocess, 'run', side_effect=fake_run):
+            u.check_clock(read_only=False)
+        self.assertTrue(commands[0][0][-1].endswith('time-sync.sh'))
+        self.assertNotIn('--check', commands[0][0])
+        self.assertTrue(commands[0][1])
+
+        commands.clear()
+        with patch.object(u.subprocess, 'run', side_effect=fake_run), \
+                patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+            u.check_clock(read_only=True)
+        self.assertEqual(commands[0][0][-1], '--check')
+        self.assertIsNone(commands[0][1])
+        self.assertIn('Ostrzeżenie', stderr.getvalue())
+        self.assertIn('nie jest zsynchronizowany', stderr.getvalue())
+
+    def test_failure_message_admits_that_services_were_stopped(self):
+        with patch.object(u, 'TOUCHED_SERVICES', False), \
+                patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+            u.report_failure(subprocess.CalledProcessError(1, ['docker']))
+        self.assertIn('usług nie zmieniono', stderr.getvalue())
+
+        with patch.object(u, 'TOUCHED_SERVICES', True), \
+                patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+            u.report_failure(subprocess.CalledProcessError(1, ['docker']))
+        self.assertIn('były zatrzymywane', stderr.getvalue())
+        self.assertNotIn('usług nie zmieniono', stderr.getvalue())
+
+        with patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+            u.report_failure(ValueError('czytelny komunikat'))
+        self.assertIn('czytelny komunikat', stderr.getvalue())
+
+    def test_check_mode_reports_versions_without_touching_services(self):
+        calls = []
+        containers = {name: container(name) for name in u.SERVICES}
+
+        def fake_inspect(kind, name):
+            if kind == 'container':
+                return containers[name]
+            return {'Id': 'sha256:new', 'Config': {}}
+
+        def fake_docker(*args, **kwargs):
+            calls.append(args)
+            if args[:3] == ('exec', 'blocky-db', 'mariadbd'):
+                return types.SimpleNamespace(stdout='mariadbd Ver 11.4.13-MariaDB')
+            if args[:2] == ('context', 'show'):
+                return types.SimpleNamespace(stdout='default')
+            if args[:2] == ('context', 'inspect'):
+                return types.SimpleNamespace(stdout='unix:///var/run/docker.sock')
+            return types.SimpleNamespace(stdout='1.51')
+
+        tags = {'blocky': 'v1.2.4', 'prometheus': 'v1.2.4', 'grafana': 'v1.2.4'}
+
+        def fake_json(url):
+            return {'tag_name': tags[url.split('/')[-3]], 'prerelease': False, 'draft': False}
+
+        with patch.object(u.os, 'geteuid', return_value=0), \
+                patch.object(u, 'check_clock') as clock, \
+                patch.object(u, 'inspect', side_effect=fake_inspect), \
+                patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u, 'database_tag', return_value='11.4.13'), \
+                patch.object(u, 'get_json', side_effect=fake_json), \
+                patch.object(u, 'open', mock_open()), \
+                patch.object(u.fcntl, 'flock'), \
+                patch.object(u.sys, 'argv', ['update.py', '--check']):
+            u.main()
+        clock.assert_called_once_with(read_only=True)
+        self.assertFalse(any(call[0] in ('pull', 'stop', 'rename', 'start', 'run', 'cp')
+                             for call in calls))
 
     def test_failed_ready_does_not_start_old_database_on_migrated_volume(self):
         calls = self.simulate(ready_failure=True)

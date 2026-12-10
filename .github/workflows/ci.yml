@@ -37,8 +37,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Zależności
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-yaml
       - name: Walidacja config.yml obrazem Blocky
         run: |
           docker run --rm \
             --mount type=bind,src="$PWD/config.yml",dst=/app/config.yml,readonly \
+            ghcr.io/0xerr0r/blocky:v0.38.0 validate --config /app/config.yml
+      - name: Walidacja konfiguracji wygenerowanej przez configure.py
+        run: |
+          tmp=$(mktemp -d)
+          cp config.yml "$tmp/config.yml"
+          python3 scripts/configure.py credentials --directory "$tmp/monitoring"
+          python3 scripts/configure.py config --directory "$tmp/monitoring" \
+            --config "$tmp/config.yml" --blocky-version v0.38.0
+          docker run --rm \
+            --mount type=bind,src="$tmp/config.yml",dst=/app/config.yml,readonly \
             ghcr.io/0xerr0r/blocky:v0.38.0 validate --config /app/config.yml

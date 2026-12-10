@@ -179,6 +179,14 @@ def plan(state, bind_api_local=False):
     steps = []
     live = {name for name in SERVICES if state['containers'][name] is not None}
     for name in SERVICES:
+        container = state['containers'][name]
+        # Kontener, który istnieje, ale nie działa (np. odzysk przerwany między zmianą nazwy
+        # a startem, z --restart=no), bez tego kroku zostałby wyłączony także po restarcie hosta.
+        if container is not None and not container.get('State', {}).get('Running', True):
+            steps.append((f'start-{name}',
+                          f'uruchom zatrzymany kontener {name} i przywróć autostart (unless-stopped)',
+                          _start(name)))
+    for name in SERVICES:
         if name in live:
             continue
         retired = [item for item in state['retired'] if item.startswith(f'{name}-before-')]
@@ -230,6 +238,15 @@ def _recover(retired, name):
             # Zostawiamy stan jak zastany, żeby kolejne uruchomienie znów zaplanowało odzysk.
             subprocess.run(['docker', 'rename', name, retired], check=False)
             raise
+    return action
+
+
+def _start(name):
+    def action():
+        # Zatrzymany kontener z --restart=no (przerwany odzysk) nie wstanie po restarcie hosta.
+        subprocess.run(['docker', 'update', '--restart=unless-stopped', name], check=True)
+        subprocess.run(['docker', 'start', name], check=True)
+        load('update').ready(name)
     return action
 
 
@@ -301,8 +318,9 @@ def main():
     parser.add_argument('--update', action='store_true',
                         help='Po migracji uruchom update.sh (aktualizacja obrazów)')
     args = parser.parse_args()
-    # Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany; kontrola przed odczytem stanu.
-    subprocess.run(['bash', str(Path(__file__).resolve().parent / 'time-sync.sh')], check=True)
+    # Tryb podglądu niczego nie zmienia, więc zegar tylko raportujemy; przed --apply musi być
+    # zsynchronizowany, bo błędny czas psuje DoH, pobieranie list i wykresy Grafany.
+    load('update').check_clock(read_only=not args.apply)
     if not (BASE / 'config.yml').exists():
         raise ValueError('Brak /opt/blocky/config.yml — to nie jest instalacja BlockySetup')
     state = detect()
@@ -314,10 +332,19 @@ def main():
         return 1 if issues else 0
     if issues:
         raise ValueError('Wykryto nieznany stan; nic nie zmieniono')
-    for step_id, description, action in steps:
-        print(f'== {step_id}: {description}')
-        action()
+    # Wspólna blokada z update.py, retention.py i update-docker-engine.sh: plan nie może
+    # trafić w trwającą aktualizację ani w sprzątanie historii.
+    lock = load('retention').acquire_lock()
+    if lock is None:
+        raise ValueError('Inna aktualizacja BlockySetup już działa; nic nie zmieniono')
+    try:
+        for step_id, description, action in steps:
+            print(f'== {step_id}: {description}')
+            action()
+    finally:
+        lock.close()
     if args.update:
+        # update.sh bierze tę samą blokadę, więc musi być już zwolniona.
         subprocess.run([str(ROOT / 'update.sh')], check=True)
     return 0
 

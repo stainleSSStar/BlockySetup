@@ -89,6 +89,9 @@ dig @127.0.0.1 example.com +short
 dig @127.0.0.1 googlesyndication.com +short
 ```
 
+`dig` pochodzi z pakietu `dnsutils`, którego instalator nie dostarcza — doinstaluj go
+(`apt-get install -y dnsutils`) albo użyj `nslookup` lub `getent hosts`.
+
 Po 10–30 sekundach odśwież panel historii. Historię można sprawdzić też bez Grafany:
 
 ```bash
@@ -107,8 +110,10 @@ timedatectl timesync-status
 ```
 
 Po naprawie zegara nowe próbki trafiają we właściwe miejsce; próbki zapisane z błędnym czasem
-zostają w przeszłości, więc w panelach mogą być przerwy za tamten okres. Skrypty BlockySetup
-pilnują tego samego warunku przed każdą zmianą (opis: „Synchronizacja czasu” w README).
+zostają w przeszłości, więc w panelach mogą być przerwy za tamten okres. Zegar przed pierwszą
+zmianą sprawdzają `install.sh`, `migrate.sh --apply`, `update.sh` i `restore.sh`; tryby tylko do
+odczytu (`migrate.sh` bez `--apply`, `update.sh --check`) jedynie raportują jego stan, a
+`update-docker-engine.sh` kontroli nie wykonuje (opis: „Synchronizacja czasu” w README).
 
 ## Błędy w starszej instrukcji
 

@@ -7,17 +7,46 @@ mode=all
 bind_api_local=false
 with_watchdog=false
 with_update_timer=false
+units_only=false
 for argument in "$@"; do
     case $argument in
         --monitoring-only) mode=monitoring ;;
         --bind-api-local) bind_api_local=true ;;
         --with-watchdog) with_watchdog=true ;;
         --with-update-timer) with_update_timer=true ;;
-        *) echo 'Użycie: bash install.sh [--monitoring-only] [--bind-api-local] [--with-watchdog] [--with-update-timer]' >&2; exit 1 ;;
+        --units-only) units_only=true ;;
+        *) echo 'Użycie: bash install.sh [--monitoring-only] [--bind-api-local] [--with-watchdog] [--with-update-timer] [--units-only]' >&2; exit 1 ;;
     esac
 done
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+install_units() {
+    install -m 0755 "$repo/scripts/watchdog.sh" /usr/local/sbin/blockysetup-watchdog
+    install -d -m 0755 /etc/blockysetup
+    printf 'BLOCKYSETUP_REPO=%s\n' "$repo" > /etc/blockysetup/repo.env
+    install -m 0644 "$repo/systemd/blockysetup-watchdog.service" /etc/systemd/system/
+    install -m 0644 "$repo/systemd/blockysetup-update-check.service" /etc/systemd/system/
+    install -m 0644 "$repo/systemd/blockysetup-watchdog.timer" /etc/systemd/system/
+    install -m 0644 "$repo/systemd/blockysetup-update-check.timer" /etc/systemd/system/
+    systemctl daemon-reload
+}
+
+if $units_only; then
+    # Tylko jednostki systemd: bez odtwarzania kontenerów, bez zmian w konfiguracji i bez
+    # kontroli zegara — włączenie watchdoga na działającym serwerze nie może przerywać DNS.
+    install_units
+    $with_watchdog && systemctl enable --now blockysetup-watchdog.timer
+    $with_update_timer && systemctl enable --now blockysetup-update-check.timer
+    echo "Zainstalowano jednostki systemd z $repo."
+    exit 0
+fi
+
+# Wspólna blokada z update.sh, migrate.sh, restore.sh i update-docker-engine.sh: instalator
+# nie może zmieniać kontenerów w trakcie aktualizacji ani odtwarzania.
+exec 9>/run/blockysetup-update.lock
+flock -n 9 || { echo 'Inna aktualizacja BlockySetup już działa.' >&2; exit 1; }
+
 # Zły zegar hosta psuje DoH (walidacja TLS), pobieranie list i wykresy Grafany. Kontrola
 # przed pierwszą zmianą: instalator przerywa, gdy zegara nie da się zsynchronizować.
 bash "$repo/scripts/time-sync.sh"
@@ -284,22 +313,14 @@ if ! wait_http http://127.0.0.1:9090/-/ready blocky-prometheus \
     exit 1
 fi
 
-install_units() {
-    install -m 0755 "$repo/scripts/watchdog.sh" /usr/local/sbin/blockysetup-watchdog
-    install -d -m 0755 /etc/blockysetup
-    printf 'BLOCKYSETUP_REPO=%s\n' "$repo" > /etc/blockysetup/repo.env
-    install -m 0644 "$repo/systemd/blockysetup-watchdog.service" /etc/systemd/system/
-    install -m 0644 "$repo/systemd/blockysetup-update-check.service" /etc/systemd/system/
-    install -m 0644 "$repo/systemd/blockysetup-watchdog.timer" /etc/systemd/system/
-    install -m 0644 "$repo/systemd/blockysetup-update-check.timer" /etc/systemd/system/
-    systemctl daemon-reload
-}
 if $with_watchdog || $with_update_timer; then
     install_units
     $with_watchdog && systemctl enable --now blockysetup-watchdog.timer
     $with_update_timer && systemctl enable --now blockysetup-update-check.timer
 fi
 
+# Sprzątanie historii bierze tę samą blokadę, więc zwalniamy ją przed wywołaniem retention.py.
+exec 9>&-
 retention_report=''
 if ! retention_report=$(python3 "$repo/scripts/retention.py" --backups /opt/blocky-backups --containers \
     --keep-backups 5 --keep-containers 3); then

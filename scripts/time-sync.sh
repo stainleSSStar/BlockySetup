@@ -5,25 +5,39 @@
 # This script never sets the clock by hand and never restarts a running NTP daemon —
 # it only enables systemd-timesyncd when nothing is synchronising time, then waits
 # until the kernel reports a synchronised clock.
+# `--check` is read-only: it reports the state and changes nothing, so preview and
+# `--check` modes of the entry points can call it without touching the host.
 set -euo pipefail
 
 usage() {
-    echo 'Użycie: bash scripts/time-sync.sh [--wait SEKUND]' >&2
+    echo 'Użycie: bash scripts/time-sync.sh [--wait SEKUND] [--check]' >&2
 }
 
 wait_seconds=60
+wait_given=false
+read_only=false
 while [[ $# -gt 0 ]]; do
     case $1 in
         --wait)
             # `shift 2` bez wartości zakończyłoby skrypt kodem 1 zamiast komunikatem użycia.
             [[ $# -ge 2 ]] || { usage; exit 2; }
             wait_seconds=$2
+            wait_given=true
             shift 2
+            ;;
+        --check)
+            read_only=true
+            shift
             ;;
         *) usage; exit 2 ;;
     esac
 done
 [[ $wait_seconds =~ ^[0-9]+$ ]] || { usage; exit 2; }
+if $read_only && $wait_given; then
+    echo 'Tryb --check tylko raportuje stan: nie łącz go z --wait.' >&2
+    usage
+    exit 2
+fi
 
 if [[ ${BLOCKYSETUP_SKIP_TIME_CHECK:-} == 1 ]]; then
     echo 'Pominięto kontrolę czasu (BLOCKYSETUP_SKIP_TIME_CHECK=1). Zegar hosta może być błędny.' >&2
@@ -67,12 +81,21 @@ if synced; then
     exit 0
 fi
 
+if $read_only; then
+    # Tryb tylko do odczytu: nie włączamy usługi, nie instalujemy pakietu i nie czekamy.
+    echo 'Zegar hosta nie jest zsynchronizowany (tryb --check: nic nie zmieniono).' >&2
+    timedatectl timesync-status >&2 2>/dev/null || timedatectl status >&2 || true
+    exit 1
+fi
+
 daemon=$(active_daemon || true)
 if [[ -z $daemon ]]; then
     # Żadna usługa NTP nie działa: włączamy systemd-timesyncd (domyślna na Raspberry Pi OS
     # i DietPi). Działający chrony/ntpd/ntpsec jest wykrywany wyżej i zostaje bez zmian.
     if ! timedatectl set-ntp true; then
         echo 'timedatectl set-ntp true nie powiodło się — instaluję systemd-timesyncd.' >&2
+        # Bez świeżych list APT świeży system kończy się „Unable to locate package”.
+        apt-get update || echo 'apt-get update nie powiodło się (błędny zegar albo brak sieci) — próbuję instalację mimo to.' >&2
         if ! apt-get install -y --no-install-recommends systemd-timesyncd; then
             echo 'Nie udało się zainstalować systemd-timesyncd (brak sieci, przestarzałe listy pakietów albo błędny zegar, przy którym APT odmawia).' >&2
             echo 'Zsynchronizuj zegar ręcznie i uruchom skrypt ponownie.' >&2

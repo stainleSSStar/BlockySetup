@@ -284,6 +284,86 @@ class MigrateTests(unittest.TestCase):
         self.assertLess(m.retired_stamp('blocky-before-20260101T000000Z'),
                         m.retired_stamp('blocky-before-20260101T000000123456Z'))
 
+    def test_stopped_container_is_planned_for_start(self):
+        # Odzysk przerwany między zmianą nazwy a startem zostawia kontener zatrzymany
+        # z --restart=no: bez tego kroku migrate wypisuje „brak zmian”, a baza leży.
+        stopped = container('blocky-db', running=False, volume='blocky_db_data')
+        with self.env({'blocky': container('blocky', config_source=self.config_source),
+                       'blocky-db': stopped}, volumes=('blocky_cache', 'blocky_db_data')) as state:
+            self.assertEqual(m.blocking_issues(state), [])
+            self.assertIn('start-blocky-db', [step[0] for step in m.plan(state)])
+
+    def test_running_container_is_not_planned_for_start(self):
+        with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                      volumes=('blocky_cache',)) as state:
+            self.assertFalse([step for step in m.plan(state) if step[0].startswith('start-')])
+
+    def test_start_step_restores_autostart_and_waits_for_readiness(self):
+        recorded = []
+        stub_update = types.SimpleNamespace(ready=lambda name: recorded.append(('ready', name)))
+
+        def fake_run(command, **kwargs):
+            recorded.append(tuple(command))
+            return types.SimpleNamespace(returncode=0)
+
+        with patch.object(m, 'load', side_effect=lambda name: stub_update), \
+                patch.object(m.subprocess, 'run', side_effect=fake_run):
+            m._start('blocky-db')()
+        self.assertIn(('docker', 'update', '--restart=unless-stopped', 'blocky-db'), recorded)
+        self.assertIn(('docker', 'start', 'blocky-db'), recorded)
+        self.assertIn(('ready', 'blocky-db'), recorded)
+
+    def run_main(self, argv, lock=None, containers=None):
+        recorded = []
+        stub_update = types.SimpleNamespace(
+            check_clock=lambda read_only: recorded.append(('clock', read_only)),
+            ready=lambda name: recorded.append(('ready', name)))
+        stub_retention = types.SimpleNamespace(
+            acquire_lock=lambda: (recorded.append(('lock', 'acquired')) or lock))
+        modules = {'configure': configure, 'update': stub_update, 'retention': stub_retention}
+        containers = containers or {'blocky': container('blocky', config_source=self.config_source)}
+
+        def fake_run(*args):
+            if args[:2] == ('volume', 'inspect'):
+                return (0 if args[2] in ('blocky_cache',) else 1, '')
+            if args[:2] == ('ps', '-a'):
+                return (0, '')
+            return (1, '')
+
+        with patch.object(m, 'BASE', self.base), patch.object(m, 'MONITORING', self.monitoring), \
+                patch.object(m, 'container_state', side_effect=lambda name: containers.get(name)), \
+                patch.object(m, 'run', side_effect=fake_run), \
+                patch.object(m, 'load', side_effect=lambda name: modules[name]), \
+                patch.object(m.sys, 'argv', list(argv)):
+            result = m.main()
+        return result, recorded
+
+    def test_preview_reports_the_plan_without_touching_the_host(self):
+        result, recorded = self.run_main(('migrate.py',))
+        self.assertEqual(result, 0)
+        # Tryb podglądu nie może włączać usług NTP ani instalować pakietów.
+        self.assertEqual(recorded, [('clock', True)])
+
+    def test_apply_checks_the_clock_before_changes_and_holds_the_lock(self):
+        (self.base / 'config.yml').write_text(
+            'ports: {dns: 53, http: 4000}\n'
+            'blocking: {loading: {strategy: fast}}\n'
+            'queryLog: {type: mysql}\n')
+        lock = types.SimpleNamespace(close=lambda: None)
+        result, recorded = self.run_main(('migrate.py', '--apply'), lock=lock)
+        self.assertEqual(result, 0)
+        self.assertEqual(recorded[0], ('clock', False))
+        self.assertIn(('lock', 'acquired'), recorded)
+
+    def test_apply_refuses_when_another_update_holds_the_lock(self):
+        (self.base / 'config.yml').write_text(
+            'ports: {dns: 53, http: 4000}\n'
+            'blocking: {loading: {strategy: fast}}\n'
+            'queryLog: {type: mysql}\n')
+        with self.assertRaises(ValueError) as caught:
+            self.run_main(('migrate.py', '--apply'), lock=None)
+        self.assertIn('Inna aktualizacja', str(caught.exception))
+
 
 if __name__ == '__main__':
     unittest.main()
