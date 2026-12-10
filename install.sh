@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-[[ $EUID == 0 ]] || { echo 'Uruchom jako root.' >&2; exit 1; }
+usage() {
+    echo 'Użycie: bash install.sh [--monitoring-only] [--bind-api-local] [--with-watchdog] [--with-update-timer] [--units-only] [--recover-data] [--allow-no-dns]' >&2
+}
 
 mode=all
+recover_data=false
+allow_no_dns=false
 bind_api_local=false
 with_watchdog=false
 with_update_timer=false
@@ -15,9 +19,17 @@ for argument in "$@"; do
         --with-watchdog) with_watchdog=true ;;
         --with-update-timer) with_update_timer=true ;;
         --units-only) units_only=true ;;
-        *) echo 'Użycie: bash install.sh [--monitoring-only] [--bind-api-local] [--with-watchdog] [--with-update-timer] [--units-only]' >&2; exit 1 ;;
+        --recover-data) recover_data=true ;;
+        --allow-no-dns) allow_no_dns=true ;;
+        -h|--help) usage; exit 0 ;;
+        # Nieznana flaga to błąd wywołania: bez tej gałęzi instalator przechodził do pełnej
+        # instalacji, a `bash install.sh --help` wymieniał kontenery na działającym serwerze.
+        *) usage; exit 1 ;;
     esac
 done
+
+# Kontrola roota po parsowaniu: `--help` i błędne wywołanie działają bez uprawnień.
+[[ $EUID == 0 ]] || { echo 'Uruchom jako root.' >&2; exit 1; }
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
@@ -53,13 +65,47 @@ require_root_owned() {
     return 0
 }
 
+# Timer odpala update.sh przez `exec`, więc plik musi być wykonywalny: plik
+# należący do roota, ale bez bitu +x, przechodziłby kontrolę własności, a timer
+# by odrzucił samo uruchomienie.
+require_executable() {
+    local path=$1
+    [[ -e $path ]] || return 0
+    if [[ ! -x $path ]]; then
+        echo "$path nie ma bitu wykonywania (+x), a timer uruchamia go jako root." >&2
+        return 1
+    fi
+    return 0
+}
+
+# Wszystko, co timery wykonują jako root: katalog repozytorium, skrypty
+# pomocnicze, jednostki systemd oraz skrypty wywoływane ręcznie. Brak kontroli
+# własności oznacza wykonanie obcego kodu z uprawnieniami roota.
+require_root_owned_paths() {
+    # migrate.sh wykonuje scripts/migrate.py przez `exec`, więc oba pliki są kodem roota.
+    local owned_path
+    for owned_path in "$repo" "$repo/scripts" "$repo/systemd" "$repo/update.sh" \
+        "$repo/scripts/update.py" \
+        "$repo/scripts/watchdog.sh" "$repo/scripts/time-sync.sh" \
+        "$repo/scripts/retention.py" "$repo/scripts/dnsprobe.py" \
+        "$repo/scripts/prometheus_target.py" "$repo/scripts/configure.py" \
+        "$repo/scripts/check-containers.py" "$repo/scripts/migrate.py" \
+        "$repo/restore.sh" "$repo/migrate.sh" "$repo/install.sh" \
+        "$repo/update-docker-engine.sh" \
+        "$repo/systemd/blockysetup-update-check.service" \
+        "$repo/systemd/blockysetup-watchdog.service" \
+        "$repo/systemd/blockysetup-update-check.timer" \
+        "$repo/systemd/blockysetup-watchdog.timer"; do
+        require_root_owned "$owned_path" || return 1
+    done
+    require_executable "$repo/update.sh" || return 1
+    return 0
+}
+
 if $units_only; then
     # Tylko jednostki systemd: bez odtwarzania kontenerów, bez zmian w konfiguracji i bez
     # kontroli zegara — włączenie watchdoga na działającym serwerze nie może przerywać DNS.
-    for owned_path in "$repo" "$repo/update.sh" "$repo/scripts/update.py" \
-        "$repo/scripts/watchdog.sh" "$repo/scripts/time-sync.sh"; do
-        require_root_owned "$owned_path" || exit 1
-    done
+    require_root_owned_paths || exit 1
     install_units
     $with_watchdog && systemctl enable --now blockysetup-watchdog.timer
     $with_update_timer && systemctl enable --now blockysetup-update-check.timer
@@ -88,6 +134,13 @@ config_committed=false
 blocky_touched=false
 abort_handled=false
 completed=false
+# Flagi kompletności kopii: wycofanie korzysta z kopii tylko wtedy, gdy jest
+# w całości zapisana (kopia tymczasowa weryfikowana, potem przeniesiona).
+config_backup_ready=false
+monitoring_backup_ready=false
+# Zatrzymywane archiwalne kontenery bazy: podnosimy je przy wycofaniu, o ile
+# następca (blocky-db) nie przejął już bazy; nazwa trafia tu przed `docker stop`.
+archival_stopped=''
 # Kontenery, które istniały przed wycofaniem. `recover` rozróżnia po tym stary kontener
 # (zatrzymany, wciąż pod swoją nazwą, bo rename się nie udał) od nowego, niedokończonego
 # (z tą samą nazwą) — usunięcie starego skasowałoby bazę. Czy rename się udał, ustala
@@ -101,7 +154,7 @@ retired_policy=''
 # wejścia dla sygnału, błędu i nieoczekiwanego zakończenia — każda z tych dróg musi
 # cofnąć te same zmiany.
 abort_run() {
-    local status=$1 name undone=0 restore_source
+    local status=$1 name undone=0 restore_source monitoring_restored=false
     # Po zakończonym przebiegu nie ma czego wycofywać: sygnał w oknie końcowych
     # komunikatów (albo błąd `echo` na zamkniętym potoku) nie może cofnąć instalacji,
     # którą skrypt już zamknął. Wcześniej `completed` pilnował tylko pułapki EXIT.
@@ -110,6 +163,18 @@ abort_run() {
     if $abort_handled; then exit "$status"; fi
     abort_handled=true
     trap - INT TERM ERR EXIT
+    # Wyrenderowany prometheus.yml.new zostawał na dysku po przerwaniu instalacji;
+    # błąd sprzątania nie może przerwać wycofywania.
+    if [[ -n ${prometheus_new-} ]]; then rm -f "$prometheus_new" || true; fi
+    # Pliki monitoringu przywracamy PRZED odzyskiem kontenerów: Prometheus
+    # i Grafana montują je z /opt/blocky/monitoring, więc podmiana plików pod
+    # działającym kontenerem unieważnia bind-mount.
+    if restore_monitoring; then
+        undone=1
+        monitoring_restored=true
+        # Kopia monitoringu była tylko buforem wycofania — po jej użyciu ją usuwamy.
+        rm -rf "$monitoring_backup"
+    fi
     for name in ${pending_recovery-}; do
         recover "$name" || echo "Nie udało się przywrócić kontenera $name." >&2
         undone=1
@@ -120,15 +185,38 @@ abort_run() {
     restore_source=${backup-}
     [[ -n $restore_source ]] || restore_source=${config_backup_local-}
     if [[ -n $restore_source && $config_committed != true ]]; then
-        restore_config "$restore_source"
-        # Celowo zatrzymany blocky nie może zostać uruchomiony przez wycofanie.
-        if $blocky_touched; then docker restart blocky >/dev/null 2>&1 || true; fi
-        undone=1
+        if restore_config "$restore_source"; then
+            # Celowo zatrzymany blocky nie może zostać uruchomiony przez wycofanie.
+            if $blocky_touched; then docker restart blocky >/dev/null 2>&1 || true; fi
+            undone=1
+        fi
     fi
-    if restore_monitoring; then
-        undone=1
-        # Kopia monitoringu była tylko buforem wycofania — po jej użyciu ją usuwamy.
-        rm -rf "$monitoring_backup"
+# Zatrzymywane archiwalne kontenery bazy wracają do pracy, o ile następca
+    # (blocky-db) nie przejął już bazy — dwie MariaDB na jednym datadirze się
+    # wykluczają, ale sam kontener musi działać.
+    for name in ${archival_stopped-}; do
+        if docker inspect blocky-db >/dev/null 2>&1 &&
+            [[ $(docker inspect --format '{{.State.Running}}' blocky-db 2>/dev/null) == true ]]; then
+            echo "Baza działa na kontenerze blocky-db; archiwalny $name zostaje zatrzymany." >&2
+            continue
+        fi
+        # Nazwa trafia na listę przed `docker stop`, więc kontener może wciąż działać
+        # (`stop` zwrócił błąd): podnoszenie go byłoby bezskuteczne.
+        if [[ $(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
+            continue
+        fi
+        docker start "$name" >/dev/null 2>&1 ||
+            echo "Nie udało się podnieść archiwalnego kontenera bazy $name." >&2
+    done
+    # Monitoring wczytuje pliki przy starcie: po ich przywróceniu restartujemy
+    # działające kontenery, żeby widziały poprawną konfigurację i bind-mount.
+    if $monitoring_restored; then
+        for name in blocky-prometheus blocky-grafana; do
+            if [[ $(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
+                docker restart "$name" >/dev/null 2>&1 ||
+                    echo "Nie udało się zrestartować $name po przywróceniu plików monitoringu." >&2
+            fi
+        done
     fi
     if (( undone )); then
         echo 'Kontenery, które zdążyły się podmienić, zostają w nowej wersji.' >&2
@@ -152,9 +240,26 @@ on_error() {
 
 # Wyjście bez błędu (albo `exit` w środku instalacji) też musi cofnąć zmiany: `exit 1`
 # to nie to samo co sukces.
+# Czy przebieg cokolwiek zmienił: od tego zależy, czy warto w ogóle mówić
+# o wycofywaniu. Wyjście przed pierwszą zmianą nie wymaga żadnego wycofania.
+something_touched() {
+    if [[ -n ${pending_recovery-} ]]; then return 0; fi
+    if [[ -n ${backup-} ]]; then return 0; fi
+    if [[ ${config_backup_ready:-false} == true ]]; then return 0; fi
+    if [[ ${monitoring_backup_ready:-false} == true ]]; then return 0; fi
+    # Zatrzymany archiwalny kontener bazy to też zmiana: bez tego wpisu wycofanie
+    # nie podniosłoby go z powrotem.
+    if [[ -n ${archival_stopped-} ]]; then return 0; fi
+    if ${blocky_touched:-false}; then return 0; fi
+    return 1
+}
+
 on_exit() {
     local status=$?
     if $completed; then return "$status"; fi
+    if ! something_touched; then
+        return "$status"
+    fi
     echo "Instalacja zakończyła się kodem $status. Przywracam to, co nie zdążyło się zastosować." >&2
     abort_run "$status"
 }
@@ -165,11 +270,24 @@ on_exit() {
 restore_config() {
     local source=${1:-${backup-}}
     [[ -n $source ]] || source=${config_backup_local-}
-    if [[ -n $source && -n ${base-} && -f $source ]]; then
-        cat "$source" > "$base/config.yml" || {
-            echo "Nie udało się przywrócić konfiguracji; kopia: $source" >&2
-            return 1
-        }
+    if [[ -z $source ]]; then
+        echo 'Brak kopii konfiguracji do przywrócenia.' >&2
+        return 1
+    fi
+    # Własna kopia powstaje pod nazwą tymczasową i trafia na miejsce dopiero
+    # po kontroli: niepełna kopia ucięłaby działający plik konfiguracji.
+    if [[ $source == "${config_backup_local-}" && ${config_backup_ready:-false} != true ]]; then
+        echo "Kopia konfiguracji ($source) jest niekompletna — nie ruszam config.yml." >&2
+        return 1
+    fi
+    if [[ -z ${base-} || ! -f $source ]]; then
+        echo "Kopia konfiguracji $source jest nieczytelna — nie przywracam config.yml." >&2
+        return 1
+    fi
+    # Zapisujemy w miejscu: kontener montuje plik po inode.
+    if ! cat "$source" > "$base/config.yml"; then
+        echo "Nie udało się przywrócić konfiguracji; kopia: $source" >&2
+        return 1
     fi
     echo 'Przywrócono wcześniejszą konfigurację Blocky.' >&2
 }
@@ -177,18 +295,44 @@ restore_config() {
 # Przywrócenie plików monitoringu sprzed podmiany: kontenery montują je właśnie
 # z /opt/blocky/monitoring, więc uszkodzony plik po podmianie obciąża ich bind-mount.
 # Brak kopii oznacza, że nie było czego przywracać.
+# Sprawdza, że kopia katalogu zawiera każdy element źródła: niekompletna kopia
+# podczas wycofania skasowałaby żywe pliki monitoringu.
+copy_directory_complete() {
+    local source=$1 copy=$2 entry name
+    for entry in "$source"/* "$source"/.[!.]*; do
+        [[ -e $entry ]] || continue
+        name=${entry##*/}
+        [[ -e "$copy/$name" ]] || return 1
+    done
+    return 0
+}
+
 restore_monitoring() {
     local part
     if [[ -z ${monitoring_backup-} || ! -d ${monitoring_backup-} || -z ${monitoring-} ]]; then
         return 1
     fi
+    # Z niekompletnej kopii nie przywracamy nic: wolne miejsce na dysku mogło
+    # uciąć katalog, a wycofanie skasowałoby nim działające pliki.
+    if [[ ${monitoring_backup_ready:-false} != true ]]; then
+        echo "Kopia monitoringu ($monitoring_backup) jest niekompletna — nie ruszam plików." >&2
+        return 1
+    fi
+    # Pliki zapisujemy w miejscu: kontener montuje je po inode.
     if [[ -f $monitoring_backup/prometheus.yml ]]; then
-        cp -p "$monitoring_backup/prometheus.yml" "$monitoring/prometheus.yml" || return 1
+        cat "$monitoring_backup/prometheus.yml" > "$monitoring/prometheus.yml" || return 1
     fi
     for part in provisioning dashboards; do
         if [[ -d $monitoring_backup/$part ]]; then
-            rm -rf "$monitoring/grafana/$part"
-            cp -a "$monitoring_backup/$part" "$monitoring/grafana/$part" || return 1
+            # Usuwamy zawartość, nie katalog: działająca Grafana ma go zamontowanego.
+            mkdir -p "$monitoring/grafana/$part" || return 1
+            find "$monitoring/grafana/$part" -mindepth 1 -delete || return 1
+            cp -a "$monitoring_backup/$part/." "$monitoring/grafana/$part/" || return 1
+        elif [[ -d $monitoring/grafana/$part ]]; then
+            # Katalogu nie było w kopii, więc przed instalacją go nie było: podmiana plików
+            # utworzyła go z zawartością z repo. Opróżniamy go w miejscu — Grafana montuje
+            # katalog po inode, więc samego katalogu nie usuwamy.
+            find "$monitoring/grafana/$part" -mindepth 1 -delete || return 1
         fi
     done
     return 0
@@ -295,6 +439,17 @@ if docker container inspect blocky >/dev/null 2>&1; then
     fi
 else
     [[ $mode == all ]] || { echo 'Brak kontenera blocky'; exit 1; }
+fi
+# Porty Blocky sprawdzamy także wtedy, gdy kontener istnieje, ale jest
+# zatrzymany: podmiana podniesie go dopiero po instalacji, a konflikt
+# wychodziłby dopiero w połowie przebiegu.
+blocky_running=false
+if docker container inspect blocky >/dev/null 2>&1; then
+    [[ $(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null) == true ]] && blocky_running=true
+fi
+# W trybie --monitoring-only zatrzymany Blocky zostaje zatrzymany, więc portu
+# nie zajmie i nie blokujemy instalacji monitoringu.
+if ! $blocky_running && { [[ $mode == all ]] || $blocky_was_running; }; then
     # Bez potoku: `ss | grep -q` potrafi zakończyć się kodem 141 (SIGPIPE) przy pipefail.
     if [[ -n $(ss -H -lntup '( sport = :53 or sport = :4000 )') ]]; then
         echo 'Port 53 lub 4000 zajęty. Rozwiąż konflikt przed instalacją.'; exit 1
@@ -305,6 +460,21 @@ fi
 # wymaga opcji hasła root, inaczej start kończy się błędem dopiero po wymianie kontenera.
 db_volume_exists=false
 if docker volume inspect blocky_db_data >/dev/null 2>&1; then db_volume_exists=true; fi
+db_container_exists=false
+if docker inspect blocky-db >/dev/null 2>&1; then db_container_exists=true; fi
+# Pusty wolumen (bez katalogu mysql) oznacza, że baza jeszcze się nie inicjalizowała:
+# kontener musi dostać hasło root, inaczej start kończy się błędem.
+db_volume_empty=false
+db_mountpoint_unknown=false
+if $db_volume_exists; then
+    db_mountpoint=$(docker volume inspect --format '{{.Mountpoint}}' blocky_db_data 2>/dev/null) ||
+        db_mountpoint=''
+    if [[ -n $db_mountpoint ]]; then
+        if [[ ! -d $db_mountpoint/mysql ]]; then db_volume_empty=true; fi
+    else
+        db_mountpoint_unknown=true
+    fi
+fi
 
 # Istniejąca Grafana trzyma hasło administratora w swojej bazie danych: wygenerowane nowe
 # hasło nigdy jej nie zastąpi, a instalator twierdziłby, że stare zachowano. Bez pliku
@@ -322,15 +492,28 @@ if docker inspect blocky-grafana >/dev/null 2>&1; then
 fi
 
 credentials_args=(credentials --directory "$monitoring")
-if ! $db_volume_exists; then
-    # Nowy wolumen: MariaDB bez opcji hasła root nie zainicjuje się wcale.
-    credentials_args+=(--require-root)
+# Hasło root potrzebne jest wtedy, gdy baza będzie się inicjalizowała: wolumenu
+# nie ma albo jest pusty. Odzysk gotowej bazy (--recover-data) hasła root nie
+# potrzebuje, a wolumen zainicjalizowany ma już własne dane.
+if ! $db_container_exists; then
+    if ! $db_volume_exists || $db_volume_empty; then
+        credentials_args+=(--require-root)
+    elif $db_mountpoint_unknown && ! $recover_data; then
+        # Nie umiemy odczytać punktu montowania: wolumenu nie ruszamy na własną odpowiedzialność.
+        credentials_args+=(--require-root)
+    fi
 fi
 python3 "$repo/scripts/configure.py" "${credentials_args[@]}"
 python3 "$repo/scripts/check-containers.py" "$monitoring"
 for item in blocky-db:3307 blocky-prometheus:9090 blocky-grafana:3001; do
     name=${item%:*}; port=${item#*:}
-    if ! docker inspect "$name" >/dev/null 2>&1 && [[ -n $(ss -H -lntup "( sport = :$port )") ]]; then
+    # Kontener, który istnieje, ale nie działa, portu nie trzyma — mimo togo
+    # sprawdzamy go: podmiana podniesie kontener dopiero po instalacji.
+    if docker inspect "$name" >/dev/null 2>&1 &&
+        [[ $(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
+        continue
+    fi
+    if [[ -n $(ss -H -lntup "( sport = :$port )") ]]; then
         echo "Port $port zajęty przez inną usługę. Rozwiąż konflikt przed instalacją."; exit 1
     fi
 done
@@ -340,12 +523,20 @@ done
 # potwierdza hasło z mariadb.env. Obraz bierzemy z zachowanego kontenera: podniesienie
 # wersji silnika bazy na istniejącym katalogu danych jest nieodwracalne.
 db_recovery=''
-if $db_volume_exists && ! docker inspect blocky-db >/dev/null 2>&1; then
-    if ! db_recovery=$(python3 - "$monitoring/mariadb.env" "$repo/scripts/retention.py" <<'PY'
+if $db_volume_exists && ! $db_container_exists && ! $db_volume_empty; then
+    db_recovery_flag=no-recover-data
+    if $recover_data; then db_recovery_flag=recover-data; fi
+    db_stopped_file="$base/.db-recovery-stopped.tmp"
+    rm -f "$db_stopped_file"
+    if ! db_recovery=$(python3 - "$monitoring/mariadb.env" "$repo/scripts/retention.py" \
+        "$db_recovery_flag" "$db_stopped_file" <<'PY'
 import importlib.util, json, re, subprocess, sys
+import os
 from pathlib import Path
 
 try:
+    recover_data = len(sys.argv) > 3 and sys.argv[3] == "recover-data"
+    stopped_file = sys.argv[4] if len(sys.argv) > 4 else ""
     # Klucz sortowania bierzemy z retention.py: porównanie wszystkich cyfr znacznika jako
     # jednej liczby uznałoby dłuższy znacznik za nowszy niezależnie od daty.
     spec = importlib.util.spec_from_file_location('retention', sys.argv[2])
@@ -365,6 +556,12 @@ try:
     if not retired:
         sys.exit("Istnieje wolumen bazy bez kontenera blocky-db i bez zachowanego kontenera. "
                  "Najpierw odtwórz kontener z jego oryginalnym hasłem.")
+    # Bez jawnej zgody nie podnosimy archiwalnej bazy: obraz mógłby zmienić
+    # format danych na istniejącym katalogu.
+    if not recover_data:
+        sys.exit(f"Wolumen blocky_db_data ma tylko zachowane kontenery "
+                 f"(np. {retired[-1][1]}). Odzysk wymaga --recover-data: "
+                 "sprawdź najpierw obraz, hasło i punkt montowania.")
     # Sprawdzamy wszystkich kandydatów, nie tylko najnowszego: kontener na tym samym
     # datadirze to drugi MariaDB, a bazę trzyma ten, który działa.
     matched = []
@@ -374,6 +571,10 @@ try:
         info = json.loads(raw)[0]
         actual = dict(value.split("=", 1)
                       for value in (info.get("Config", {}).get("Env") or []) if "=" in value)
+        # Kandydat musi używać tej samej bazy i użytkownika co żywy kontener:
+        # inna baza w tym samym wolumenie to inny zestaw danych.
+        if actual.get("MARIADB_USER") != "blocky" or actual.get("MARIADB_DATABASE") != "blocky":
+            continue
         if not env.get("MARIADB_PASSWORD") or actual.get("MARIADB_PASSWORD") != env["MARIADB_PASSWORD"]:
             continue
         mounts = info.get("Mounts") or []
@@ -386,15 +587,36 @@ try:
                  "blocky_db_data w /var/lib/mysql. Nie odtwarzam bazy automatycznie.")
     # Działający kontener na tym wolumenie trzyma bazę otwartą — zatrzymujemy go, żeby
     # nowy MariaDB nie dostał tego samego datadiru.
+    # Nazwy zatrzymywanych kontenerów zapisujemy: przy wycofaniu trzeba je podnieść,
+    # bo następca mógł jeszcze nie powstać.
     for name, running in matched:
         if running:
+            # Nazwę zapisujemy PRZED zatrzymaniem: `docker stop` może zwrócić błąd po
+            # faktycznym zatrzymaniu kontenera (przerwane połączenie z demonem, sygnał),
+            # a wycofanie musi wiedzieć, czego próbowaliśmy. Podniesienie kontenera, który
+            # wciąż działa, jest bezskuteczne, ale niczego nie psuje.
+            if stopped_file:
+                with open(stopped_file, "a") as stream:
+                    stream.write(f"{name} ")
+                    stream.flush()
+                    os.fsync(stream.fileno())
             subprocess.run(["docker", "stop", "--timeout", "60", name], check=True)
     print(matched[0][0])
 except Exception as error:
     sys.exit(f"Nie udało się sprawdzić zachowanych kontenerów bazy ({type(error).__name__}).")
 PY
     ); then
+        # Python mógł zatrzymać część kontenerów, zanim się wywrócił: nazwy dopisuje
+        # przed każdym `docker stop`, więc wczytujemy to, co zdążyło się zapisać.
+        if [[ -f $db_stopped_file ]]; then
+            archival_stopped=$(cat "$db_stopped_file")
+            rm -f "$db_stopped_file"
+        fi
         exit 1
+    fi
+    if [[ -f $db_stopped_file ]]; then
+        archival_stopped=$(cat "$db_stopped_file")
+        rm -f "$db_stopped_file"
     fi
     echo "Odtwarzam kontener blocky-db na istniejącym wolumenie (hasło potwierdzone w $db_recovery)."
 fi
@@ -425,12 +647,32 @@ done
 # powrocie, a przy przerwanym zapisie właśnie jej brakuje — trap musi mieć skąd wrócić.
 # Nazwa pasuje do reguły retention.py (config.yml.backup-*), więc kopia nie rośnie bez końca.
 config_backup_local="$base/config.yml.backup-$stamp"
-install -m 0600 "$base/config.yml" "$config_backup_local"
+config_backup_tmp="$base/.config.yml.backup.tmp"
+# Kopię zapisujemy pod nazwą tymczasową, fsyncujemy i porównujemy z oryginałem:
+# przerwany `install` zostawiłby plik ucięty, a wycofanie skasowałoby nim
+# działający config. Do miejsca przenosimy ją dopiero po kontroli.
+rm -f "$config_backup_tmp"
+if install -m 0600 "$base/config.yml" "$config_backup_tmp" &&
+    { sync "$config_backup_tmp" 2>/dev/null || sync; } &&
+    cmp -s "$base/config.yml" "$config_backup_tmp"; then
+    mv -f "$config_backup_tmp" "$config_backup_local"
+    config_backup_ready=true
+else
+    rm -f "$config_backup_tmp"
+    echo 'Nie udało się w całości skopiować konfiguracji — wycofanie jej nie ruszy.' >&2
+fi
+
 # Punkt odniesienia dla sondy DNS: stan sprzed zmiany odróżnia regresję od awarii
 # upstreamu (brak łączności). Bez działającego Blocky punktu odniesienia nie ma.
 dns_baseline=''
 if $blocky_was_running; then
-    if python3 "$repo/scripts/dnsprobe.py" >/dev/null 2>&1; then dns_baseline=ok; else dns_baseline=fail; fi
+    dns_baseline=fail
+    # Trzy próby dwie sekundy apart: jednorazowy błąd sieci nie powinien
+    # przekreślać instalacji, trzy porażki z rzędu to już awaria.
+    for attempt in 1 2 3; do
+        if python3 "$repo/scripts/dnsprobe.py" >/dev/null 2>&1; then dns_baseline=ok; break; fi
+        if [[ $attempt -lt 3 ]]; then sleep 2; fi
+    done
 fi
 configure_args=(config --directory "$monitoring" --config "$base/config.yml" --blocky-version "$running_version")
 $bind_api_local && configure_args+=(--bind-api-local)
@@ -443,7 +685,7 @@ if docker inspect blocky >/dev/null 2>&1; then
 fi
 if ! docker run --rm --network host --mount type=bind,src="$base/config.yml",dst=/app/config.yml,readonly \
     "$validate_image" validate --config /app/config.yml; then
-    restore_config; exit 1
+    restore_config || true; exit 1
 fi
 
 # Żywe pliki monitoringu zabezpieczamy kopią przed podmianą: kontenery monitoringu montują
@@ -451,15 +693,32 @@ fi
 # bind-mount do czasu poprawki. Kopia jest wyłącznie buforem wycofania — po zakończeniu
 # przebiegu (albo po wycofaniu) usuwamy ją, żeby nie rosła w nieskończoność.
 monitoring_backup="$base/monitoring.pre-install-$stamp"
-mkdir -p "$monitoring_backup"
+monitoring_backup_tmp="$base/.monitoring.pre-install.tmp"
+# Kopię budujemy pod nazwą tymczasową: przerwane `cp` zostawiłoby katalog
+# niekompletny, a wycofanie kasowałoby nim żywe pliki monitoringu.
+rm -rf "$monitoring_backup_tmp"
+mkdir -p "$monitoring_backup_tmp"
+monitoring_backup_complete=true
 if [[ -f $monitoring/prometheus.yml ]]; then
-    cp -p "$monitoring/prometheus.yml" "$monitoring_backup/prometheus.yml"
+    if ! cp -p "$monitoring/prometheus.yml" "$monitoring_backup_tmp/prometheus.yml" ||
+        ! cmp -s "$monitoring/prometheus.yml" "$monitoring_backup_tmp/prometheus.yml"; then
+        monitoring_backup_complete=false
+    fi
 fi
-if [[ -d $monitoring/grafana/provisioning ]]; then
-    cp -a "$monitoring/grafana/provisioning" "$monitoring_backup/provisioning"
-fi
-if [[ -d $monitoring/grafana/dashboards ]]; then
-    cp -a "$monitoring/grafana/dashboards" "$monitoring_backup/dashboards"
+for part in provisioning dashboards; do
+    if [[ -d $monitoring/grafana/$part ]]; then
+        if ! cp -a "$monitoring/grafana/$part" "$monitoring_backup_tmp/$part" ||
+            ! copy_directory_complete "$monitoring/grafana/$part" "$monitoring_backup_tmp/$part"; then
+            monitoring_backup_complete=false
+        fi
+    fi
+done
+if $monitoring_backup_complete; then
+    mv "$monitoring_backup_tmp" "$monitoring_backup"
+    monitoring_backup_ready=true
+else
+    rm -rf "$monitoring_backup_tmp"
+    echo 'Kopia plików monitoringu jest niekompletna — wycofanie ich nie ruszy.' >&2
 fi
 
 # Cel scrapowania Blocky pochodzi z `ports.http` aktywnej konfiguracji: sztywne
@@ -507,6 +766,7 @@ for problem in problems:
 sys.exit(1 if problems else 0)
 PY
 then
+    rm -f "$prometheus_new"
     echo 'Pliki provisioningu albo dashboardy Grafany są uszkodzone; nie podmieniam kontenerów.' >&2
     exit 1
 fi
@@ -596,6 +856,7 @@ recover() {
             echo "Przywrócono stan kontenera $name (rename do $name-before-$stamp się nie udał)." >&2
         else
             echo "Kontener $name pozostał zatrzymany: nie udało się go uruchomić. Sprawdź docker logs $name." >&2
+            return 1
         fi
         return 0
     fi
@@ -657,7 +918,7 @@ else
     docker run -d --name blocky --label io.blockysetup.managed=true --restart unless-stopped --network host \
         --cap-drop ALL --cap-add NET_BIND_SERVICE --pids-limit 512 "${log_opts[@]}" -e TZ=Europe/Warsaw \
         --mount type=bind,src="$base/config.yml",dst=/app/config.yml,readonly \
-        --mount type=volume,src=blocky_cache,dst=/app/cache "$blocky_image"
+        --mount type=volume,src=blocky_cache,dst=/app/cache "$blocky_image" || { docker rm -f blocky >/dev/null 2>&1 || true; exit 1; }
     blocky_touched=true
     blocky_was_running=true
 fi
@@ -669,15 +930,33 @@ if $blocky_was_running; then
     done
     if ! $ready; then
         echo 'Blocky nie przeszedł healthcheck. Sprawdź: docker logs --tail 100 blocky' >&2
-        restore_config; docker restart blocky >/dev/null; exit 1
+        restore_config || true; docker restart blocky >/dev/null; exit 1
     fi
     # Funkcjonalna sonda DNS: `blocky healthcheck` potwierdza tylko, że na lokalne
     # zapytanie przyszła odpowiedź, a nie że Blocky rozwiązuje nazwy i ma upstreamy.
-    if ! python3 "$repo/scripts/dnsprobe.py"; then
+    dns_ok=false
+    # Trzy próby dwie sekundy apart: jednorazowy błąd sieci nie powinien
+    # przekreślać instalacji, trzy porażki z rzędu to już awaria.
+    for attempt in 1 2 3; do
+        if python3 "$repo/scripts/dnsprobe.py"; then
+            dns_ok=true
+            break
+        fi
+        if [[ $attempt -lt 3 ]]; then sleep 2; fi
+    done
+    if ! $dns_ok; then
         if [[ $dns_baseline == ok ]]; then
             echo 'Blocky nie rozwiązuje nazw zewnętrznych, a przed instalacją rozwiązywało — '\
                  'wycofuję zmienioną konfigurację.' >&2
-            restore_config
+            restore_config || true
+            docker restart blocky >/dev/null 2>&1 || true
+            exit 1
+        fi
+        if [[ -z $dns_baseline && $allow_no_dns != true ]]; then
+            echo 'Blocky nie rozwiązuje nazw zewnętrznych, a nie działał wcześniej — '\
+                 'wycofuję zmienioną konfigurację. Jeśli akceptujesz ten stan, '\
+                 'uruchom instalację z --allow-no-dns.' >&2
+            restore_config || true
             docker restart blocky >/dev/null 2>&1 || true
             exit 1
         fi
@@ -696,8 +975,9 @@ if $blocky_was_running; then
         sleep 2
     done
     if ! $schema_ready; then
+        config_committed=false
         echo 'Baza nie ma tabeli log_entries albo nie przyjęła hasła z mariadb.env. Sprawdź docker logs blocky.' >&2
-        restore_config; docker restart blocky >/dev/null; exit 1
+        restore_config || true; docker restart blocky >/dev/null; exit 1
     fi
 else
     echo 'Kontrola gotowości Blocky pominięta: kontener był zatrzymany przed instalacją.' >&2
@@ -769,11 +1049,15 @@ if ! $prometheus_ready || ! $grafana_ready; then
 fi
 
 if $with_watchdog || $with_update_timer; then
+    require_root_owned_paths || exit 1
     install_units
     $with_watchdog && systemctl enable --now blockysetup-watchdog.timer
     $with_update_timer && systemctl enable --now blockysetup-update-check.timer
 fi
 
+# Instalacja jest zatwierdzona: od tej chwili wycofanie jej nie dotyczy, więc
+# przerwanie w oknie retencji nie cofnie konfiguracji ani monitoringu.
+completed=true
 # Sprzątanie historii bierze tę samą blokadę, więc zwalniamy ją przed wywołaniem retention.py.
 exec 9>&-
 retention_report=''
@@ -806,7 +1090,6 @@ fi
 if [[ -n ${monitoring_backup-} && -d ${monitoring_backup-} ]]; then
     rm -rf "$monitoring_backup"
 fi
-completed=true
 echo 'Gotowe. Grafana: http://IP_RPI:3001 — login admin.'
 if $grafana_existed; then
     echo 'Istniejąca Grafana: zachowano dotychczasowe hasło i dane.'

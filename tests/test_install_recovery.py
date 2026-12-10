@@ -12,6 +12,7 @@ DOCKER = """#!/bin/sh
 echo "$*" >> "$LOG"
 case "$1" in
   inspect) [ -f "$FIXTURES/$2.exists" ] && exit 0 || exit 1 ;;
+  start) [ "$FAKE_START" = fail ] && exit 1; exit 0 ;;
 esac
 exit 0
 """
@@ -152,6 +153,7 @@ DOCKER_BLOCKY = """#!/bin/sh
 echo "$*" >> "$LOG"
 case "$1" in
   inspect) [ -f "$FIXTURES/$2.exists" ] && exit 0 || exit 1 ;;
+  run) [ "$FAKE_RUN" = fail ] && exit 1 ;;
   exec)
     case "$*" in
       *healthcheck*) [ "$FAKE_HEALTHCHECK" = ok ] && exit 0 || exit 1 ;;
@@ -193,7 +195,9 @@ class InstallGuardTests(unittest.TestCase):
         return log.read_text().splitlines() if log.exists() else []
 
     def env(self, **fakes):
-        env = dict(os.environ, PATH=f'{self.folder}:{os.environ["PATH"]}',
+        # python3 z tego samego środowiska co test (z PyYAML dla dashboardów).
+        env = dict(os.environ,
+                   PATH=f'{self.folder}:{Path(sys.executable).parent}:{os.environ["PATH"]}',
                    LOG=str(self.folder / 'calls.log'), FIXTURES=str(self.folder))
         env.update({key.upper(): value for key, value in fakes.items()})
         return env
@@ -243,8 +247,10 @@ class InstallGuardTests(unittest.TestCase):
             backup_file = self.folder / 'backup.yml'
             backup_file.write_text('stara konfiguracja\n')
         # Wycofanie jest w abort_run; on_abort tylko wywołuje je po sygnale.
-        fragment = '\n'.join([function(self.script, 'on_abort'), function(self.script, 'abort_run'),
-                              function(self.script, 'recover'), function(self.script, 'restore_config'),
+        fragment = '\n'.join([function(self.script, 'on_abort'),
+                              function(self.script, 'something_touched'),
+                              function(self.script, 'abort_run'), function(self.script, 'recover'),
+                              function(self.script, 'restore_config'),
                               function(self.script, 'restore_monitoring')])
         preamble = ('set -euo pipefail\n'
                     'stamp=STAMP\n'
@@ -425,6 +431,598 @@ class InstallHardeningTests(unittest.TestCase):
             self.assertIn(variable, command)
 
 
+# --- atrapy dla rundy 2 ----------------------------------------------------
+
+# `install`, które kopiuje tylko część pliku (symulacja braku miejsca na dysku).
+INSTALL_PARTIAL = """#!/bin/sh
+echo "install $*" >> "$LOG"
+src=$3 dst=$4
+head -c 4 "$src" > "$dst"
+exit 0
+"""
+
+# `install`, które kopiuje plik w całości.
+INSTALL_FULL = """#!/bin/sh
+echo "install $*" >> "$LOG"
+src=$3 dst=$4
+cat "$src" > "$dst"
+exit 0
+"""
+
+# `cp`, które tworzy miejsce docelowe, ale niczego nie kopiuje (przerwane `cp`).
+CP_EMPTY = """#!/bin/sh
+echo "cp $*" >> "$LOG"
+for last; do :; done
+case "$last" in
+  *.yml) : > "$last" ;;
+  *) mkdir -p "$last" ;;
+esac
+exit 0
+"""
+
+# `cp`, które kopiuje w całości i loguje wywołanie (kolejność wycofania).
+CP_LOG = """#!/bin/sh
+echo "cp $*" >> "$LOG"
+exec /bin/cp "$@"
+"""
+
+# `sync` — na macOS `sync` nie przyjmuje argumentów.
+SYNC = """#!/bin/sh
+exit 0
+"""
+
+# `ss` udający zajęty port.
+SS = """#!/bin/sh
+echo "ss $*" >> "$LOG"
+case "$*" in
+  *":$FAKE_SS_PORT"*) echo "udp UNCONN 0 0 127.0.0.1:$FAKE_SS_PORT 0.0.0.0:*" ;;
+esac
+exit 0
+"""
+
+# `stat`, który zwraca własność i tryb zależne od nazwy pliku.
+STAT_BY_NAME = """#!/bin/sh
+name=$(basename "$4")
+case "$2" in
+  '%U') [ -f "$FIXTURES/$name.owner" ] && cat "$FIXTURES/$name.owner" || echo root ;;
+  '%a') [ -f "$FIXTURES/$name.mode" ] && cat "$FIXTURES/$name.mode" || echo 755 ;;
+esac
+exit 0
+"""
+
+try:
+    import yaml  # noqa: F401
+    HAVE_YAML = True
+except ImportError:  # pragma: no cover - zależne od środowiska
+    HAVE_YAML = False
+
+
+class InstallRound2Tests(unittest.TestCase):
+    """Runda 2: atomowe kopie, kolejność wycofania, bramki flag i kontrole."""
+
+    def setUp(self):
+        self.script = (ROOT / 'install.sh').read_text()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+
+    def fake(self, name, body):
+        path = self.folder / name
+        path.write_text(body)
+        path.chmod(0o755)
+
+    def calls(self):
+        log = self.folder / 'calls.log'
+        return log.read_text().splitlines() if log.exists() else []
+
+    def env(self, **fakes):
+        # python3 z tego samego środowiska co test (z PyYAML dla dashboardów).
+        env = dict(os.environ,
+                   PATH=f'{self.folder}:{Path(sys.executable).parent}:{os.environ["PATH"]}',
+                   LOG=str(self.folder / 'calls.log'), FIXTURES=str(self.folder))
+        env.update({key.upper(): value for key, value in fakes.items()})
+        return env
+
+    def run_bash(self, body, preamble='set -euo pipefail\n', **fakes):
+        return subprocess.run(['bash', '-c', preamble + body],
+                              env=self.env(**fakes), capture_output=True, text=True)
+
+    # --- 1. atomowa kopia konfiguracji --------------------------------------
+    def config_backup_source(self):
+        return region(self.script, 'config_backup_local=', '\ndns_baseline=')
+
+    def run_config_backup(self, install_body):
+        base = self.folder / 'base'
+        base.mkdir(exist_ok=True)
+        (base / 'config.yml').write_text('stara konfiguracja\n')
+        self.fake('install', install_body)
+        self.fake('sync', SYNC)
+        body = self.config_backup_source() + '\nprintf "%s\\n" "$config_backup_ready"\n'
+        preamble = ('set -euo pipefail\n'
+                    f'base={base}\n'
+                    'stamp=STAMP\n'
+                    'config_backup_ready=false\n')
+        return self.run_bash(body, preamble), base
+
+    def test_config_backup_is_ready_only_after_a_complete_copy(self):
+        # Przerwane `install` zostawia uciętą kopię — taka kopia nie może być
+        # źródłem wycofania.
+        result, base = self.run_config_backup(INSTALL_PARTIAL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('false', result.stdout)
+        self.assertFalse((base / 'config.yml.backup-STAMP').exists())
+        self.assertFalse((base / '.config.yml.backup.tmp').exists())
+
+    def test_complete_config_backup_is_marked_ready(self):
+        result, base = self.run_config_backup(INSTALL_FULL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('true', result.stdout)
+        backup = base / 'config.yml.backup-STAMP'
+        self.assertTrue(backup.exists())
+        self.assertEqual(backup.read_text(), 'stara konfiguracja\n')
+
+    def test_incomplete_config_backup_does_not_touch_the_live_configuration(self):
+        base = self.folder / 'base'
+        base.mkdir()
+        (base / 'config.yml').write_text('nowa konfiguracja\n')
+        partial = self.folder / 'config.yml.backup-STAMP'
+        partial.write_text('sta')
+        body = (function(self.script, 'restore_config')
+                + '\nrestore_config "$config_backup_local" || exit 3\n')
+        preamble = ('set -euo pipefail\n'
+                    f'base={base}\n'
+                    f"config_backup_local='{partial}'\n"
+                    'config_backup_ready=false\n'
+                    "backup=''\n")
+        result = self.run_bash(body, preamble)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((base / 'config.yml').read_text(), 'nowa konfiguracja\n')
+
+    # --- 2. atomowa kopia monitoringu ---------------------------------------
+    def monitoring_backup_source(self):
+        return (function(self.script, 'copy_directory_complete') + '\n'
+                + region(self.script, 'monitoring_backup=', '\nprometheus_new='))
+
+    def run_monitoring_backup(self, cp_body):
+        monitoring = self.folder / 'monitoring'
+        (monitoring / 'grafana' / 'provisioning').mkdir(parents=True)
+        (monitoring / 'grafana' / 'provisioning' / 'ds.yml').write_text('live\n')
+        (monitoring / 'grafana' / 'dashboards').mkdir(parents=True)
+        (monitoring / 'prometheus.yml').write_text('live prometheus\n')
+        base = self.folder / 'base'
+        base.mkdir(exist_ok=True)
+        self.fake('cp', cp_body)
+        body = (self.monitoring_backup_source()
+                + '\nprintf "%s\\n" "$monitoring_backup_ready"\n')
+        preamble = ('set -euo pipefail\n'
+                    f'base={base}\n'
+                    f'monitoring={monitoring}\n'
+                    'stamp=STAMP\n'
+                    'monitoring_backup_ready=false\n')
+        return self.run_bash(body, preamble), base
+
+    def test_monitoring_backup_is_ready_only_after_a_complete_copy(self):
+        result, base = self.run_monitoring_backup(CP_EMPTY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('false', result.stdout)
+        self.assertFalse((base / 'monitoring.pre-install-STAMP').exists())
+        self.assertFalse((base / '.monitoring.pre-install.tmp').exists())
+
+    def test_complete_monitoring_backup_is_marked_ready(self):
+        result, base = self.run_monitoring_backup(CP_LOG)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('true', result.stdout)
+        backup = base / 'monitoring.pre-install-STAMP'
+        self.assertTrue(backup.exists())
+        self.assertTrue((backup / 'provisioning' / 'ds.yml').exists())
+
+    def test_incomplete_monitoring_backup_does_not_touch_the_live_files(self):
+        monitoring = self.folder / 'monitoring'
+        (monitoring / 'grafana' / 'provisioning').mkdir(parents=True)
+        (monitoring / 'grafana' / 'provisioning' / 'ds.yml').write_text('live\n')
+        backup = self.folder / 'backup'
+        (backup / 'provisioning').mkdir(parents=True)
+        (backup / 'provisioning' / 'old.yml').write_text('old\n')
+        body = function(self.script, 'restore_monitoring') + '\nrestore_monitoring\n'
+        preamble = ('set -euo pipefail\n'
+                    f'monitoring={monitoring}\n'
+                    f'monitoring_backup={backup}\n'
+                    'monitoring_backup_ready=false\n')
+        result = self.run_bash(body, preamble)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((monitoring / 'grafana' / 'provisioning' / 'ds.yml').read_text(),
+                         'live\n')
+        self.assertFalse((monitoring / 'grafana' / 'provisioning' / 'old.yml').exists())
+
+    def test_monitoring_restore_keeps_the_mounted_directory_and_writes_in_place(self):
+        monitoring = self.folder / 'monitoring'
+        (monitoring / 'grafana' / 'provisioning').mkdir(parents=True)
+        (monitoring / 'grafana' / 'provisioning' / 'live.yml').write_text('live\n')
+        (monitoring / 'grafana' / 'dashboards').mkdir(parents=True)
+        (monitoring / 'prometheus.yml').write_text('live prometheus\n')
+        backup = self.folder / 'backup'
+        (backup / 'provisioning').mkdir(parents=True)
+        (backup / 'provisioning' / 'old.yml').write_text('old\n')
+        (backup / 'prometheus.yml').write_text('old prometheus\n')
+        directory_inode = (monitoring / 'grafana' / 'provisioning').stat().st_ino
+        file_inode = (monitoring / 'prometheus.yml').stat().st_ino
+        body = function(self.script, 'restore_monitoring') + '\nrestore_monitoring\n'
+        preamble = ('set -euo pipefail\n'
+                    f'monitoring={monitoring}\n'
+                    f'monitoring_backup={backup}\n'
+                    'monitoring_backup_ready=true\n')
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Katalog jest zamontowany przez Grafanę: podmiana inode'u zerwałaby mount.
+        self.assertEqual((monitoring / 'grafana' / 'provisioning').stat().st_ino,
+                         directory_inode)
+        self.assertEqual((monitoring / 'prometheus.yml').stat().st_ino, file_inode)
+        self.assertEqual((monitoring / 'grafana' / 'provisioning' / 'old.yml').read_text(),
+                         'old\n')
+        self.assertFalse((monitoring / 'grafana' / 'provisioning' / 'live.yml').exists())
+        self.assertEqual((monitoring / 'prometheus.yml').read_text(), 'old prometheus\n')
+
+    # --- 3. kolejność wycofania i kontenery archiwalne -----------------------
+    def abort_fragment(self):
+        return '\n'.join([function(self.script, 'on_abort'),
+                           function(self.script, 'something_touched'),
+                           function(self.script, 'abort_run'),
+                           function(self.script, 'restart_policy_of'),
+                           function(self.script, 'policy_for'),
+                           function(self.script, 'recover'),
+                           function(self.script, 'restore_config'),
+                           function(self.script, 'copy_directory_complete'),
+                           function(self.script, 'restore_monitoring')])
+
+    def abort_preamble(self, pending='', archival='', monitoring_backup='', ready='true'):
+        return ('set -euo pipefail\n'
+                'stamp=STAMP\n'
+                f"pending_recovery='{pending}'\n"
+                "backup=''\n"
+                "config_backup_local=''\n"
+                'config_backup_ready=false\n'
+                f'monitoring_backup_ready={ready}\n'
+                f"archival_stopped='{archival}'\n"
+                'config_committed=false\n'
+                'blocky_touched=false\n'
+                'abort_handled=false\n'
+                'completed=false\n'
+                f'base={self.folder / "base"}\n'
+                f'monitoring={self.folder / "monitoring"}\n'
+                f'monitoring_backup={monitoring_backup}\n')
+
+    def test_monitoring_files_are_restored_before_the_containers_are_recovered(self):
+        self.fake('docker', DOCKER_LOG)
+        self.fake('cp', CP_LOG)
+        monitoring = self.folder / 'monitoring'
+        (monitoring / 'grafana' / 'provisioning').mkdir(parents=True)
+        (monitoring / 'grafana' / 'provisioning' / 'live.yml').write_text('live\n')
+        backup = self.folder / 'backup'
+        (backup / 'provisioning').mkdir(parents=True)
+        (backup / 'provisioning' / 'old.yml').write_text('old\n')
+        preamble = self.abort_preamble(pending=' blocky-db', monitoring_backup=backup)
+        result = self.run_bash(self.abort_fragment() + '\non_abort 2\n', preamble)
+        self.assertEqual(result.returncode, 130)
+        calls = self.calls()
+        copy_index = next(index for index, call in enumerate(calls) if call.startswith('cp '))
+        rename_index = next(index for index, call in enumerate(calls)
+                            if 'rename blocky-db-before-STAMP blocky-db' in call)
+        self.assertLess(copy_index, rename_index)
+
+    def test_stopped_archival_database_container_is_started_on_abort(self):
+        self.fake('docker', DOCKER_FAKE)
+        preamble = self.abort_preamble(
+            archival=' blocky-db-before-20260101T000000Z')
+        result = self.run_bash(self.abort_fragment() + '\non_abort 2\n', preamble)
+        self.assertEqual(result.returncode, 130)
+        self.assertIn('docker start blocky-db-before-20260101T000000Z', self.calls())
+
+    def test_archival_database_container_is_left_stopped_when_the_successor_runs(self):
+        self.fake('docker', DOCKER_FAKE)
+        (self.folder / 'blocky-db.exists').write_text('')
+        preamble = self.abort_preamble(
+            archival=' blocky-db-before-20260101T000000Z')
+        result = self.run_bash(self.abort_fragment() + '\non_abort 2\n', preamble,
+                               fake_running='true')
+        self.assertEqual(result.returncode, 130)
+        self.assertNotIn('docker start blocky-db-before-20260101T000000Z', self.calls())
+
+    # --- 4. kontrola własności plików wykonywanych jako root ---------------
+    def fake_repo(self, executable_update=True):
+        repo = self.folder / 'repo'
+        (repo / 'scripts').mkdir(parents=True, exist_ok=True)
+        (repo / 'systemd').mkdir(parents=True, exist_ok=True)
+        (repo / 'update.sh').write_text('#!/bin/sh\nexit 0\n')
+        (repo / 'update.sh').chmod(0o755 if executable_update else 0o644)
+        (repo / 'restore.sh').write_text('#!/bin/sh\nexit 0\n')
+        (repo / 'migrate.sh').write_text('#!/bin/sh\nexit 0\n')
+        (repo / 'install.sh').write_text('#!/bin/sh\nexit 0\n')
+        (repo / 'update-docker-engine.sh').write_text('#!/bin/sh\nexit 0\n')
+        for name in ('update.py', 'watchdog.sh', 'time-sync.sh', 'retention.py',
+                     'dnsprobe.py', 'prometheus_target.py', 'configure.py',
+                     'check-containers.py', 'migrate.py'):
+            (repo / 'scripts' / name).write_text('#!/bin/sh\nexit 0\n')
+        for name in ('blockysetup-update-check.service', 'blockysetup-watchdog.service',
+                     'blockysetup-update-check.timer', 'blockysetup-watchdog.timer'):
+            (repo / 'systemd' / name).write_text('[Unit]\n')
+        return repo
+
+    def run_units_only(self, repo, stat_body=STAT_BY_NAME):
+        self.fake('stat', stat_body)
+        self.fake('install', INSTALL)
+        self.fake('systemctl', SYSTEMCTL)
+        self.fake('flock', FLOCK)
+        self.fake('docker', DOCKER_LOG)
+        guard = "[[ $EUID == 0 ]] || { echo 'Uruchom jako root.' >&2; exit 1; }"
+        script = self.script.replace(guard, '# root guard usunięty w kopii testowej')
+        script = script.replace('/etc/blockysetup', str(self.folder / 'etc-blockysetup'))
+        script = script.replace('/usr/local/sbin/blockysetup-watchdog',
+                                str(self.folder / 'blockysetup-watchdog'))
+        script = script.replace('/etc/systemd/system/', str(self.folder / 'systemd') + '/')
+        patched = repo / 'install-test.sh'
+        patched.write_text(script)
+        return subprocess.run(['bash', str(patched), '--units-only'],
+                              capture_output=True, text=True, env=self.env())
+
+    def test_update_script_without_the_execute_bit_is_refused(self):
+        # Timer uruchamia update.sh przez `exec`: plik bez +x nie wstanie.
+        repo = self.fake_repo(executable_update=False)
+        result = self.run_units_only(repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie ma bitu wykonywania', result.stderr)
+
+    def test_group_writable_script_executed_by_the_timer_is_refused(self):
+        repo = self.fake_repo()
+        (self.folder / 'retention.py.mode').write_text('775\n')
+        result = self.run_units_only(repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('zapisywalny', result.stderr)
+
+    def test_script_owned_by_another_user_is_refused(self):
+        repo = self.fake_repo()
+        (self.folder / 'dnsprobe.py.owner').write_text('operator\n')
+        result = self.run_units_only(repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('musi należeć do roota', result.stderr)
+
+    def test_root_owned_repository_is_accepted(self):
+        repo = self.fake_repo()
+        result = self.run_units_only(repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Zainstalowano jednostki systemd', result.stdout)
+
+    def test_full_install_checks_the_ownership_before_installing_the_units(self):
+        start = self.script.index('if $with_watchdog || $with_update_timer; then')
+        guard = self.script.index('require_root_owned_paths || exit 1', start)
+        units = self.script.index('install_units', start)
+        self.assertLess(guard, units)
+
+    # --- 5. odzysk kontenera, który nie wstał ------------------------------
+    def test_migrate_script_is_checked_for_ownership(self):
+        # migrate.sh wykonuje scripts/migrate.py przez `exec`: oba pliki są kodem roota.
+        repo = self.fake_repo()
+        (self.folder / 'migrate.py.owner').write_text('operator\n')
+        result = self.run_units_only(repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('musi należeć do roota', result.stderr)
+
+    def test_install_script_is_checked_for_ownership(self):
+        repo = self.fake_repo()
+        (self.folder / 'install.sh.owner').write_text('operator\n')
+        result = self.run_units_only(repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('musi należeć do roota', result.stderr)
+
+    def test_engine_update_script_is_checked_for_ownership(self):
+        repo = self.fake_repo()
+        (self.folder / 'update-docker-engine.sh.owner').write_text('operator\n')
+        result = self.run_units_only(repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('musi należeć do roota', result.stderr)
+
+    def test_writable_scripts_directory_is_refused(self):
+        # Zapis w katalogu z kodem roota pozwala podmienić plik po kontroli własności.
+        repo = self.fake_repo()
+        (self.folder / 'scripts.mode').write_text('777\n')
+        result = self.run_units_only(repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('zapisywalny', result.stderr)
+
+    def test_writable_systemd_directory_is_refused(self):
+        repo = self.fake_repo()
+        (self.folder / 'systemd.mode').write_text('777\n')
+        result = self.run_units_only(repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('zapisywalny', result.stderr)
+
+    def test_recover_reports_failure_when_the_old_container_does_not_start(self):
+        self.fake('docker', DOCKER)
+        script = self.script
+        start = script.index('retire() {')
+        end = script.index('\nretire blocky-db', start)
+        fragment = (function(script, 'restart_policy_of') + function(script, 'policy_for')
+                    + script[start:end] + '\n')
+        preamble = ('set -euo pipefail\n'
+                    'stamp=STAMP\n'
+                    'pending_recovery=""\n'
+                    'retired_present=" blocky-db"\n'
+                    'retired_policy=""\n')
+        result = self.run_bash(fragment + '\nrecover blocky-db\n', preamble,
+                               fake_start='fail')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('pozostał zatrzymany', result.stderr)
+
+    # --- 6. porty: sprawdzamy także zatrzymany kontener ---------------------
+    def test_port_is_checked_even_when_the_container_exists_but_is_stopped(self):
+        self.fake('docker', DOCKER_FAKE)
+        self.fake('ss', SS)
+        (self.folder / 'blocky-db.exists').write_text('')
+        body = region(self.script, 'for item in blocky-db:3307', '\ndone\n')
+        result = self.run_bash(body, 'set -euo pipefail\n',
+                               fake_ss_port='3307', fake_running='false')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Port 3307 zajęty', result.stdout)
+
+    def test_port_of_a_running_container_is_not_checked(self):
+        self.fake('docker', DOCKER_FAKE)
+        self.fake('ss', SS)
+        (self.folder / 'blocky-db.exists').write_text('')
+        body = region(self.script, 'for item in blocky-db:3307', '\ndone\n')
+        result = self.run_bash(body, 'set -euo pipefail\n',
+                               fake_ss_port='3307', fake_running='true')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    # --- 7. pozostały plik prometheus.yml.new --------------------------------
+    @unittest.skipUnless(HAVE_YAML, 'brak PyYAML w środowisku testowym')
+    def test_prometheus_new_is_removed_when_the_dashboards_are_broken(self):
+        repo = self.folder / 'repo'
+        (repo / 'monitoring' / 'grafana' / 'provisioning').mkdir(parents=True)
+        (repo / 'monitoring' / 'grafana' / 'provisioning' / 'broken.json').write_text(
+            '{to nie jest json')
+        monitoring = self.folder / 'monitoring'
+        monitoring.mkdir()
+        prometheus_new = monitoring / 'prometheus.yml.new'
+        prometheus_new.write_text('nowy\n')
+        body = region(self.script, 'if ! python3 - "$repo/monitoring/grafana"', '\nfi\n')
+        preamble = ('set -euo pipefail\n'
+                    f'repo={repo}\n'
+                    f'prometheus_new={prometheus_new}\n')
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(prometheus_new.exists())
+
+    # --- 8. nieudany start kontenera blocky ---------------------------------
+    def run_new_blocky(self, run_fails=False):
+        self.fake('docker', DOCKER_BLOCKY)
+        self.fake('sleep', SLEEP)
+        base = self.folder / 'base'
+        base.mkdir(exist_ok=True)
+        (base / 'config.yml').write_text('nowa konfiguracja\n')
+        stub_repo = self.folder / 'stub-repo'
+        (stub_repo / 'scripts').mkdir(parents=True, exist_ok=True)
+        start = self.script.index('if docker inspect blocky >/dev/null 2>&1; then',
+                                  self.script.index('validate --config /app/config.yml'))
+        end = self.script.index('\nretire blocky-prometheus', start)
+        fragment = self.script[start:end]
+        preamble = ('set -euo pipefail\n'
+                    f'repo={stub_repo}\n'
+                    "dns_baseline=''\n"
+                    'allow_no_dns=false\n'
+                    'blocky_was_running=false\n'
+                    "backup=''\n"
+                    'blocky_touched=false\n'
+                    'config_committed=false\n'
+                    f'base={base}\n'
+                    'log_opts=()\n'
+                    'blocky_image=ghcr.io/0xerr0r/blocky:v0.38.0\n')
+        result = self.run_bash(function(self.script, 'restore_config') + '\n' + fragment,
+                               preamble, fake_healthcheck='ok', fake_schema='ok',
+                               fake_run='fail' if run_fails else 'ok')
+        return result
+
+    def test_failed_docker_run_leaves_no_blocky_container_behind(self):
+        result = self.run_new_blocky(run_fails=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('rm -f blocky', self.calls())
+
+    # --- 9. sonda DNS: ponowienia i --allow-no-dns --------------------------
+    def run_dns_step(self, baseline, allow_no_dns='false', probe_ok=False):
+        self.fake('docker', DOCKER_BLOCKY)
+        self.fake('sleep', SLEEP)
+        (self.folder / 'blocky.exists').write_text('')
+        base = self.folder / 'base'
+        base.mkdir(exist_ok=True)
+        (base / 'config.yml').write_text('nowa konfiguracja\n')
+        backup_file = self.folder / 'backup.yml'
+        backup_file.write_text('stara konfiguracja\n')
+        stub_repo = self.folder / 'stub-repo'
+        (stub_repo / 'scripts').mkdir(parents=True, exist_ok=True)
+        probe = stub_repo / 'scripts' / 'dnsprobe.py'
+        probe.write_text('import os, sys\n'
+                         'open(os.environ["PROBE_LOG"], "a").write("probe\\n")\n'
+                         'sys.exit(0 if os.environ.get("PROBE_OK") == "1" else 1)\n')
+        probe.chmod(0o755)
+        start = self.script.index('if docker inspect blocky >/dev/null 2>&1; then',
+                                  self.script.index('validate --config /app/config.yml'))
+        end = self.script.index('\nretire blocky-prometheus', start)
+        fragment = self.script[start:end]
+        preamble = ('set -euo pipefail\n'
+                    f'repo={stub_repo}\n'
+                    f"dns_baseline='{baseline}'\n"
+                    f'allow_no_dns={allow_no_dns}\n'
+                    'blocky_was_running=true\n'
+                    f"backup='{backup_file}'\n"
+                    'blocky_touched=false\n'
+                    'config_committed=false\n'
+                    f'base={base}\n'
+                    'log_opts=()\n'
+                    'blocky_image=ghcr.io/0xerr0r/blocky:v0.38.0\n')
+        result = self.run_bash(function(self.script, 'restore_config') + '\n' + fragment,
+                               preamble, fake_healthcheck='ok', fake_schema='ok',
+                               probe_log=str(self.folder / 'probe.log'),
+                               probe_ok='1' if probe_ok else '0')
+        return result, base
+
+    def test_fresh_install_rolls_back_when_the_resolver_does_not_work(self):
+        result, base = self.run_dns_step(baseline='')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual((base / 'config.yml').read_text(), 'stara konfiguracja\n')
+        self.assertIn('--allow-no-dns', result.stderr)
+
+    def test_fresh_install_with_allow_no_dns_keeps_the_configuration(self):
+        result, base = self.run_dns_step(baseline='', allow_no_dns='true')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((base / 'config.yml').read_text(), 'nowa konfiguracja\n')
+        self.assertIn('Ostrzeżenie', result.stderr)
+
+    def test_existing_installation_rolls_back_only_when_dns_worked_before(self):
+        result, base = self.run_dns_step(baseline='ok')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual((base / 'config.yml').read_text(), 'stara konfiguracja\n')
+
+    def test_dns_probe_is_repeated_three_times(self):
+        result, _ = self.run_dns_step(baseline='')
+        self.assertEqual(result.returncode, 1)
+        probes = (self.folder / 'probe.log').read_text().splitlines()
+        self.assertEqual(len(probes), 3)
+
+    # --- 9b. rollback schematu resetuje zatwierdzenie konfiguracji ---------
+    def test_schema_rollback_resets_the_committed_configuration(self):
+        schema = self.script.index('if ! $schema_ready; then')
+        reset = self.script.index('config_committed=false', schema)
+        restore = self.script.index('restore_config', schema)
+        self.assertLess(reset, restore)
+
+    # --- 9c. trywialne wyjście nie woła o wycofywaniu ---------------------
+    def test_trivial_exit_does_not_announce_a_rollback(self):
+        body = (function(self.script, 'on_exit') + '\n'
+                + function(self.script, 'something_touched')
+                + "\ntrap 'on_exit' EXIT\nexit 1\n")
+        preamble = ('set -euo pipefail\n'
+                    'stamp=STAMP\n'
+                    'pending_recovery=""\n'
+                    'backup=""\n'
+                    'config_backup_local=""\n'
+                    'config_backup_ready=false\n'
+                    'monitoring_backup_ready=false\n'
+                    "archival_stopped=''\n"
+                    'config_committed=false\n'
+                    'blocky_touched=false\n'
+                    'abort_handled=false\n'
+                    'completed=false\n')
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn('Przywracam', result.stderr)
+
+    # --- 10. wycofanie kończy się przed zwolnieniem blokady ----------------
+    def test_the_run_is_committed_before_the_lock_is_released(self):
+        commit = self.script.index('completed=true')
+        release = self.script.index('exec 9>&-')
+        self.assertLess(commit, release)
+        # Po zatwierdzeniu wycofanie już nie działa.
+        self.assertIn('if $completed; then exit "$status"; fi', self.script)
+
+
 if __name__ == '__main__':
     unittest.main()
 
@@ -443,6 +1041,7 @@ case "$1" in
       *'{{.Image}}'*) echo "${FAKE_IMAGE-sha256:deadbeef}" ;;
       *'RestartPolicy.Name'*) echo "${FAKE_POLICY-unless-stopped}" ;;
       *'MaximumRetryCount'*) echo "${FAKE_RETRY-0}" ;;
+      *'{{.State.Running}}'*) echo "${FAKE_RUNNING-false}" ;;
     esac
     [ -f "$FIXTURES/$last.json" ] && { cat "$FIXTURES/$last.json"; exit 0; }
     [ -f "$FIXTURES/$last.exists" ] && exit 0
@@ -451,6 +1050,9 @@ case "$1" in
   restart) [ "$FAKE_RESTART" = fail ] && exit 1; exit 0 ;;
   volume)
     [ "$FAKE_VOLUME" = missing ] && exit 1
+    case "$*" in
+      *'{{.Mountpoint}}'*) echo "${FAKE_MOUNTPOINT-}" ;;
+    esac
     exit 0 ;;
 esac
 exit 0
@@ -502,7 +1104,9 @@ class InstallFixTests(unittest.TestCase):
         return log.read_text().splitlines() if log.exists() else []
 
     def env(self, **fakes):
-        env = dict(os.environ, PATH=f'{self.folder}:{os.environ["PATH"]}',
+        # python3 z tego samego środowiska co test (z PyYAML dla dashboardów).
+        env = dict(os.environ,
+                   PATH=f'{self.folder}:{Path(sys.executable).parent}:{os.environ["PATH"]}',
                    LOG=str(self.folder / 'calls.log'), FIXTURES=str(self.folder))
         env.update({key.upper(): value for key, value in fakes.items()})
         return env
@@ -514,6 +1118,7 @@ class InstallFixTests(unittest.TestCase):
     def trap_fragment(self):
         """Fragment trapu: on_exit/on_abort + abort_run + wszystko, z czego korzystają."""
         return '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
+                          function(self.script, 'something_touched'),
                           function(self.script, 'abort_run'), function(self.script, 'recover'),
                           function(self.script, 'restore_config'),
                           function(self.script, 'restore_monitoring')])
@@ -524,6 +1129,11 @@ class InstallFixTests(unittest.TestCase):
                 'pending_recovery=""\n'
                 'backup=""\n'
                 'config_backup_local=""\n'
+                # Kopia konfiguracji istnieje i jest kompletna: przebieg cofnie
+                # konfigurację, więc komunikat o wycofywaniu ma prawo się pojawić.
+                'config_backup_ready=true\n'
+                'monitoring_backup_ready=false\n'
+                "archival_stopped=''\n"
                 'config_committed=false\n'
                 'blocky_touched=false\n'
                 'abort_handled=false\n'
@@ -600,22 +1210,28 @@ class InstallFixTests(unittest.TestCase):
         end = self.script.index('\nPY\n', start) + 1
         return self.script[start:end]
 
-    def container_json(self, running=False, password='secret', volume=True):
+    def container_json(self, running=False, password='secret', volume=True,
+                       user='blocky', database='blocky'):
         mounts = ([{'Type': 'volume', 'Name': 'blocky_db_data', 'Destination': '/var/lib/mysql'}]
                   if volume else [])
-        return {'Config': {'Env': [f'MARIADB_PASSWORD={password}']},
+        return {'Config': {'Env': [f'MARIADB_PASSWORD={password}',
+                                   f'MARIADB_USER={user}',
+                                   f'MARIADB_DATABASE={database}']},
                 'Mounts': mounts,
                 'State': {'Running': running}}
 
-    def run_db_recovery(self, payload):
+    def run_db_recovery(self, payload, recover_data=True, stopped_file=''):
         self.fake('docker', DOCKER_FAKE)
         name = 'blocky-db-before-20260101T000000Z'
         (self.folder / 'names').write_text(name + '\n')
         (self.folder / f'{name}.json').write_text(json.dumps([payload]))
         env_file = self.folder / 'mariadb.env'
         env_file.write_text('MARIADB_PASSWORD=secret\n')
+        # Instalator przekazuje jawną zgodę na odzysk; bez niej odzysk jest odmawiany.
+        flag = 'recover-data' if recover_data else 'no-recover-data'
         return subprocess.run(
-            [sys.executable, '-', str(env_file), str(ROOT / 'scripts' / 'retention.py')],
+            [sys.executable, '-', str(env_file), str(ROOT / 'scripts' / 'retention.py'),
+             flag, str(stopped_file)],
             input=self.db_recovery_source(), env=self.env(), capture_output=True, text=True)
 
     def test_running_retired_database_container_is_stopped_before_the_recovery(self):
@@ -636,25 +1252,88 @@ class InstallFixTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('Nie odtwarzam bazy automatycznie', result.stderr)
 
+    def test_recovery_without_the_flag_is_refused(self):
+        # Bez `--recover-data` archiwalna baza zostaje nietknięta: obraz mógłby
+        # zmienić format danych na istniejącym katalogu.
+        result = self.run_db_recovery(self.container_json(running=True), recover_data=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('--recover-data', result.stderr)
+        self.assertIn('blocky-db-before-20260101T000000Z', result.stderr)
+
+    def test_recovery_with_the_flag_is_accepted(self):
+        result = self.run_db_recovery(self.container_json(running=True), recover_data=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'blocky-db-before-20260101T000000Z')
+
+    def test_recovery_candidate_with_another_user_is_refused(self):
+        result = self.run_db_recovery(self.container_json(user='root'))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie odtwarzam bazy automatycznie', result.stderr)
+
+    def test_recovery_candidate_with_another_database_is_refused(self):
+        result = self.run_db_recovery(self.container_json(database='other'))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie odtwarzam bazy automatycznie', result.stderr)
+
+    def test_stopped_archival_containers_are_recorded_for_the_rollback(self):
+        stopped = self.folder / 'stopped.txt'
+        result = self.run_db_recovery(self.container_json(running=True), stopped_file=stopped)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(stopped.read_text().strip(), 'blocky-db-before-20260101T000000Z')
+
     # --- 1.5: --require-root tylko bez wolumenu bazy ------------------------
     def credentials_source(self):
-        # Bez samego wywolania configure.py — interesują nas tylko argumenty.
-        return region(self.script, 'db_volume_exists=false',
-                      '    credentials_args+=(--require-root)\nfi\n')
+        # Bez samego wywołania configure.py — interesują nas tylko argumenty.
+        start = self.script.index('db_volume_exists=false')
+        credentials = self.script.index('credentials_args=(credentials', start)
+        end = self.script.index('\nfi\n', credentials) + len('\nfi\n')
+        return self.script[start:end]
 
-    def run_credentials(self, volume=True):
+    def run_credentials(self, volume=True, mountpoint='', container=False, recover_data='false'):
         self.fake('docker', DOCKER_FAKE)
+        if container:
+            (self.folder / 'blocky-db.exists').write_text('')
         body = self.credentials_source() + 'printf "%s\\n" "${credentials_args[@]}"\n'
-        return self.run_bash(body, 'set -euo pipefail\nmonitoring=/tmp\n',
-                             fake_volume='' if volume else 'missing')
+        return self.run_bash(body, 'set -euo pipefail\nmonitoring=/tmp\n'
+                                   f'recover_data={recover_data}\n',
+                             fake_volume='' if volume else 'missing',
+                             fake_mountpoint=mountpoint)
 
     def test_require_root_is_requested_without_a_database_volume(self):
         result = self.run_credentials(volume=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('--require-root', result.stdout)
 
-    def test_require_root_is_not_requested_for_an_existing_volume(self):
-        result = self.run_credentials(volume=True)
+    def test_require_root_is_not_requested_for_an_initialised_volume(self):
+        # Wolumen z katalogiem mysql jest już zainicjalizowany: baza startuje
+        # na istniejących danych, więc hasło root nie jest potrzebne.
+        mountpoint = self.folder / 'volume'
+        (mountpoint / 'mysql').mkdir(parents=True)
+        result = self.run_credentials(volume=True, mountpoint=str(mountpoint))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('--require-root', result.stdout)
+
+    def test_require_root_is_requested_for_an_empty_volume(self):
+        # Pusty wolumen dopiero się inicjalizuje — bez hasła root MariaDB
+        # nie wstanie wcale.
+        mountpoint = self.folder / 'volume'
+        mountpoint.mkdir()
+        result = self.run_credentials(volume=True, mountpoint=str(mountpoint))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--require-root', result.stdout)
+
+    def test_require_root_is_requested_when_the_volume_cannot_be_read(self):
+        # Nie znamy punktu montowania: wolumenu nie ruszamy na ślepo.
+        result = self.run_credentials(volume=True, mountpoint='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--require-root', result.stdout)
+
+    def test_require_root_is_not_requested_for_a_recovered_initialised_volume(self):
+        # Odzysk gotowej bazy (--recover-data) nie inicjalizuje niczego nowego.
+        mountpoint = self.folder / 'volume'
+        (mountpoint / 'mysql').mkdir(parents=True)
+        result = self.run_credentials(volume=True, mountpoint=str(mountpoint),
+                                      recover_data='true')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('--require-root', result.stdout)
 
@@ -892,6 +1571,7 @@ class InstallFixTests(unittest.TestCase):
                     'pending_recovery=""\n'
                     'backup=""\n'
                     f"config_backup_local='{local_copy}'\n"
+                    'config_backup_ready=true\n'
                     'abort_handled=false\n'
                     'completed=false\n'
                     'config_committed=false\n'
@@ -942,3 +1622,311 @@ class InstallFixTests(unittest.TestCase):
         deployed = (monitoring / 'prometheus.yml').read_text()
         self.assertIn("targets: ['192.168.1.5:4000']", deployed)
         self.assertEqual((monitoring / 'prometheus.yml').stat().st_mode & 0o777, 0o644)
+
+
+# --- fixy znalezisk weryfikatora -------------------------------------------
+
+
+def db_recovery_python(script):
+    """Ciało heredocu odzysku bazy (bez znacznika PY)."""
+    start = script.index("<<'PY'\nimport importlib.util, json, re, subprocess, sys")
+    start = script.index('\n', start) + 1
+    end = script.index('\nPY\n', start) + 1
+    return script[start:end]
+
+
+# Docker, który zatrzymuje pierwszy kontener i odmawia przy drugim `docker stop`.
+DOCKER_SECOND_STOP_FAILS = """#!/bin/sh
+echo "docker $*" >> "$LOG"
+case "$1" in
+  ps) cat "$FIXTURES/names" ;;
+  inspect)
+    last=""
+    for arg in "$@"; do last=$arg; done
+    [ -f "$FIXTURES/$last.json" ] && { cat "$FIXTURES/$last.json"; exit 0; }
+    exit 1 ;;
+  stop)
+    count=$(cat "$FIXTURES/stops" 2>/dev/null || echo 0)
+    count=$((count + 1))
+    echo "$count" > "$FIXTURES/stops"
+    [ "$count" -ge 2 ] && exit 1
+    exit 0 ;;
+esac
+exit 0
+"""
+
+# python3, który zatrzymał jeden kontener bazy i wywrócił się na kolejnym.
+PYTHON_PARTIAL_STOP = """#!/bin/sh
+for last; do :; done
+printf '%s ' 'blocky-db-before-20260101T000000Z' > "$last"
+exit 1
+"""
+
+
+class InstallVerifierFixTests(unittest.TestCase):
+    """Znaleziska weryfikatora: lista zatrzymanych kontenerów, flagi, katalogi, prometheus.yml.new."""
+
+    def setUp(self):
+        self.script = (ROOT / 'install.sh').read_text()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+
+    def fake(self, name, body):
+        path = self.folder / name
+        path.write_text(body)
+        path.chmod(0o755)
+
+    def calls(self):
+        log = self.folder / 'calls.log'
+        return log.read_text().splitlines() if log.exists() else []
+
+    def env(self, **fakes):
+        # python3 z tego samego środowiska co test (z PyYAML dla dashboardów).
+        env = dict(os.environ,
+                   PATH=f'{self.folder}:{Path(sys.executable).parent}:{os.environ["PATH"]}',
+                   LOG=str(self.folder / 'calls.log'), FIXTURES=str(self.folder))
+        env.update({key.upper(): value for key, value in fakes.items()})
+        return env
+
+    def run_bash(self, body, preamble='set -euo pipefail\n', **fakes):
+        return subprocess.run(['bash', '-c', preamble + body],
+                              env=self.env(**fakes), capture_output=True, text=True)
+
+    def container_json(self, running=False):
+        return {'Config': {'Env': ['MARIADB_PASSWORD=secret', 'MARIADB_USER=blocky',
+                                   'MARIADB_DATABASE=blocky']},
+                'Mounts': [{'Type': 'volume', 'Name': 'blocky_db_data',
+                            'Destination': '/var/lib/mysql'}],
+                'State': {'Running': running}}
+
+    def run_db_recovery(self, names, stopped_file, docker_body):
+        self.fake('docker', docker_body)
+        (self.folder / 'names').write_text('\n'.join(names) + '\n')
+        for name in names:
+            (self.folder / f'{name}.json').write_text(json.dumps([self.container_json(running=True)]))
+        env_file = self.folder / 'mariadb.env'
+        env_file.write_text('MARIADB_PASSWORD=secret\n')
+        return subprocess.run(
+            [sys.executable, '-', str(env_file), str(ROOT / 'scripts' / 'retention.py'),
+             'recover-data', str(stopped_file)],
+            input=db_recovery_python(self.script), env=self.env(), capture_output=True, text=True)
+
+    # --- W1: lista zatrzymanych kontenerów przeżywa błąd kolejnego `stop` ---
+    def test_attempted_stops_are_recorded_even_when_the_second_stop_fails(self):
+        # Nazwa trafia do pliku przed `docker stop`: błąd drugiego zatrzymania nie może
+        # zgubić kontenera, który już zatrzymaliśmy.
+        stopped = self.folder / 'stopped.txt'
+        names = ['blocky-db-before-20260101T000000Z', 'blocky-db-before-20260102T000000Z']
+        result = self.run_db_recovery(names, stopped, DOCKER_SECOND_STOP_FAILS)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie udało się sprawdzić zachowanych kontenerów bazy', result.stderr)
+        self.assertEqual(sorted(stopped.read_text().split()), sorted(names))
+    def test_every_stopped_container_is_recorded(self):
+        stopped = self.folder / 'stopped.txt'
+        names = ['blocky-db-before-20260101T000000Z', 'blocky-db-before-20260102T000000Z']
+        result = self.run_db_recovery(names, stopped, DOCKER_FAKE)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(stopped.read_text().split()), sorted(names))
+
+    def test_failed_recovery_reads_the_partial_stop_list_before_exiting(self):
+        self.fake('python3', PYTHON_PARTIAL_STOP)
+        base = self.folder / 'base'
+        base.mkdir()
+        body = region(self.script, 'db_recovery_flag=no-recover-data', '$db_recovery)."\nfi\n')
+        preamble = ('set -euo pipefail\n'
+                    'recover_data=true\n'
+                    f'base={base}\n'
+                    f'monitoring={self.folder / "monitoring"}\n'
+                    f'repo={self.folder / "repo"}\n'
+                    "archival_stopped=''\n"
+                    "trap 'printf \"ARCHIVAL=[%s]\\n\" \"$archival_stopped\"' EXIT\n")
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('ARCHIVAL=[blocky-db-before-20260101T000000Z ]', result.stdout)
+        self.assertFalse((base / '.db-recovery-stopped.tmp').exists())
+
+    def test_stopped_archival_container_alone_triggers_the_rollback(self):
+        self.fake('docker', DOCKER_FAKE)
+        fragment = '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
+                              function(self.script, 'something_touched'),
+                              function(self.script, 'abort_run'), function(self.script, 'recover'),
+                              function(self.script, 'restore_config'),
+                              function(self.script, 'restore_monitoring')])
+        preamble = ('set -euo pipefail\n'
+                    'stamp=STAMP\n'
+                    'pending_recovery=""\n'
+                    'backup=""\n'
+                    'config_backup_local=""\n'
+                    'config_backup_ready=false\n'
+                    'monitoring_backup_ready=false\n'
+                    "archival_stopped='blocky-db-before-20260101T000000Z'\n"
+                    'config_committed=false\n'
+                    'blocky_touched=false\n'
+                    'abort_handled=false\n'
+                    'completed=false\n'
+                    'base=/nonexistent\n')
+        result = self.run_bash(fragment + "\ntrap 'on_exit' EXIT\nexit 1\n", preamble)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('Przywracam', result.stderr)
+        self.assertIn('docker start blocky-db-before-20260101T000000Z', self.calls())
+
+    # --- W2: nieznana flaga i --help ----------------------------------------
+    def test_unknown_flag_is_refused_instead_of_starting_the_install(self):
+        self.fake('docker', DOCKER_LOG)
+        result = subprocess.run(['bash', str(ROOT / 'install.sh'), '--nieznana-flaga'],
+                                capture_output=True, text=True, env=self.env())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Użycie: bash install.sh', result.stderr)
+        # Parsowanie flag jest przed kontrolą roota: błędne wywołanie nie prosi o uprawnienia.
+        self.assertNotIn('Uruchom jako root', result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_help_prints_usage_and_changes_nothing(self):
+        self.fake('docker', DOCKER_LOG)
+        result = subprocess.run(['bash', str(ROOT / 'install.sh'), '--help'],
+                                capture_output=True, text=True, env=self.env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Użycie: bash install.sh', result.stderr)
+        for flag in ('--monitoring-only', '--bind-api-local', '--with-watchdog',
+                     '--with-update-timer', '--units-only', '--recover-data', '--allow-no-dns'):
+            self.assertIn(flag, result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    # --- D4: katalog spoza kopii wraca do stanu sprzed instalacji -----------
+    def test_directories_missing_from_the_backup_are_emptied_in_place(self):
+        monitoring = self.folder / 'monitoring'
+        (monitoring / 'grafana' / 'provisioning').mkdir(parents=True)
+        (monitoring / 'grafana' / 'provisioning' / 'live.yml').write_text('live\n')
+        (monitoring / 'grafana' / 'dashboards').mkdir(parents=True)
+        (monitoring / 'grafana' / 'dashboards' / 'z-repo.json').write_text('{}\n')
+        backup = self.folder / 'backup'
+        (backup / 'provisioning').mkdir(parents=True)
+        (backup / 'provisioning' / 'old.yml').write_text('old\n')
+        dashboards_inode = (monitoring / 'grafana' / 'dashboards').stat().st_ino
+        body = function(self.script, 'restore_monitoring') + '\nrestore_monitoring\n'
+        preamble = ('set -euo pipefail\n'
+                    f'monitoring={monitoring}\n'
+                    f'monitoring_backup={backup}\n'
+                    'monitoring_backup_ready=true\n')
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Katalogu nie było w kopii: podmiana utworzyła go z zawartością z repo.
+        self.assertEqual(list((monitoring / 'grafana' / 'dashboards').iterdir()), [])
+        # Grafana montuje katalog po inode, więc sam katalog musi zostać.
+        self.assertEqual((monitoring / 'grafana' / 'dashboards').stat().st_ino, dashboards_inode)
+        self.assertEqual((monitoring / 'grafana' / 'provisioning' / 'old.yml').read_text(),
+                         'old\n')
+        self.assertFalse((monitoring / 'grafana' / 'provisioning' / 'live.yml').exists())
+
+    # --- D5: prometheus.yml.new nie przeżywa przerwania ---------------------
+    def test_abort_removes_the_rendered_prometheus_file(self):
+        self.fake('docker', DOCKER_FAKE)
+        monitoring = self.folder / 'monitoring'
+        monitoring.mkdir()
+        prometheus_new = monitoring / 'prometheus.yml.new'
+        prometheus_new.write_text('nowy\n')
+        fragment = '\n'.join([function(self.script, 'on_abort'), function(self.script, 'abort_run'),
+                              function(self.script, 'recover'), function(self.script, 'restore_config'),
+                              function(self.script, 'restore_monitoring')])
+        preamble = ('set -euo pipefail\n'
+                    'stamp=STAMP\n'
+                    'pending_recovery=""\n'
+                    'backup=""\n'
+                    'config_backup_local=""\n'
+                    'config_backup_ready=false\n'
+                    'monitoring_backup_ready=false\n'
+                    "archival_stopped=''\n"
+                    'config_committed=false\n'
+                    'blocky_touched=false\n'
+                    'abort_handled=false\n'
+                    'completed=false\n'
+                    'base=/nonexistent\n'
+                    f'monitoring={monitoring}\n'
+                    f'prometheus_new={prometheus_new}\n')
+        result = self.run_bash(fragment + '\non_abort 2\n', preamble)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertFalse(prometheus_new.exists())
+
+    # --- P2: `docker stop`, który zwraca błąd po zatrzymaniu kontenera -------
+    def test_end_to_end_failed_stop_still_rolls_back_the_archival_container(self):
+        # Prawdziwy heredoc i prawdziwe pułapki: nazwa trafia na listę przed `docker stop`,
+        # więc błąd zatrzymania nie zostawia kontenera bez ścieżki powrotu.
+        docker_body = """#!/bin/sh
+echo "docker $*" >> "$LOG"
+case "$1" in
+  ps) cat "$FIXTURES/names" ;;
+  inspect)
+    last=""
+    for arg in "$@"; do last=$arg; done
+    case "$*" in
+      *'{{.State.Running}}'*) echo "${FAKE_RUNNING-false}"; exit 0 ;;
+    esac
+    [ -f "$FIXTURES/$last.json" ] && { cat "$FIXTURES/$last.json"; exit 0; }
+    exit 1 ;;
+  stop) exit 1 ;;
+  start) exit 0 ;;
+esac
+exit 0
+"""
+        self.fake('docker', docker_body)
+        name = 'blocky-db-before-20260101T000000Z'
+        (self.folder / 'names').write_text(name + '\n')
+        (self.folder / f'{name}.json').write_text(json.dumps([self.container_json(running=True)]))
+        base = self.folder / 'base'
+        base.mkdir()
+        monitoring = self.folder / 'monitoring'
+        monitoring.mkdir()
+        (monitoring / 'mariadb.env').write_text('MARIADB_PASSWORD=secret\n')
+        fragment = '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
+                              function(self.script, 'something_touched'),
+                              function(self.script, 'abort_run'), function(self.script, 'recover'),
+                              function(self.script, 'restore_config'),
+                              function(self.script, 'restore_monitoring')])
+        body = (fragment + "\ntrap 'on_exit' EXIT\n"
+                + region(self.script, 'db_recovery_flag=no-recover-data', '$db_recovery)."\nfi\n'))
+        preamble = ('set -euo pipefail\n'
+                    'recover_data=true\n'
+                    f'base={base}\n'
+                    f'monitoring={monitoring}\n'
+                    f'repo={ROOT}\n'
+                    "archival_stopped=''\n"
+                    'pending_recovery=""\n'
+                    'backup=""\n'
+                    'config_backup_local=""\n'
+                    'config_backup_ready=false\n'
+                    'monitoring_backup_ready=false\n'
+                    'config_committed=false\n'
+                    'blocky_touched=false\n'
+                    'abort_handled=false\n'
+                    'completed=false\n'
+                    'stamp=STAMP\n')
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f'docker start {name}', self.calls())
+
+    def test_archival_container_that_still_runs_is_not_started_again(self):
+        # `docker stop` zwrócił błąd, a kontener wciąż działa: wycofanie go nie podnosi.
+        self.fake('docker', DOCKER_FAKE)
+        fragment = '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
+                              function(self.script, 'something_touched'),
+                              function(self.script, 'abort_run'), function(self.script, 'recover'),
+                              function(self.script, 'restore_config'),
+                              function(self.script, 'restore_monitoring')])
+        preamble = ('set -euo pipefail\n'
+                    'stamp=STAMP\n'
+                    'pending_recovery=""\n'
+                    'backup=""\n'
+                    'config_backup_local=""\n'
+                    'config_backup_ready=false\n'
+                    'monitoring_backup_ready=false\n'
+                    "archival_stopped='blocky-db-before-20260101T000000Z'\n"
+                    'config_committed=false\n'
+                    'blocky_touched=false\n'
+                    'abort_handled=false\n'
+                    'completed=false\n'
+                    'base=/nonexistent\n')
+        result = self.run_bash(fragment + "\ntrap 'on_exit' EXIT\nexit 1\n", preamble,
+                               fake_running='true')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn('docker start blocky-db-before-20260101T000000Z', self.calls())
