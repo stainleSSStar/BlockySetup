@@ -185,6 +185,9 @@ Skrypt **odmawia** automatycznej zmiany przy nieznanym stanie (obcy obraz Blocky
 brak wolumenu `blocky_cache`, wolumen bazy bez kontenera i bez zachowanego kontenera, hasło
 zachowanego kontenera inne niż w `mariadb.env`, zbyt szerokie uprawnienia `mariadb.env`
 lub `grafana.env`, uszkodzony lub nieparsowalny `config.yml`) i wypisuje powód.
+Kontener `blocky` utworzony przez `update.sh` ma referencję obrazu po identyfikatorze i etykietę
+`io.blockysetup.managed` — migracja go akceptuje, tak samo jak `update.sh` i `check-containers.py`;
+obce obrazy bez tej etykiety nadal są odrzucane.
 Zbyt szerokie uprawnienia naprawisz przed ponownym uruchomieniem:
 `chmod 600 /opt/blocky/monitoring/mariadb.env /opt/blocky/monitoring/grafana.env`.
 Aktualizację obrazów wykonuje `update.sh`.

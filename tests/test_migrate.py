@@ -15,7 +15,7 @@ configure = m.load('configure')
 
 
 def container(name, image=None, running=True, network='host', volume=None,
-             config_source='/opt/blocky/config.yml', env=None, mounts=None):
+             config_source='/opt/blocky/config.yml', env=None, mounts=None, labels=None):
     image = image or {'blocky': 'ghcr.io/0xerr0r/blocky:v0.35.0', 'blocky-db': 'mariadb:11.4.13',
                       'blocky-prometheus': 'prom/prometheus:v3.5.0',
                       'blocky-grafana': 'grafana/grafana:12.1.1'}[name]
@@ -26,7 +26,10 @@ def container(name, image=None, running=True, network='host', volume=None,
                       {'Name': 'blocky_cache', 'Destination': '/app/cache'}]
         elif volume:
             mounts = [{'Name': volume, 'Destination': '/var/lib/mysql'}]
-    return {'Config': {'Image': image, 'Env': env or []}, 'HostConfig': {'NetworkMode': network},
+    config = {'Image': image, 'Env': env or []}
+    if labels is not None:
+        config['Labels'] = labels
+    return {'Config': config, 'HostConfig': {'NetworkMode': network},
             'Mounts': mounts, 'State': {'Running': running}, 'Image': f'sha256:image-{name}'}
 
 
@@ -153,6 +156,20 @@ class MigrateTests(unittest.TestCase):
             self.assertTrue(any('nieoczekiwany obraz' in issue for issue in m.blocking_issues(state)))
         with self.env({'blocky': container('blocky', network='bridge', config_source=self.config_source)}) as state:
             self.assertTrue(any('host network' in issue for issue in m.blocking_issues(state)))
+
+    def test_updater_managed_image_id_is_accepted(self):
+        # update.py tworzy kontenery z referencją po identyfikatorze obrazu i oznacza je etykietą
+        # io.blockysetup.managed; bez tego migracja odrzucałaby stan po naszym własnym update.sh.
+        blocky = container('blocky', image='sha256:04a5467be7b9', config_source=self.config_source,
+                           labels={'io.blockysetup.managed': 'true'})
+        with self.env({'blocky': blocky}, volumes=('blocky_cache',)) as state:
+            self.assertEqual(m.blocking_issues(state), [])
+            self.assertEqual([step[0] for step in m.plan(state)], ['harden-config'])
+
+    def test_image_id_without_the_updater_label_is_still_refused(self):
+        blocky = container('blocky', image='sha256:04a5467be7b9', config_source=self.config_source)
+        with self.env({'blocky': blocky}, volumes=('blocky_cache',)) as state:
+            self.assertTrue(any('nieoczekiwany obraz' in issue for issue in m.blocking_issues(state)))
 
     def test_missing_cache_volume_blocks_migration(self):
         blocky = container('blocky', config_source=self.config_source,

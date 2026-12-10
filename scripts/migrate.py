@@ -129,13 +129,27 @@ def _password_matches(container):
     return actual == expected
 
 
+def known_image(container):
+    """Czy kontener powstał z obrazu Blocky.
+
+    `update.py` tworzy kontenery z referencją po identyfikatorze obrazu i oznacza je etykietą
+    `io.blockysetup.managed`, więc sama biała lista repozytoriów odrzuciłaby kontener z naszego
+    własnego aktualizatora. Obce obrazy bez tej etykiety nadal są odrzucane — tak samo jak
+    w `update.py` i `check-containers.py`.
+    """
+    config = container.get('Config') or {}
+    if (config.get('Image') or '').startswith(BLOCKY_IMAGES):
+        return True
+    return (config.get('Labels') or {}).get('io.blockysetup.managed') == 'true'
+
+
 def blocking_issues(state):
     """Return the reasons why the deployment must not be touched automatically."""
     issues = []
     blocky = state['containers']['blocky']
     if blocky is not None:
         image = blocky['Config']['Image']
-        if not image.startswith(BLOCKY_IMAGES):
+        if not known_image(blocky):
             issues.append(f'blocky: nieoczekiwany obraz {image}')
         if blocky['HostConfig']['NetworkMode'] != 'host':
             issues.append('blocky: kontener nie używa host network')
