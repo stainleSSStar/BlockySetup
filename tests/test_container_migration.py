@@ -11,12 +11,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class MigrationTests(unittest.TestCase):
     def run_guard(self, image="mariadb:11.4", volume="blocky_db_data", password="original", labels=None,
-                  image_tags=("mariadb:11.4",)):
+                  image_tags=("mariadb:11.4",), identity=True):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            (folder / "mariadb.env").write_text("MARIADB_PASSWORD=original\n")
+            (folder / "mariadb.env").write_text("MARIADB_PASSWORD=original\nMARIADB_USER=blocky\n"
+                                               "MARIADB_DATABASE=blocky\n")
+            environment = ["MARIADB_PASSWORD=" + password]
+            if identity:
+                environment += ["MARIADB_USER=blocky", "MARIADB_DATABASE=blocky"]
             container = {"Config": {"Image": image, "Labels": labels,
-                                      "Env": ["MARIADB_PASSWORD=" + password]},
+                                      "Env": environment},
                          "Image": "sha256:abc",
                          "Mounts": [{"Type": "volume", "Name": volume, "Destination": "/var/lib/mysql"}]}
             (folder / "container.json").write_text(json.dumps([container]))
@@ -53,3 +57,8 @@ class MigrationTests(unittest.TestCase):
         result = self.run_guard(image="sha256:abc", labels={"io.blockysetup.managed": "true"},
                                 image_tags=("evil/mariadb:latest",))
         self.assertNotEqual(result.returncode, 0)
+
+    def test_rejects_container_without_blocky_identity(self):
+        # Tożsamość bazy opisuje, na czym zainicjalizowano wolumen: kontener bez niej
+        # (albo z inną) pasuje do innego zestawu danych niż mariadb.env.
+        self.assertNotEqual(self.run_guard(identity=False).returncode, 0)

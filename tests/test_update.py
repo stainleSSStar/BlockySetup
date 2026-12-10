@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -387,7 +388,8 @@ class UpdateTests(unittest.TestCase):
                  rollback_failure=False, return_scope=False,
                  dns=(True, 'example.com: 1 rekord(ów) w odpowiedzi'), dns_after=None, pprof_backup=None,
                  create_failure_for=None, dump_content=None, restore_config_failure=False,
-                 cp_failure_for=None, return_markers=False):
+                 cp_failure_for=None, return_markers=False, stop_failure=False,
+                 stop_interrupt=False):
         calls = []
         containers = {name: container(name) for name in u.SERVICES}
         failed = set()
@@ -419,6 +421,11 @@ class UpdateTests(unittest.TestCase):
 
         def fake_docker(*args, **kwargs):
             calls.append(args)
+            if args[0] == 'stop' and stop_failure:
+                raise subprocess.CalledProcessError(1, args)
+            if args[0] == 'stop' and stop_interrupt:
+                # Sygnał w trakcie zatrzymywania: skrypt ma wejść w ścieżkę wycofania.
+                u.signal.getsignal(u.signal.SIGTERM)(u.signal.SIGTERM, None)
             if args[:3] == ('exec', 'blocky-db', 'mariadbd'):
                 return types.SimpleNamespace(stdout='mariadbd Ver 11.4.13-MariaDB')
             if args[0] == 'run' and validate_failure:
@@ -476,8 +483,9 @@ class UpdateTests(unittest.TestCase):
                 if (backup_failure or validate_failure or create_failure or create_failure_for
                         or ready_failure or ready_failure_for or expect_failure or rename_failure
                         or policy_failure or rollback_failure or cp_failure_for
-                        or restore_config_failure):
-                    with self.assertRaises((subprocess.CalledProcessError, RuntimeError, ValueError)) as caught:
+                        or restore_config_failure or stop_failure or stop_interrupt):
+                    with self.assertRaises((subprocess.CalledProcessError, RuntimeError, ValueError,
+                                           u.UpdateInterrupted)) as caught:
                         u.run_update(args)
                     self.last_error = caught.exception
                 else:
@@ -939,14 +947,51 @@ class UpdateTests(unittest.TestCase):
 
         fake = types.SimpleNamespace(
             CONFIG_BACKUP='config-pattern', SAFETY_DIR='safety-pattern',
+            CONFIG_RESTORE_COPY='restore-copy-pattern', MONITORING_BACKUP='monitoring-pattern',
             prune_directories=record('dirs'), prune_containers=record('containers'),
             prune_named=record('named'))
         with patch.dict(sys.modules, {'retention': fake}), \
                 patch.object(u.sys, 'stdout', io.StringIO()):
             u.prune_history(types.SimpleNamespace())
-        self.assertEqual(calls, [('dirs', '/opt/blocky-backups', 5), ('containers', 3),
-                                 ('named', Path('/opt/blocky'), 'config-pattern', 5),
-                                 ('named', '/opt/blocky-backups', 'safety-pattern', 3)])
+        self.assertEqual(calls, [
+            ('dirs', '/opt/blocky-backups', 5), ('containers', 3),
+            ('named', Path('/opt/blocky'),
+             ('config-pattern', 'restore-copy-pattern', 'monitoring-pattern'), 5),
+            ('named', Path('/opt/blocky/monitoring'), 'restore-copy-pattern', 5),
+            ('named', '/opt/blocky-backups', ('safety-pattern', 'monitoring-pattern'), 3)])
+
+    def test_prune_history_removes_restore_copies_and_the_monitoring_backup(self):
+        sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
+        import retention
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / 'blocky'
+            (base / 'monitoring').mkdir(parents=True)
+            backups = Path(tmp) / 'backups'
+            backups.mkdir()
+            # Jeden znacznik na rodzaj kopii: kolejność między wzorcami jest wtedy jednoznaczna.
+            (base / 'config.yml.backup-20260101T000000Z').write_text('x')
+            (base / 'config.yml.pre-restore-20260102T000000Z').write_text('x')
+            (base / 'monitoring.pre-install-20260103T000000Z').mkdir()
+            (base / 'monitoring' / 'mariadb.env.pre-restore-20260104T000000Z').write_text('x')
+            (backups / 'pre-restore-20260101T000000Z').mkdir()
+            (backups / 'pre-restore-20260102T000000Z').mkdir()
+            with patch.object(u, 'CONFIG_PATH', base / 'config.yml'), \
+                    patch.object(u, 'BACKUP_ROOT', str(backups)), \
+                    patch.object(u, 'KEEP_CONFIG_BACKUPS', 1), \
+                    patch.object(u, 'KEEP_SAFETY_DIRS', 1), \
+                    patch.object(retention, 'prune_directories', lambda *a, **k: []), \
+                    patch.object(retention, 'prune_containers', lambda *a, **k: []), \
+                    patch.object(u.sys, 'stdout', io.StringIO()):
+                u.prune_history(types.SimpleNamespace(keep_backups=5, keep_containers=3))
+            # Zostaje najnowsza kopia każdej reguły; starsze kopie z hasłami znikają.
+            self.assertFalse((base / 'config.yml.backup-20260101T000000Z').exists())
+            self.assertFalse((base / 'config.yml.pre-restore-20260102T000000Z').exists())
+            self.assertTrue((base / 'monitoring.pre-install-20260103T000000Z').is_dir())
+            self.assertTrue((base / 'monitoring' /
+                             'mariadb.env.pre-restore-20260104T000000Z').exists())
+            self.assertFalse((backups / 'pre-restore-20260101T000000Z').exists())
+            self.assertTrue((backups / 'pre-restore-20260102T000000Z').is_dir())
 
     def test_unchanged_images_skip_backups_and_restarts(self):
         calls = self.simulate(unchanged=True)
@@ -974,6 +1019,87 @@ class UpdateTests(unittest.TestCase):
         calls = self.simulate(expect_failure=True,
                               releases={'blocky': 'v1.2.4', 'prometheus': 'v1.2.4', 'grafana': 'v13.4.0'})
         self.assertFalse(any(c[0] in ('pull', 'stop', 'run', 'rename', 'start') for c in calls))
+
+
+    def test_failed_stop_restarts_the_container_and_restores_the_config(self):
+        # Zatrzymanie jest w tej samej osłonie co kopiowanie danych: błąd demona nie może
+        # zostawić usługi zatrzymanej ani utwardzonej konfiguracji na dysku.
+        marker = Path('/tmp/config.yml.backup-test')
+        calls = self.simulate(stop_failure=True, pprof_backup=marker)
+        self.assertEqual(self.restored, [marker])
+        self.assertIn(('start', 'blocky-db'), calls)
+
+    def test_sigterm_during_stop_restarts_the_container_and_restores_the_config(self):
+        marker = Path('/tmp/config.yml.backup-test')
+        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        self.addCleanup(signal.signal, signal.SIGTERM, previous[0])
+        self.addCleanup(signal.signal, signal.SIGHUP, previous[1])
+        u.install_signal_handlers()
+        calls = self.simulate(stop_interrupt=True, pprof_backup=marker)
+        self.assertEqual(self.restored, [marker])
+        self.assertIn(('start', 'blocky-db'), calls)
+        self.assertIsInstance(self.last_error, u.UpdateInterrupted)
+
+    def test_signal_handlers_turn_sigterm_and_sighup_into_an_exception(self):
+        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        self.addCleanup(signal.signal, signal.SIGTERM, previous[0])
+        self.addCleanup(signal.signal, signal.SIGHUP, previous[1])
+        u.install_signal_handlers()
+        self.assertIs(signal.getsignal(signal.SIGTERM), u._interrupt)
+        self.assertIs(signal.getsignal(signal.SIGHUP), u._interrupt)
+        # Wyjątek musi wejść w ścieżki `except BaseException`, a nie `except Exception`.
+        self.assertTrue(issubclass(u.UpdateInterrupted, BaseException))
+        self.assertFalse(issubclass(u.UpdateInterrupted, Exception))
+        with self.assertRaises(u.UpdateInterrupted):
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+    def test_config_mode_is_normalized_even_when_pprof_is_already_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'config.yml'
+            path.write_text('ports: {dns: 53, http: 4000}\npprof: {enable: false}\n')
+            path.chmod(0o600)
+            with patch.object(u, 'docker') as docker:
+                backup = u.harden_pprof('ghcr.io/0xerr0r/blocky:v0.38.0', 'sha256:new',
+                                         config_path=path)
+            # Treść się nie zmienia (pprof już wyłączony), ale tryby muszą być znormalizowane:
+            # UID 100 w kontenerze musi odczytać plik, a katalog ma zamknąć hasło z DSN.
+            self.assertIsNone(backup)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(Path(tmp).stat().st_mode & 0o777, 0o700)
+            docker.assert_not_called()
+
+    def test_read_only_cache_mount_is_refused(self):
+        c = container('blocky')
+        c['Mounts'][0]['RW'] = False
+        with self.assertRaises(ValueError) as caught:
+            u.validate_container('blocky', c)
+        self.assertIn('tylko do odczytu', str(caught.exception))
+
+    def test_unchanged_images_still_harden_the_base_directory(self):
+        # Wczesny powrót (wszystkie obrazy aktualne) nie może zostawić starego katalogu
+        # 0755, w którym każdy lokalny użytkownik przeczyta hasło z DSN.
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / 'blocky'
+            base.mkdir()
+            (base / 'config.yml').write_text('ports: {dns: 53, http: 4000}\n')
+            (base / 'config.yml').chmod(0o600)
+            base.chmod(0o755)
+            with patch.object(u, 'CONFIG_PATH', base / 'config.yml'), \
+                    patch.object(u, 'EXPECTED_OWNER_UID', os.geteuid()):
+                calls = self.simulate(unchanged=True)
+            self.assertFalse(any(c[0] in ('stop', 'rename', 'start') for c in calls))
+            self.assertEqual(base.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((base / 'config.yml').stat().st_mode & 0o777, 0o644)
+
+    def test_base_directory_of_another_user_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / 'blocky'
+            base.mkdir()
+            (base / 'config.yml').write_text('ports: {dns: 53, http: 4000}\n')
+            with self.assertRaises(ValueError) as caught:
+                u.enforce_base_permissions(base=base, config_path=base / 'config.yml',
+                                          expected_uid=os.geteuid() + 1)
+            self.assertIn('root', str(caught.exception))
 
 
 if __name__ == '__main__':

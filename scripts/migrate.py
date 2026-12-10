@@ -219,7 +219,10 @@ def known_image(container):
     z tą etykietą też by przeszedł — więc sprawdzamy, skąd obraz naprawdę pochodzi.
     """
     config = container.get('Config') or {}
-    if (config.get('Image') or '').startswith(BLOCKY_IMAGES):
+    reference = config.get('Image') or ''
+    # Granica `:` albo `@`: sam wspólny prefiks przepuściłby `ghcr.io/0xerr0r/blocky-malicious`.
+    if any(reference.startswith(f'{item}:') or reference.startswith(f'{item}@')
+           for item in BLOCKY_IMAGES):
         return True
     if (config.get('Labels') or {}).get('io.blockysetup.managed') != 'true':
         return False
@@ -249,6 +252,13 @@ def blocking_issues(state, recover_data=False):
             # Utwardzenie zapisuje cachePath: /app/cache/lists; bez tego wolumenu cache list
             # byłby nietrwały, a na starszym obrazie wręcz niedostępny.
             issues.append('blocky: brak wolumenu blocky_cache w /app/cache')
+    if blocky is not None and not any(
+            m.get('Name') == 'blocky_cache' and m.get('Destination') == '/app/cache'
+            and m.get('RW', True) for m in blocky['Mounts']):
+        # Wolumen tylko do odczytu: Blocky nie zapisze pobranych list blokowania,
+        # a cache list jest jedynym miejscem, gdzie trzyma pobrane bloki.
+        issues.append('blocky: wolumen blocky_cache w /app/cache jest zamontowany tylko '
+                      'do odczytu; Blocky nie zapisze pobranych list blokowania')
     db = state['containers']['blocky-db']
     if db is not None and not any(m.get('Name') == 'blocky_db_data'
                                   and m.get('Destination') == DATA_TARGET['blocky-db']
@@ -357,6 +367,16 @@ def plan(state, bind_api_local=False, recover_data=False):
     return steps
 
 
+def recovery_steps(steps):
+    """Kroki zmieniające stan kontenerów: odzysk i start zatrzymanych.
+
+    Po nich stan kontenerów jest inny niż w pierwszym planie, a wersja odzyskanego
+    Blocky bywa w pierwszym planie nieznana — pozostałe kroki trzeba wtedy zaplanować
+    na nowo, po ponownym odczycie stanu.
+    """
+    return [step for step in steps if step[0].startswith(('recover-', 'start-'))]
+
+
 def _recover(retired, name):
     def action():
         container = container_state(retired)
@@ -373,24 +393,36 @@ def _recover(retired, name):
             # Archiwalne kontenery mają --restart=no; odtworzone musi wstać po zaniku prądu.
             subprocess.run(['docker', 'update', '--restart=unless-stopped', name], check=True)
             subprocess.run(['docker', 'start', name], check=True)
+            # Start bez błędu nie znaczy zdrowa usługa: ten sam test gotowości co w `_start`.
+            # Gotowość sprawdzamy w tej samej osłonie: kontener, który wstał, ale nie działa,
+            # wraca do stanu sprzed kroku razem z nazwą, pod którą go odzyskali.
+            load('update').ready(name)
         except BaseException:
             # Zostawiamy stan jak zastany, żeby kolejne uruchomienie znów zaplanowało odzysk.
             # Archiwalny kontener musi wrócić z --restart=no: z `unless-stopped` wstałby sam po
             # restarcie hosta, zanim operator rozstrzygnie, co zrobić z odzyskiem.
             subprocess.run(['docker', 'update', '--restart=no', name], check=False)
+            # Kontener, który wstał, ale nie osiągnął gotowości, zostaje zatrzymany: inaczej
+            # następny odzysk próbowałby go uruchomić ponownie i zakończył się błędem demona.
+            subprocess.run(['docker', 'stop', name], check=False)
             subprocess.run(['docker', 'rename', name, retired], check=False)
             raise
-        # Start bez błędu nie znaczy zdrowa usługa: ten sam test gotowości co w `_start`.
-        load('update').ready(name)
     return action
 
 
 def _start(name):
     def action():
-        # Zatrzymany kontener z --restart=no (przerwany odzysk) nie wstanie po restarcie hosta.
-        subprocess.run(['docker', 'update', '--restart=unless-stopped', name], check=True)
-        subprocess.run(['docker', 'start', name], check=True)
-        load('update').ready(name)
+        try:
+            # Zatrzymany kontener z --restart=no (przerwany odzysk) nie wstanie po restarcie hosta.
+            subprocess.run(['docker', 'update', '--restart=unless-stopped', name], check=True)
+            subprocess.run(['docker', 'start', name], check=True)
+            load('update').ready(name)
+        except BaseException:
+            # Kontener, który nie osiągnął gotowości, wraca do stanu sprzed kroku: zatrzymany
+            # i bez autostartu, żeby kolejne uruchomienie znów zaplanowało jego start.
+            subprocess.run(['docker', 'update', '--restart=no', name], check=False)
+            subprocess.run(['docker', 'stop', name], check=False)
+            raise
     return action
 
 
@@ -581,6 +613,10 @@ def main():
     # w trakcie cudzej aktualizacji. Podgląd niczego nie zmienia, więc blokady nie bierze.
     lock = None
     if args.apply:
+        # Bez roota nie zapiszemy uprawnień ani nie przejmiemy blokady: komunikat o innej
+        # aktualizacji myliłby operatora, który po prostu nie ma uprawnień.
+        if os.geteuid() != 0:
+            raise ValueError('Uruchom jako root')
         lock = load('retention').acquire_lock()
         if lock is None:
             raise ValueError('Inna aktualizacja BlockySetup już działa; nic nie zmieniono')
@@ -604,6 +640,20 @@ def main():
             return 1 if issues else 0
         if issues:
             raise ValueError('Wykryto nieznany stan; nic nie zmieniono')
+        # Odzysk i start zmieniają stan kontenerów, a wersja odzyskanego Blocky bywa
+        # w pierwszym planie nieznana: te kroki idą pierwsze, a potem planujemy resztę
+        # na nowo wykrytym stanie (w tej samej blokadzie).
+        first = recovery_steps(steps)
+        for step_id, description, action in first:
+            print(f'== {step_id}: {description}')
+            action()
+        if first:
+            state = detect()
+            issues = blocking_issues(state, args.recover_data)
+            if issues:
+                raise ValueError('Wykryto nieznany stan po odzysku; nic więcej nie zmieniono')
+            steps = plan(state, args.bind_api_local, args.recover_data)
+            report(state, steps, issues)
         for step_id, description, action in steps:
             print(f'== {step_id}: {description}')
             action()

@@ -52,7 +52,9 @@ class CheckContainersTests(unittest.TestCase):
         (self.folder / 'docker').chmod(0o755)
         self.monitoring = self.folder / 'monitoring'
         self.monitoring.mkdir()
-        (self.monitoring / 'mariadb.env').write_text('MARIADB_PASSWORD=sekret\n')
+        # mariadb.env niesie tożsamość bazy: baza i użytkownik to zawsze `blocky`.
+        (self.monitoring / 'mariadb.env').write_text(
+            'MARIADB_PASSWORD=sekret\nMARIADB_USER=blocky\nMARIADB_DATABASE=blocky\n')
 
     def write(self, name, data):
         # `docker inspect` zwraca listę obiektów, więc atrapa ma ten sam kształt.
@@ -72,7 +74,8 @@ class CheckContainersTests(unittest.TestCase):
             image_ref,
             [volume('blocky_db_data', '/var/lib/mysql')] if mounts is None else mounts,
             labels=labels,
-            env=['MARIADB_PASSWORD=sekret'] if env is None else env,
+            env=(['MARIADB_PASSWORD=sekret', 'MARIADB_USER=blocky',
+                  'MARIADB_DATABASE=blocky'] if env is None else env),
             image_id=image_id))
 
     def write_blocky(self, image_ref='ghcr.io/0xerr0r/blocky:v0.38.0', labels=None, network='host',
@@ -124,7 +127,9 @@ class CheckContainersTests(unittest.TestCase):
 
     def test_null_labels_do_not_crash(self):
         self.write('blocky-db', container('mariadb:11.4.14', [volume('blocky_db_data', '/var/lib/mysql')],
-                                          labels=None, env=['MARIADB_PASSWORD=sekret']))
+                                          labels=None,
+                                          env=['MARIADB_PASSWORD=sekret', 'MARIADB_USER=blocky',
+                                               'MARIADB_DATABASE=blocky']))
         result = self.run_check(str(self.monitoring))
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -219,6 +224,29 @@ class CheckContainersTests(unittest.TestCase):
         result = self.run_check('--blocky')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('mariadb.env', result.stderr)
+
+
+    def test_database_without_user_and_database_is_refused(self):
+        # Brak tożsamości w env kontenera: wolumen mógł zostać zainicjalizowany inną
+        # bazą, a rozjazd wyszedłby dopiero po wymianie kontenera.
+        self.write_database(env=['MARIADB_PASSWORD=sekret'])
+        result = self.run_check(str(self.monitoring))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('MARIADB_USER', result.stderr)
+
+    def test_database_with_foreign_user_is_refused(self):
+        self.write_database(env=['MARIADB_PASSWORD=sekret', 'MARIADB_USER=other',
+                                 'MARIADB_DATABASE=blocky'])
+        result = self.run_check(str(self.monitoring))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('MARIADB_USER', result.stderr)
+
+    def test_mariadb_env_without_identity_is_refused(self):
+        self.write_database()
+        (self.monitoring / 'mariadb.env').write_text('MARIADB_PASSWORD=sekret\n')
+        result = self.run_check(str(self.monitoring))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('MARIADB_USER', result.stderr)
 
 
 if __name__ == '__main__':

@@ -139,9 +139,12 @@ def check_monitoring(directory):
         # zainicjalizowanym katalogu danych nowy kontener ignoruje te zmienne, więc rozjazd z
         # mariadb.env wyszedłby dopiero po wymianie kontenera — czyli za późno.
         for key in ('MARIADB_USER', 'MARIADB_DATABASE'):
-            if key in actual and actual[key] != expected.get(key):
+            if key not in actual:
+                stop(f'{key} brak w env istniejącej bazy — wolumen mógł zostać '
+                     'zainicjalizowany inną tożsamością niż blocky.')
+            if actual[key] != expected.get(key) or expected.get(key) != 'blocky':
                 stop(f'{key} istniejącej bazy ({actual[key]}) nie zgadza się z mariadb.env '
-                     f'({expected.get(key)}).')
+                     f'({expected.get(key, "brak")}).')
 
 
 def main():

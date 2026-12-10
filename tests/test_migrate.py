@@ -59,7 +59,7 @@ class MigrateTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def env(self, containers, volumes=(), retired=(), labels=None, id_types=(), alter=0,
-            image_refs=None, dump_failure=False, password_ok=True):
+            image_refs=None, dump_failure=False, password_ok=True, ready_failure=False):
         labels = labels or {}
         image_refs = image_refs or {}
         reads = list(id_types)
@@ -75,10 +75,15 @@ class MigrateTests(unittest.TestCase):
             output.write(REAL_DUMP)
             return 'blocky-only'
 
+        def fake_ready(name):
+            self.ready_calls.append(name)
+            if ready_failure:
+                raise RuntimeError('kontener nie osiągnął gotowości')
+
         stub_update = types.SimpleNamespace(
             dump_database=fake_dump_database,
             verify_dump=lambda path: self.dumps.append(path),
-            ready=lambda name: self.ready_calls.append(name))
+            ready=fake_ready)
         modules = {'configure': configure, 'retention': retention, 'update': stub_update}
 
         def fake_password_works(password):
@@ -698,7 +703,8 @@ class MigrateTests(unittest.TestCase):
             self.assertEqual([step[0] for step in m.plan(state)],
                              ['harden-config', 'widen-log-entries-id'])
 
-    def run_main(self, argv, lock=None, containers=None, endpoint='unix:///var/run/docker.sock'):
+    def run_main(self, argv, lock=None, containers=None, endpoint='unix:///var/run/docker.sock',
+                 root=True):
         recorded = []
         stub_update = types.SimpleNamespace(
             check_clock=lambda read_only, ensure_deps=False: recorded.append(
@@ -714,17 +720,20 @@ class MigrateTests(unittest.TestCase):
             if args[:2] == ('volume', 'inspect'):
                 return (0 if args[2] in ('blocky_cache',) else 1, '')
             if args[:2] == ('ps', '-a'):
-                return (0, '')
+                # Odzyskany kontener znika z listy zachowanych kontenerów.
+                return (0, '\n'.join(name for name in containers if '-before-' in name))
             if args[:2] == ('context', 'show'):
                 return (0, 'default\n')
             if args[:2] == ('context', 'inspect'):
                 return (0, endpoint + '\n')
             return (1, '')
 
+        self.recorded = recorded
         with patch.object(m, 'BASE', self.base), patch.object(m, 'MONITORING', self.monitoring), \
                 patch.object(m, 'container_state', side_effect=lambda name: containers.get(name)), \
                 patch.object(m, 'run', side_effect=fake_run), \
                 patch.object(m, 'load', side_effect=lambda name: modules[name]), \
+                patch.object(m.os, 'geteuid', return_value=0 if root else 501), \
                 patch.object(m.sys, 'argv', list(argv)):
             result = m.main()
         return result, recorded
@@ -757,6 +766,94 @@ class MigrateTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             self.run_main(('migrate.py', '--apply'), lock=None)
         self.assertIn('Inna aktualizacja', str(caught.exception))
+
+
+    def test_readiness_failure_after_recovery_rolls_back_name_and_restart_policy(self):
+        # Kontener, który wstał, ale nie osiągnął gotowości, wraca do stanu sprzed kroku:
+        # inaczej zostałby pod nazwą kanoniczną z --restart=unless-stopped i bez powrotu.
+        name = 'blocky-db-before-20260101T000000000000Z'
+        with self.env({name: self.retired_db(name)}, volumes=('blocky_db_data',), retired=(name,),
+                      ready_failure=True):
+            calls = []
+
+            def fake_run(command, **kwargs):
+                calls.append(command)
+                return types.SimpleNamespace(returncode=0)
+
+            with patch.object(m.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaises(RuntimeError):
+                    m._recover(name, 'blocky-db')()
+            self.assertIn(['docker', 'update', '--restart=no', 'blocky-db'], calls)
+            self.assertIn(['docker', 'rename', 'blocky-db', name], calls)
+            # Kontener zostaje zatrzymany: następny odzysk musi móc go uruchomić od nowa.
+            self.assertIn(['docker', 'stop', 'blocky-db'], calls)
+
+    def test_start_step_returns_an_unready_container_to_the_stopped_state(self):
+        with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                      ready_failure=True):
+            calls = []
+
+            def fake_run(command, **kwargs):
+                calls.append(command)
+                return types.SimpleNamespace(returncode=0)
+
+            with patch.object(m.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaises(RuntimeError):
+                    m._start('blocky-db')()
+            self.assertIn(['docker', 'update', '--restart=no', 'blocky-db'], calls)
+            self.assertIn(['docker', 'stop', 'blocky-db'], calls)
+
+    def test_apply_as_non_root_is_refused_before_the_lock(self):
+        with self.assertRaises(ValueError) as caught:
+            self.run_main(('migrate.py', '--apply'), lock=None, root=False)
+        self.assertIn('Uruchom jako root', str(caught.exception))
+        # Blokady nie bierzemy: komunikat o braku uprawnień musi być czytelny,
+        # a nie mylić operatora inną aktualizacją.
+        self.assertEqual(self.recorded, [])
+
+    def test_recovered_blocky_version_drives_the_pprof_step(self):
+        # Wersja odzyskanego Blocky jest w pierwszym planie nieznana: dopiero po odzysku
+        # planujemy utwardzenie pprof dla obrazu, który naprawdę pracuje.
+        (self.base / 'config.yml').write_text(
+            'ports: {dns: 53, http: 127.0.0.1:4000}\n'
+            'blocking: {loading: {strategy: fast}}\n'
+            'queryLog: {type: mysql}\n')
+        retired = 'blocky-before-20260101T000000000000Z'
+        recovered = container('blocky', image='ghcr.io/0xerr0r/blocky:v0.38.0',
+                             config_source=self.config_source)
+        containers = {retired: recovered}
+
+        def fake_run(command, **kwargs):
+            if command[:2] == ['docker', 'rename']:
+                # Odzyskany kontener nosi już nazwę kanoniczną.
+                containers[command[3]] = containers.pop(command[2])
+            return types.SimpleNamespace(returncode=0)
+
+        with patch.object(m.subprocess, 'run', side_effect=fake_run), \
+                patch.object(m, 'db_password_works', return_value=True), \
+                patch.object(m.sys, 'stdout', io.StringIO()) as output:
+            self.run_main(('migrate.py', '--apply'),
+                          lock=types.SimpleNamespace(close=lambda: None), containers=containers)
+        printed = output.getvalue()
+        self.assertIn('== recover-blocky:', printed)
+        self.assertIn('== harden-config:', printed)
+        # Utwardzenie pprof planujemy dopiero po odzysku: wcześniej wersja była nieznana.
+        self.assertLess(printed.index('== recover-blocky:'), printed.index('== harden-config:'))
+
+    def test_read_only_cache_mount_blocks_migration(self):
+        blocky = container('blocky', config_source=self.config_source,
+                           mounts=[{'Source': self.config_source, 'Destination': '/app/config.yml'},
+                                   {'Name': 'blocky_cache', 'Destination': '/app/cache',
+                                    'RW': False}])
+        with self.env({'blocky': blocky}, volumes=('blocky_cache',)) as state:
+            self.assertTrue(any('tylko do odczytu' in issue for issue in m.blocking_issues(state)))
+
+    def test_prefix_only_image_repository_is_refused(self):
+        # Wspólny prefiks repozytorium to nie to samo co znane repozytorium.
+        blocky = container('blocky', image='ghcr.io/0xerr0r/blocky-malicious:v1.0.0',
+                           config_source=self.config_source)
+        with self.env({'blocky': blocky}, volumes=('blocky_cache',)) as state:
+            self.assertTrue(any('nieoczekiwany obraz' in issue for issue in m.blocking_issues(state)))
 
 
 if __name__ == '__main__':

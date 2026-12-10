@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -73,6 +74,39 @@ def report_failure(error):
 
 def docker(*args, **kwargs):
     return subprocess.run(['docker', *args], check=True, **kwargs)
+
+
+class UpdateInterrupted(BaseException):
+    """Aktualizacja przerwana sygnałem (SIGTERM/SIGHUP).
+
+    Wyjątek dziedziczy po BaseException, a nie po Exception: ścieżki wycofania łapią
+    `except BaseException`, a zwykły `except Exception` nie może przełknąć przerwania
+    w trakcie `docker stop`.
+    """
+
+
+_INTERRUPTED = False
+
+
+def _interrupt(number, frame):
+    """Podnieś przerwanie jako wyjątek; kolejny sygnał nie robi nic, żeby wycofanie szło raz."""
+    global _INTERRUPTED
+    if _INTERRUPTED:
+        return
+    _INTERRUPTED = True
+    raise UpdateInterrupted(f'Przerwano sygnałem {signal.Signals(number).name}')
+
+
+def install_signal_handlers():
+    """SIGTERM i SIGHUP przerywają aktualizację i uruchamiają wycofanie.
+
+    Przerwanie w trakcie `docker stop` zostawiłoby zatrzymany kontener i utwardzoną
+    konfigurację na dysku, a stary Blocky (poniżej 0.36) odrzuciłby wtedy klucz `pprof`.
+    """
+    global _INTERRUPTED
+    _INTERRUPTED = False
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, _interrupt)
 
 
 def inspect(kind, name):
@@ -284,10 +318,20 @@ def prune_history(args):
         removed = retention.prune_directories(BACKUP_ROOT, keep_backups)
         removed_containers = retention.prune_containers(keep_containers)
         # `prune_directories` widzi tylko katalogi ze znacznikiem czasu: kopie konfiguracji
-        # i katalogi bezpieczeństwa trzeba sprzątać osobnymi regułami.
-        removed_config = retention.prune_named(CONFIG_PATH.parent, retention.CONFIG_BACKUP,
-                                               KEEP_CONFIG_BACKUPS)
-        removed_safety = retention.prune_named(BACKUP_ROOT, retention.SAFETY_DIR, KEEP_SAFETY_DIRS)
+        # i katalogi bezpieczeństwa trzeba sprzątać osobnymi regułami. Reguła kopii konfiguracji
+        # obejmuje też pliki z hasłem, które zostawia restore.sh (`config.yml.pre-restore-*`,
+        # `monitoring/mariadb.env.pre-restore-*`), oraz katalog `monitoring.pre-install-*`
+        # z instalatora — dokładnie tak, jak robi to retention.py z linii poleceń.
+        removed_config = retention.prune_named(
+            CONFIG_PATH.parent,
+            (retention.CONFIG_BACKUP, retention.CONFIG_RESTORE_COPY, retention.MONITORING_BACKUP),
+            KEEP_CONFIG_BACKUPS)
+        # `mariadb.env` leży w podkatalogu `monitoring` obok pliku z hasłem.
+        removed_config += retention.prune_named(CONFIG_PATH.parent / 'monitoring',
+                                                retention.CONFIG_RESTORE_COPY,
+                                                KEEP_CONFIG_BACKUPS)
+        removed_safety = retention.prune_named(
+            BACKUP_ROOT, (retention.SAFETY_DIR, retention.MONITORING_BACKUP), KEEP_SAFETY_DIRS)
         total = len(removed) + len(removed_config) + len(removed_safety)
         if total or removed_containers:
             print(f'Sprzątanie historii: {total} kopii, '
@@ -334,6 +378,11 @@ def validate_container(name, container):
     if not any(m.get('Name') == volume and m['Destination'] == target
                for m in container['Mounts']):
         raise ValueError(f'{name}: nieoczekiwany wolumen danych')
+    if name == 'blocky' and not any(m.get('Name') == volume
+                                    and m.get('Destination') == target
+                                    and m.get('RW', True) for m in container['Mounts']):
+        raise ValueError('Blocky: wolumen blocky_cache w /app/cache jest zamontowany tylko '
+                         'do odczytu — Blocky nie zapisze pobranych list blokowania')
     expected_network = 'bridge' if name == 'blocky-db' else 'host'
     if container['HostConfig']['NetworkMode'] not in (expected_network, 'default' if name == 'blocky-db' else 'host'):
         raise ValueError(f'{name}: nieobsługiwany tryb sieci')
@@ -485,6 +534,16 @@ def try_remove(name):
         pass
 
 
+def restart_stopped(name):
+    """Podnieś zatrzymany kontener po nieudanym kroku; błąd nie może zamazać przyczyny."""
+    try:
+        docker('start', name)
+    except BaseException as error:
+        print(f'{name}: nie udało się uruchomić kontenera po nieudanym kroku '
+              f'({type(error).__name__}); usługa może być zatrzymana. Sprawdź docker ps -a.',
+              file=sys.stderr, flush=True)
+
+
 def restart_policy(container):
     """The container's own restart policy, in `docker update --restart=` syntax."""
     policy = (container.get('HostConfig') or {}).get('RestartPolicy') or {}
@@ -570,6 +629,54 @@ MONITORING_PATH = Path('/opt/blocky/monitoring')
 # i `grafana.env` powstają na hoście (hasła), więc ich z repo nie porównujemy.
 MONITORING_MANAGED = ('prometheus.yml', 'grafana/provisioning', 'grafana/dashboards')
 
+# Właściciel katalogu konfiguracji i pliku: w instalacji BlockySetup jest nim root.
+EXPECTED_OWNER_UID = 0
+# Katalog z hasłem z DSN zamykamy dla innych użytkowników hosta, a sam plik musi być
+# czytelny dla UID 100, pod którym działa Blocky w kontenerze.
+BASE_MODE = 0o700
+CONFIG_FILE_MODE = 0o644
+
+
+def normalize_config_modes(config_path=CONFIG_PATH, directory=None):
+    """Ujednolicie tryby pliku konfiguracji i jego katalogu.
+
+    Normalizacja jest niezależna od tego, czy treść konfiguracji się zmieniła: UID 100
+    w kontenerze musi odczytać config.yml, a katalog nadrzędny ma nie wystawiać hasła z DSN.
+    Katalog zamykamy w pierwszej kolejności — dopiero potem plik dostaje 0644.
+    """
+    path = Path(config_path)
+    directory = path.parent if directory is None else Path(directory)
+    try:
+        directory.chmod(BASE_MODE)
+        if path.exists():
+            path.chmod(CONFIG_FILE_MODE)
+    except OSError as error:
+        raise ValueError(f'Nie ustawiono trybów {path} ({type(error).__name__}): plik musi '
+                         'być czytelny dla UID 100 w kontenerze, a katalog zamknięty dla '
+                         'innych użytkowników hosta.') from error
+
+
+def enforce_base_permissions(base=None, config_path=None, expected_uid=None):
+    """Katalog konfiguracji ma należeć do roota i mieć tryb 0700, a config.yml 0644.
+
+    config.yml niesie hasło bazy w DSN, więc katalog czytelny dla innych użytkowników
+    hosta wystarczy, żeby je przeczytali. Kontrola jest niezależna od tego, czy zmienia
+    się obraz: stara instalacja z katalogiem 0755 wystawia hasło każdemu użytkownikowi.
+    """
+    base = Path(base) if base is not None else CONFIG_PATH.parent
+    config_path = Path(config_path) if config_path is not None else CONFIG_PATH
+    expected_uid = EXPECTED_OWNER_UID if expected_uid is None else expected_uid
+    if not base.exists():
+        return
+    problems = []
+    if base.stat().st_uid != expected_uid:
+        problems.append(f'{base} musi należeć do roota')
+    if config_path.exists() and config_path.stat().st_uid != expected_uid:
+        problems.append(f'{config_path} musi należeć do roota')
+    if problems:
+        raise ValueError('; '.join(problems) + ' — nic nie zmieniono')
+    normalize_config_modes(config_path, base)
+
 # Cel zadania `blocky` w prometheus.yml pochodzi z `ports.http`, a nie z repo: instalator
 # renderuje go przy wdrożeniu, więc porównanie plików musi ten cel zamaskować.
 try:
@@ -634,7 +741,12 @@ def harden_pprof(target, image_id, config_path=CONFIG_PATH):
         import configure
     except ImportError:
         raise ValueError('Brak modułu PyYAML (python3-yaml): nie mogę utwardzić konfiguracji Blocky') from None
-    if version(target.rsplit(':', 1)[1]) < configure.PPROF_MIN_VERSION or not config_path.exists():
+    if not config_path.exists():
+        return None
+    # Tryby normalizujemy niezależnie od tego, czy treść konfiguracji się zmieni: UID 100
+    # w kontenerze musi odczytać config.yml, a katalog nadrzędny ma nie wystawiać hasła z DSN.
+    normalize_config_modes(config_path)
+    if version(target.rsplit(':', 1)[1]) < configure.PPROF_MIN_VERSION:
         return None
 
     def validate(path):
@@ -774,6 +886,11 @@ def main():
                           capture_output=True, text=True).stdout.strip()
         if endpoint != 'unix:///var/run/docker.sock':
             raise ValueError('Aktualizator wymaga lokalnego /var/run/docker.sock')
+        if not args.check:
+            # SIGTERM i SIGHUP muszą wejść w ścieżkę wycofania: przerwanie w trakcie
+            # `docker stop` zostawiłoby zatrzymany kontener i utwardzoną konfigurację,
+            # której stary Blocky (poniżej 0.36) jeszcze nie zna.
+            install_signal_handlers()
         run_update(args)
 
 
@@ -825,6 +942,9 @@ def run_update(args):
         print(f'{name}: {target}', flush=True)
     if args.check:
         return
+    # Uprawnienia katalogu konfiguracji pilnujemy niezależnie od tego, czy obraz się zmienia:
+    # stara instalacja z katalogiem 0755 wystawia hasło z DSN każdemu lokalnemu użytkownikowi.
+    enforce_base_permissions()
     require_free_space(getattr(args, 'min_free_gb', DEFAULT_MIN_FREE_GB))
     for target in targets.values():
         pull(target)
@@ -900,9 +1020,12 @@ def run_update(args):
         policy = restart_policy(containers[name])
         print(f'Aktualizacja {name}...', flush=True)
         TOUCHED_SERVICES = True
-        docker('stop', '--timeout', '60', name)
-        # These copies are made while the writers are stopped; safe for migration rollback.
         try:
+            # Zatrzymanie należy do tej samej osłony co kopiowanie danych: przerwanie w
+            # trakcie `docker stop` (albo błąd demona) zostawiłoby zatrzymany kontener i
+            # utwardzoną konfigurację, której stary Blocky jeszcze nie zna.
+            docker('stop', '--timeout', '60', name)
+            # These copies are made while the writers are stopped; safe for migration rollback.
             if name in ('blocky-db', 'blocky-grafana'):
                 size = data_sizes.get(name)
                 if size is not None:
@@ -919,7 +1042,8 @@ def run_update(args):
             # Nieudana kopia nie może zostawić pełnego dysku ani półproduktu w katalogu kopii.
             shutil.rmtree(backup / (name + '-data'), ignore_errors=True)
             revert_hardening()
-            docker('start', name)
+            # Zatrzymany kontener wraca do pracy: inaczej usługa leży do ręcznego startu.
+            restart_stopped(name)
             raise
         # Całe okno od zmiany nazwy do utworzenia kontenera musi mieć powrót: błąd w połowie
         # zostawiłby usługę zatrzymaną pod nazwą archiwalną, bez kontenera o nazwie `name`.
@@ -968,6 +1092,6 @@ def run_update(args):
 if __name__ == '__main__':
     try:
         main()
-    except (Exception, KeyboardInterrupt) as error:
+    except (Exception, KeyboardInterrupt, UpdateInterrupted) as error:
         report_failure(error)
         sys.exit(1)
