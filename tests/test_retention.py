@@ -191,6 +191,57 @@ class RetentionTests(unittest.TestCase):
             self.assertTrue((root / '20260105T000000Z').exists())
             self.assertTrue((root / 'pre-upgrade-20260106T000000Z').exists())
 
+    def test_restore_copies_with_passwords_are_pruned(self):
+        # restore.sh zostawia obok konfiguracji jej kopię i kopię mariadb.env — obie
+        # zawierają hasło bazy, więc muszą podlegać retencji, a nie rosnąć bez limitu.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for stamp in ('20260101T000000Z', '20260102T000000Z', '20260103T000000Z'):
+                (root / f'config.yml.pre-restore-{stamp}').write_text('x')
+                (root / f'mariadb.env.pre-restore-{stamp}').write_text('x')
+            removed = r.prune_named(root, (r.CONFIG_RESTORE_COPY,), 2)
+            self.assertEqual(len(removed), 4)
+            self.assertTrue((root / 'config.yml.pre-restore-20260103T000000Z').exists())
+            self.assertTrue((root / 'mariadb.env.pre-restore-20260103T000000Z').exists())
+            self.assertFalse((root / 'config.yml.pre-restore-20260101T000000Z').exists())
+            self.assertFalse((root / 'mariadb.env.pre-restore-20260101T000000Z').exists())
+
+    def test_safety_dirs_cover_the_monitoring_backup(self):
+        # Katalog z kopią monitoringu z instalacji (`monitoring.pre-install-*`) musi być
+        # sprzątany razem z katalogami bezpieczeństwa.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'monitoring.pre-install-20260101T000000Z').mkdir()
+            (root / 'pre-restore-20260102T000000Z').mkdir()
+            removed = r.prune_named(root, (r.SAFETY_DIR, r.MONITORING_BACKUP), 1)
+            self.assertEqual(removed, [str(root / 'monitoring.pre-install-20260101T000000Z')])
+            self.assertTrue((root / 'pre-restore-20260102T000000Z').exists())
+
+    def test_cli_prunes_the_new_patterns_and_keeps_the_newest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = str(root / 'lock')
+            (root / 'config.yml.backup-20260101T000000Z').write_text('x')
+            (root / 'config.yml.pre-restore-20260102T000000Z').write_text('x')
+            (root / 'monitoring.pre-install-20260103T000000Z').mkdir()
+            monitoring = root / 'monitoring'
+            monitoring.mkdir()
+            (monitoring / 'mariadb.env.pre-restore-20260101T000000Z').write_text('x')
+            (monitoring / 'mariadb.env.pre-restore-20260102T000000Z').write_text('x')
+            original = r.acquire_lock
+            argv = ['retention.py', '--config-backups', str(root), '--keep-config-backups', '1']
+            with patch.object(r, 'acquire_lock', lambda: original(lock)), \
+                    patch.object(r.sys, 'argv', argv), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                r.main()
+            # Reguła kopii konfiguracji sprząta wszystkie trzy wzorce, zostawiając nowsze.
+            self.assertFalse((root / 'config.yml.backup-20260101T000000Z').exists())
+            self.assertFalse((root / 'config.yml.pre-restore-20260102T000000Z').exists())
+            self.assertTrue((root / 'monitoring.pre-install-20260103T000000Z').exists())
+            # `mariadb.env` leży w podkatalogu `monitoring` obok pliku z hasłem.
+            self.assertFalse((monitoring / 'mariadb.env.pre-restore-20260101T000000Z').exists())
+            self.assertTrue((monitoring / 'mariadb.env.pre-restore-20260102T000000Z').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

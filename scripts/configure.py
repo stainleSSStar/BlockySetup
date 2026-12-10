@@ -228,10 +228,11 @@ def write_with_backup(path, original, config):
                           f"treści; kopia: {backup}") from error
         backup.unlink(missing_ok=True)
         raise
-    # Tryby normalizujemy dopiero po udanym zapisie: UID 100 musi odczytać plik, a katalog
-    # nadrzędny ma być niedostępny dla innych lokalnych użytkowników.
-    os.chmod(path, CONFIG_MODE)
+    # Katalog zamykamy pierwszy: dopóki jest przechodni dla innych użytkowników, plik
+    # z hasłem bazy w DSN (0644, bo UID 100 musi go czytać) byłby dla nich czytelny.
+    # Tryby normalizujemy dopiero po udanym zapisie.
     os.chmod(path.parent, DIRECTORY_MODE)
+    os.chmod(path, CONFIG_MODE)
     return backup
 
 

@@ -105,10 +105,36 @@ clock_synced() {
 # dostarczają `time-daemon` i jednocześnie są z nim sprzeczne, więc instalacja jednego usuwa
 # drugi. Zatrzymana usługa nie znaczy „nie zainstalowana" — dlatego sprawdzamy pakiety, zanim
 # cokolwiek doinstalujemy.
+#
+# `dpkg -s` zwraca 0 także dla pakietu w stanie „deinstall ok config-files": taki pakiet ma
+# już tylko pliki konfiguracyjne, a żadnego demona. Stan paczki czytamy więc z bazy dpkg i
+# akceptujemy wyłącznie `installed`.
+package_installed() {
+    local package=$1 status line=''
+    if command -v dpkg-query >/dev/null 2>&1; then
+        status=$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null) || return 1
+        if [[ $status == installed ]]; then
+            return 0
+        fi
+        return 1
+    fi
+    # Brak dpkg-query: czytamy pole `Status:` z `dpkg -s` (stan `install ok installed`).
+    status=$(dpkg -s "$package" 2>/dev/null) || return 1
+    while IFS= read -r row; do
+        case $row in
+            Status:*) line=$row; break ;;
+        esac
+    done <<< "$status"
+    if [[ $line =~ ^Status:\ .*\ ok\ installed$ ]]; then
+        return 0
+    fi
+    return 1
+}
+
 installed_daemon() {
     local package
     for package in chrony ntpsec ntp openntpd; do
-        if dpkg -s "$package" >/dev/null 2>&1; then
+        if package_installed "$package"; then
             printf '%s\n' "$package"
             return 0
         fi
@@ -125,7 +151,7 @@ install_timesyncd() {
         echo "Uruchom tamtą usługę albo świadomie usuń pakiet $other i uruchom skrypt ponownie." >&2
         return 1
     fi
-    if ! dpkg -s systemd-timesyncd >/dev/null 2>&1; then
+    if ! package_installed systemd-timesyncd; then
         echo 'Brak pakietu systemd-timesyncd: instaluję.' >&2
         apt_install systemd-timesyncd || {
             echo 'Nie udało się zainstalować pakietu systemd-timesyncd — zegar nie będzie pilnowany po restarcie.' >&2
@@ -142,6 +168,10 @@ report() {
         # obiecywać synchronizacji, której systemd nie potwierdził.
         echo 'Zegar pilnowany przez openntpd, ale systemd nie potwierdza synchronizacji (NTPSynchronized=no).'
         echo "Stan zegara: $(date -u '+%Y-%m-%d %H:%M:%S UTC')."
+        # Stan jednostki to jedyne potwierdzenie, jakie mamy — synchronizacja jest
+        # niesprawdzona, więc mówimy to wprost i podajemy sposób sprawdzenia.
+        echo 'UWAGA: stan synchronizacji jest NIEZWERYFIKOWANY — openntpd nie raportuje go do systemd.' >&2
+        echo 'Sprawdź sam: timedatectl timesync-status, ntpq -p (serwery NTP) albo journalctl -u openntpd.' >&2
         return 0
     fi
     echo "Zegar hosta zsynchronizowany ($(date -u '+%Y-%m-%d %H:%M:%S UTC'), usługa: ${daemon:-nieznana})."

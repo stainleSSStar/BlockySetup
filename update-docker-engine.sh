@@ -28,6 +28,39 @@ installed_version() {
     [[ $status == installed$'\t'* ]] || return 1
     printf '%s\n' "${status#*$'\t'}"
 }
+backup_root=/opt/docker-engine-backups
+# Ile najnowszych kopii konfiguracji Engine zostawiamy po udanej aktualizacji.
+keep_engine_backups=${BLOCKYSETUP_KEEP_ENGINE_BACKUPS:-5}
+[[ $keep_engine_backups =~ ^[1-9][0-9]*$ ]] || { echo "Nieprawidłowa liczba kopii: $keep_engine_backups" >&2; exit 1; }
+
+# Każda udana aktualizacja tworzy nowy katalog kopii, a katalogów przybywało bez limitu.
+# Zostawiamy najnowsze N katalogów, których nazwa pasuje do wzorca skryptu (znacznik czasu
+# plus PID). Katalogi o innej nazwie — np. ręczne kopie — zostają nietknięte.
+prune_engine_backups() {
+    local root=$1 keep=$2 entry name line
+    local -a dirs=() sorted=()
+    shopt -s nullglob
+    for entry in "$root"/*; do
+        [[ -d $entry ]] || continue
+        name=${entry##*/}
+        [[ $name =~ ^[0-9]{8}T[0-9]{6}-[0-9]+$ ]] || continue
+        dirs+=("$entry")
+    done
+    shopt -u nullglob
+    ((${#dirs[@]} > keep)) || return 0
+    # Nazwa zaczyna się od znacznika czasu, więc sortowanie odwrotne daje porządek
+    # od nowszych do starszych: zostają pierwsze `keep` katalogi.
+    while IFS= read -r line; do
+        sorted+=("$line")
+    done < <(printf '%s\n' "${dirs[@]}" | sort -r)
+    for entry in "${sorted[@]:keep}"; do
+        if rm -rf -- "$entry"; then
+            echo "Usunięto starą kopię Dockera: $entry"
+        else
+            echo "Nie udało się usunąć starej kopii Dockera: $entry" >&2
+        fi
+    done
+}
 installed_version docker-ce >/dev/null || {
     echo 'Skrypt wymaga Docker CE z oficjalnego repozytorium APT; nie migruje docker.io.' >&2
     exit 1
@@ -113,7 +146,7 @@ fi
 apt-get --simulate --no-remove --no-install-recommends install --only-upgrade "${targets[@]}"
 $check && exit 0
 
-backup="/opt/docker-engine-backups/$(date -u +%Y%m%dT%H%M%S)-$$"
+backup="$backup_root/$(date -u +%Y%m%dT%H%M%S)-$$"
 mkdir -p "$backup"
 chmod 700 "$backup"
 printf '%s\n' "${versions[@]}" > "$backup/packages-before.txt"
@@ -177,5 +210,7 @@ for name in "${blocky_services[@]}"; do
     fi
 done
 $missing && exit 1
+# Aktualizacja się udała: sprzątamy stare kopie, żeby katalog nie rósł bez limitu.
+prune_engine_backups "$backup_root" "$keep_engine_backups"
 echo 'Docker Engine zaktualizowany. Usługi BlockySetup wcześniej uruchomione działają.'
 docker version --format 'Engine: {{.Server.Version}} | CLI: {{.Client.Version}}'

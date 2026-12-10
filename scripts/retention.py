@@ -4,7 +4,9 @@
 Backups live on the same disk as the data they protect, so an unbounded history
 eventually fills the filesystem — which is exactly the kind of failure that stops
 everything after a power cut. Only entries created by BlockySetup are touched:
-timestamped backup directories, stopped `NAZWA-before-DATA` containers, and — on request — the `config.yml.backup-*` copies and `pre-restore-*` safety dumps that never match `STAMP`.
+timestamped backup directories, stopped `NAZWA-before-DATA` containers, and — on request — the
+`config.yml.backup-*` copies, the `*.pre-restore-*` password copies and the `pre-restore-*`
+safety dumps that never match `STAMP`.
 """
 import argparse
 import fcntl
@@ -26,6 +28,13 @@ LOCK_PATH = "/run/blockysetup-update.lock"
 # ich nie widzi: rosły bez końca. Sortujemy je po znaczniku z nazwy.
 CONFIG_BACKUP = re.compile(r"^config\.yml\.backup-(\d{8}T\d{6,18}Z)$")
 SAFETY_DIR = re.compile(r"^pre-(?:restore|migrate)-(\d{8}T\d{6,18}Z)$")
+# restore.sh zostawia obok konfiguracji jej własną kopię (`config.yml.pre-restore-*`) i obok
+# mariadb.env kopię tego pliku (`mariadb.env.pre-restore-*`). Obie zawierają hasło bazy, a
+# żaden dotychczasowy wzorzec ich nie obejmował, więc rosły bez limitu.
+CONFIG_RESTORE_COPY = re.compile(r"^(?:config\.yml|mariadb\.env)\.pre-restore-(\d{8}T\d{6,18}Z)$")
+# install.sh odkłada kopię monitoringu jako katalog `monitoring.pre-install-*` w katalogu
+# instalacji — reguła katalogów bezpieczeństwa go nie widziała, więc zrósł bez limitu.
+MONITORING_BACKUP = re.compile(r"^monitoring\.pre-install-(\d{8}T\d{6,18}Z)$")
 
 
 def stamp_key(stamp):
@@ -93,15 +102,21 @@ def prune_named(root, pattern, keep, dry_run=False):
     Obejmuje pliki `config.yml.backup-*` (zawierają DSN z hasłem bazy) oraz katalogi
     `pre-restore-*` i `pre-migrate-*` ze zrzutem bezpieczeństwa. Bez tej reguły rosły
     w nieskończoność.
+
+    `pattern` może być jednym wzorcem albo krotką wzorców — wtedy wszystkie pasujące
+    wpisy liczą się razem i jeden limit `keep` obowiązuje cały katalog.
     """
     root = Path(root)
     if not root.is_dir():
         return []
+    patterns = pattern if isinstance(pattern, (tuple, list)) else (pattern,)
     entries = []
     for path in root.iterdir():
-        match = pattern.match(path.name)
-        if match and not path.is_symlink():
-            entries.append((stamp_key(match.group(1)), path))
+        for single in patterns:
+            match = single.match(path.name)
+            if match and not path.is_symlink():
+                entries.append((stamp_key(match.group(1)), path))
+                break
     entries.sort(key=lambda item: item[0], reverse=True)
     removed = []
     for _, path in entries[keep:]:
@@ -170,10 +185,19 @@ def main():
         if args.containers:
             report["containers"] = prune_containers(args.keep_containers, args.dry_run)
         if args.config_backups is not None:
-            report["config_backups"] = prune_named(args.config_backups, CONFIG_BACKUP,
-                                                   args.keep_config_backups, args.dry_run)
+            # Reguła kopii konfiguracji obejmuje też pliki z hasłem, które zostawia
+            # restore.sh (`*.pre-restore-*`), oraz katalog z kopią monitoringu z instalacji.
+            report["config_backups"] = prune_named(
+                args.config_backups, (CONFIG_BACKUP, CONFIG_RESTORE_COPY, MONITORING_BACKUP),
+                args.keep_config_backups, args.dry_run)
+            # `mariadb.env` leży w podkatalogu `monitoring` obok pliku z hasłem.
+            report["config_backups"] += prune_named(Path(args.config_backups) / "monitoring",
+                                                    CONFIG_RESTORE_COPY,
+                                                    args.keep_config_backups, args.dry_run)
         if args.safety_dirs is not None:
-            report["safety_dirs"] = prune_named(args.safety_dirs, SAFETY_DIR,
+            # Katalog kopii monitoringu (`monitoring.pre-install-*`) leży w katalogu
+            # instalacji, więc wzór pasuje do obu reguł: znajdziemy go tam, gdzie jest.
+            report["safety_dirs"] = prune_named(args.safety_dirs, (SAFETY_DIR, MONITORING_BACKUP),
                                                 args.keep_safety, args.dry_run)
     finally:
         if lock is not None:

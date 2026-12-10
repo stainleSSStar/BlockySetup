@@ -79,7 +79,8 @@ CLOCK_STUB = ('#!/bin/sh\n'
 @unittest.skipUnless(os.geteuid() == 0, 'Script requires root')
 class EngineUpdateTests(unittest.TestCase):
     def run_script(self, mode='', check=True, codename='trixie', arch='arm64',
-                   repo_codename='trixie', repo_arch='arm64'):
+                   repo_codename='trixie', repo_arch='arm64', seed_backups=(),
+                   keep_engine_backups=None):
         with tempfile.TemporaryDirectory() as directory:
             task = Path(directory)
             binary = task / 'bin'
@@ -93,6 +94,12 @@ class EngineUpdateTests(unittest.TestCase):
             if codename is not None:
                 os_release += f'VERSION_CODENAME={codename}\n'
             (task / 'os-release').write_text(os_release)
+            if seed_backups:
+                # Starsze kopie Engine sprzątane po udanej aktualizacji.
+                backups = task / 'backups'
+                backups.mkdir(exist_ok=True)
+                for name in seed_backups:
+                    (backups / name).mkdir()
             script = task / 'engine.sh'
             script.write_text((ROOT / 'update-docker-engine.sh').read_text()
                               .replace('/run/blockysetup-update.lock', str(task / 'lock'))
@@ -110,6 +117,8 @@ class EngineUpdateTests(unittest.TestCase):
                        ENGINE_TEST_STATE=str(task / 'ps-counter'))
             env.pop('DOCKER_HOST', None)
             env.pop('DOCKER_CONTEXT', None)
+            if keep_engine_backups is not None:
+                env['BLOCKYSETUP_KEEP_ENGINE_BACKUPS'] = str(keep_engine_backups)
             result = subprocess.run(['bash', str(script), *(['--check'] if check else [])],
                                     env=env, capture_output=True, text=True)
             calls = [json.loads(line) for line in (task / 'calls').read_text().splitlines()]
@@ -225,6 +234,26 @@ class EngineUpdateTests(unittest.TestCase):
         result, calls, _ = self.run_script('foreign-container', check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('my-sidecar', result.stderr)
+
+    def test_old_engine_backups_are_pruned_after_a_successful_update(self):
+        # Każda udana aktualizacja tworzy nowy katalog kopii, a sprzątanie ich nigdy nie
+        # następowało — katalog rósł bez limitu.
+        result, calls, backup = self.run_script(
+            check=False, keep_engine_backups=3,
+            seed_backups=('20260101T000000-1', '20260102T000000-2', '20260103T000000-3',
+                          '20260104T000000-4', '20260105T000000-5', 'not-a-backup'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        removed = [line for line in result.stdout.splitlines()
+                   if 'Usunięto starą kopię Dockera' in line]
+        # Zostają najnowsze trzy (dwie stare + świeża kopia aktualizacji), reszta znika.
+        self.assertEqual(len(removed), 3)
+        self.assertIn('20260101T000000-1', result.stdout)
+        self.assertIn('20260102T000000-2', result.stdout)
+        self.assertIn('20260103T000000-3', result.stdout)
+        self.assertNotIn('20260104T000000-4', result.stdout)
+        self.assertNotIn('20260105T000000-5', result.stdout)
+        # Katalog o nazwie niezgodnej ze wzorcem skryptu nigdy nie może zniknąć.
+        self.assertNotIn('not-a-backup', result.stdout)
 
 
 if __name__ == '__main__':

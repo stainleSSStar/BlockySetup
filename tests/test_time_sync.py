@@ -71,8 +71,45 @@ case "$2" in
 esac
 # Pakiety zainstalowane, ale niekoniecznie uruchomione: `dpkg -s` zwraca 0 także dla
 # zatrzymanej usługi, więc skrypt sprawdza pakiety, a nie tylko `systemctl is-active`.
+# Stan paczki czytamy z pola `Status:` — samo wyjście 0 nie wystarcza.
+for spec in $FAKE_STATUS; do
+  name=${spec%%=*}
+  state=${spec#*=}
+  if [ "$2" = "$name" ]; then
+    case "$state" in
+      installed) echo 'Status: install ok installed' ;;
+      config-files) echo 'Status: deinstall ok config-files' ;;
+      *) echo "Status: $state" ;;
+    esac
+    exit 0
+  fi
+done
 for package in $FAKE_INSTALLED; do
-  [ "$2" = "$package" ] && exit 0
+  if [ "$2" = "$package" ]; then
+    echo 'Status: install ok installed'
+    exit 0
+  fi
+done
+exit 1
+"""
+
+# Stan pakietu z bazy dpkg: `dpkg -s` potrafi zwrócić 0 dla pakietu, któremu został już
+# tylko plik konfiguracyjny, więc skrypt czyta `${db:Status-Status}` i przyjmuje wyłącznie
+# stan `installed`.
+DPKG_QUERY = """#!/bin/sh
+echo "dpkg-query $*" >> "$LOG"
+last=''
+for arg in "$@"; do last=$arg; done
+case "$last" in
+  systemd-timesyncd) [ -f "$STATE/timesyncd" ] && { echo 'installed'; exit 0; } ;;
+esac
+for spec in $FAKE_STATUS; do
+  name=${spec%%=*}
+  state=${spec#*=}
+  if [ "$name" = "$last" ]; then echo "$state"; exit 0; fi
+done
+for package in $FAKE_INSTALLED; do
+  if [ "$package" = "$last" ]; then echo 'installed'; exit 0; fi
 done
 exit 1
 """
@@ -109,7 +146,8 @@ class TimeSyncTests(unittest.TestCase):
         (self.state / 'sleeps').write_text('0\n')
         self.log = self.folder / 'calls.log'
         for name, body in (('timedatectl', TIMEDATECTL), ('systemctl', SYSTEMCTL),
-                           ('apt-get', APT_GET), ('dpkg', DPKG), ('sleep', SLEEP), ('date', DATE)):
+                           ('apt-get', APT_GET), ('dpkg', DPKG), ('dpkg-query', DPKG_QUERY),
+                           ('sleep', SLEEP), ('date', DATE)):
             path = self.bin / name
             path.write_text(body)
             path.chmod(0o755)
@@ -117,7 +155,7 @@ class TimeSyncTests(unittest.TestCase):
     def run_helper(self, *args, **overrides):
         env = {'PATH': str(self.bin), 'LOG': str(self.log), 'STATE': str(self.state),
                'FAKE_SETNTP': 'ok', 'FAKE_APT': 'ok', 'FAKE_APT_UPDATE': 'ok', 'FAKE_ACTIVE': '',
-               'FAKE_SYNC_AFTER': '1', 'FAKE_INSTALLED': ''}
+               'FAKE_SYNC_AFTER': '1', 'FAKE_INSTALLED': '', 'FAKE_STATUS': ''}
         env.update(overrides)
         result = subprocess.run([BASH, str(HELPER), *args], env=env,
                                 capture_output=True, text=True)
@@ -233,6 +271,41 @@ class TimeSyncTests(unittest.TestCase):
         self.assertIn('usługa nie działa', result.stderr)
         self.assertFalse(any(call.startswith('apt-get') for call in calls))
         self.assertFalse(any('set-ntp' in call for call in calls))
+
+    def test_package_left_in_config_files_state_is_not_treated_as_installed(self):
+        # `dpkg -s` zwraca 0 także dla pakietu w stanie „deinstall ok config-files”:
+        # taki pakiet nie ma już demona, więc skrypt nie może odmawiać instalacji
+        # systemd-timesyncd i zostawiać zegara bez pilnowania.
+        result, calls = self.run_helper(FAKE_STATUS='openntpd=config-files')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('systemd-timesyncd', result.stdout)
+        self.assertNotIn('usługa nie działa', result.stderr)
+        self.assertFalse(any(call.startswith('apt-get') for call in calls))
+
+    def test_config_files_state_is_detected_without_dpkg_query(self):
+        # Bez dpkg-query skrypt czyta stan z pola `Status:` i nie może się wywrócić.
+        (self.bin / 'dpkg-query').unlink()
+        result, calls = self.run_helper(FAKE_STATUS='openntpd=config-files')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('systemd-timesyncd', result.stdout)
+        self.assertNotIn('usługa nie działa', result.stderr)
+
+    def test_installed_package_is_detected_without_dpkg_query(self):
+        # Ten sam zapasowy mechanizm musi rozpoznać pakiet faktycznie zainstalowany.
+        (self.bin / 'dpkg-query').unlink()
+        result, calls = self.run_helper(FAKE_INSTALLED='chrony')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('chrony', result.stderr)
+        self.assertIn('usługa nie działa', result.stderr)
+
+    def test_openntpd_synchronisation_state_is_reported_as_unverified(self):
+        # Stan jednostki to jedyne potwierdzenie, jakie mamy: skrypt ma wprost powiedzieć,
+        # że synchronizacja jest niesprawdzona, i pokazać, jak ją sprawdzić.
+        result, calls = self.run_helper(FAKE_ACTIVE='openntpd')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('openntpd', result.stdout)
+        self.assertIn('NIEZWERYFIKOWANY', result.stderr)
+        self.assertIn('Sprawdź sam', result.stderr)
 
     def test_check_mode_accepts_a_running_openntpd(self):
         # Podgląd ma mówić to samo co tryb zapisu: działający openntpd to pilnowany zegar.

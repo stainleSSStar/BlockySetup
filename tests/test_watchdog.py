@@ -88,7 +88,7 @@ exit 0
 
 class WatchdogTests(unittest.TestCase):
     def run_watchdog(self, fixtures, runs=1, final=None, no_curl=False, state_blocked=False,
-                     **env_overrides):
+                     state_unwritable=False, **env_overrides):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             fakes = {'docker': DOCKER, 'logger': LOGGER, 'sleep': SLEEP, 'flock': FLOCK}
@@ -121,6 +121,13 @@ class WatchdogTests(unittest.TestCase):
                 blocker = folder / 'state-blocked'
                 blocker.write_text('to jest plik, nie katalog\n')
                 env['BLOCKYSETUP_WATCHDOG_STATE'] = str(blocker / 'state')
+            if state_unwritable:
+                # Katalog stanu istnieje, ale jest niezapisywalny: licznik nie może
+                # powstać (katalog o tej nazwie blokuje zapis także dla roota), więc
+                # watchdog nie może udawać, że pilnuje usług.
+                state.mkdir(exist_ok=True)
+                (state / 'blocky').mkdir(exist_ok=True)
+                state.chmod(0o500)
             env.update(env_overrides)
             apply(fixtures)
             result = None
@@ -136,7 +143,12 @@ class WatchdogTests(unittest.TestCase):
                 path_ = folder / name
                 return path_.read_text() if path_.exists() else ''
 
-            counters = ({path_.name: path_.read_text().strip() for path_ in state.glob('*')}
+            if state.exists():
+                # Katalog stanu mógł zostać zamknięty dla zapisu — sprzątanie musi mieć do
+                # niego prawo, więc przywracamy tryb zapisu.
+                state.chmod(0o700)
+            counters = ({path_.name: path_.read_text().strip() for path_ in state.glob('*')
+                         if path_.is_file()}
                         if state.exists() else {})
             return SimpleNamespace(result=result, actions=read('actions.log'), counters=counters,
                                    docker=read('docker.log'), curl=read('curl.log'))
@@ -317,6 +329,27 @@ class WatchdogTests(unittest.TestCase):
         # Ostrzeżenie nie może samo w sobie restartować kontenera.
         self.assertNotIn('restart blocky', run.actions)
         self.assertNotIn('restart blocky', run.docker)
+
+    def test_missing_healthcheck_warning_is_not_repeated_on_every_run(self):
+        # Timer chodzi co 5 minut: ostrzeżenie lecące przy każdym przebiegu zalewało
+        # journal. Teraz wpis powstaje raz na dobę.
+        fixtures = {'blocky': {'exists': 1, 'health': 'healthy', 'streak': 0,
+                               'running': 'true', 'healthcheck': 'no'}}
+        run = self.run_watchdog(fixtures, runs=3)
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertEqual(run.actions.count('HEALTHCHECK'), 1)
+        self.assertNotIn('restart blocky', run.actions)
+
+    def test_unwritable_state_directory_fails_loudly(self):
+        # Licznika, którego nie da się zapisać, nie wolno traktować jak zera: próg
+        # eskalacji przestałby działać, a watchdog udawałby, że pilnuje usług.
+        run = self.run_watchdog(
+            {'blocky': {'exists': 1, 'health': 'unhealthy', 'streak': 4, 'running': 'true'}},
+            state_unwritable=True)
+        self.assertEqual(run.result.returncode, 1)
+        self.assertIn('user.err', run.actions)
+        self.assertIn('licznika', run.actions)
+        self.assertNotIn('restart blocky', run.actions)
 
     def test_healthcheck_in_the_blocky_image_silences_the_warning(self):
         run = self.run_watchdog({'blocky': {'exists': 1, 'health': 'healthy', 'streak': 0,

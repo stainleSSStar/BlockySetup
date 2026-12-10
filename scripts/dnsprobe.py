@@ -3,8 +3,13 @@
 
 `blocky healthcheck` potwierdza jedynie, że lokalne zapytanie dostało odpowiedź — nie sprawdza
 kodu odpowiedzi ani tego, czy nazwa zewnętrzna w ogóle się rozwiązuje. Ten moduł wysyła jedno
-zapytanie A po UDP do adresu z ports.dns aktywnej konfiguracji (domyślnie 127.0.0.1:53) i wymaga RCODE=0 oraz co najmniej jednego rekordu w sekcji
+zapytanie A po UDP do adresu z ports.dns aktywnej konfiguracji (domyślnie 127.0.0.1:53) i wymaga
+RCODE=0, zgodnego z zapytaniem pytania oraz co najmniej jednego kompletnego rekordu w sekcji
 odpowiedzi. Używa go `update.py` (przed i po wymianie kontenera Blocky).
+
+Adres nasłuchu może być IPv4, IPv6 albo nazwą hosta: rodzinę adresów wybieramy z
+`socket.getaddrinfo`, a odpowiedź musi przyjść z tego samego adresu i portu, do którego
+wysłaliśmy zapytanie — inaczej odpowiedziałby inny serwer.
 
 Kontrola celowo nie sprawdza list blokujących: przy `blocking.loading.strategy: fast` listy
 dociągają się w tle, więc odpowiedź dla zablokowanej domeny zależy od chwili zapytania.
@@ -22,6 +27,8 @@ DEFAULT_PORT = 53
 DEFAULT_TIMEOUT = 5.0
 DEFAULT_CONFIG = '/opt/blocky/config.yml'
 RCODES = {0: 'NOERROR', 1: 'FORMERR', 2: 'SERVFAIL', 3: 'NXDOMAIN', 4: 'NOTIMP', 5: 'REFUSED'}
+# Adresy, do których host zawsze dociera sam do siebie.
+LOOPBACK = ('127.0.0.1', '::1')
 
 
 def build_query(name, ident=None, qtype=1, qclass=1):
@@ -39,16 +46,84 @@ def build_query(name, ident=None, qtype=1, qclass=1):
     return ident, header + labels + b'\x00' + struct.pack('!HH', qtype, qclass)
 
 
-def parse_response(data, ident):
-    """Zwraca (rcode, liczba rekordów odpowiedzi) albo rzuca ValueError dla obcej odpowiedzi."""
+def _read_name(data, offset):
+    """(nazwa z kropkami, offset za nazwą) albo ValueError dla urwanej nazwy."""
+    labels = []
+    while True:
+        if offset >= len(data):
+            raise ValueError('nazwa urwana')
+        length = data[offset]
+        offset += 1
+        if length == 0:
+            break
+        if length & 0xC0:
+            raise ValueError('nazwa używa kompresji')
+        if length > 63 or offset + length > len(data):
+            raise ValueError('etykieta urwana')
+        labels.append(data[offset:offset + length].decode('ascii', errors='replace'))
+        offset += length
+    return '.'.join(labels).lower(), offset
+
+
+def _skip_name(data, offset):
+    """Offset za nazwą właściciela rekordu (zwykłą albo spiętą wskaźnikiem)."""
+    if offset >= len(data):
+        raise ValueError('nazwa urwana')
+    if data[offset] & 0xC0:
+        # Wskaźnik kompresji zajmuje dwa bajty i nie trzeba go rozwijać.
+        if offset + 2 > len(data):
+            raise ValueError('wskaźnik urwany')
+        return offset + 2
+    _, offset = _read_name(data, offset)
+    return offset
+
+
+def parse_response(data, ident, name=None, qtype=1, qclass=1):
+    """Zwraca (rcode, liczba kompletnych rekordów odpowiedzi) albo rzuca ValueError dla obcej odpowiedzi.
+
+    Nagłówek z ANCOUNT>0 sam w sobie nie jest odpowiedzią: sprawdzamy, że pytanie w sekcji
+    pytania odpowiada naszemu zapytaniu oraz że w sekcji odpowiedzi leży kompletny rekord.
+    """
     if len(data) < 12:
         raise ValueError('odpowiedź krótsza niż nagłówek DNS')
-    reply_id, flags, _, ancount, _, _ = struct.unpack('!HHHHHH', data[:12])
+    reply_id, flags, qdcount, ancount, _, _ = struct.unpack('!HHHHHH', data[:12])
     if reply_id != ident:
         raise ValueError('odpowiedź ma inny identyfikator niż zapytanie')
     if not flags & 0x8000:
         raise ValueError('pakiet nie jest odpowiedzią (brak bitu QR)')
-    return flags & 0x000F, ancount
+    offset = 12
+    if qdcount:
+        try:
+            question, offset = _read_name(data, offset)
+        except ValueError as error:
+            raise ValueError(f'odpowiedź ma uszkodzoną sekcję pytania ({error})')
+        if len(data) < offset + 4:
+            raise ValueError('odpowiedź ma niepełną sekcję pytania')
+        found_type, found_class = struct.unpack('!HH', data[offset:offset + 4])
+        offset += 4
+        if name is not None and question != name.strip('.').lower():
+            raise ValueError(f'odpowiedź dotyczy innego pytania ({question})')
+        if found_type != qtype:
+            raise ValueError(f'odpowiedź ma inny typ zapytania ({found_type})')
+        if found_class != qclass:
+            raise ValueError(f'odpowiedź ma inną klasę zapytania ({found_class})')
+    answers = 0
+    for _ in range(ancount):
+        try:
+            offset = _skip_name(data, offset)
+        except ValueError as error:
+            break
+        if len(data) < offset + 10:
+            break
+        _, _, _, rdlength = struct.unpack('!HHIH', data[offset:offset + 10])
+        offset += 10
+        if len(data) < offset + rdlength:
+            break
+        offset += rdlength
+        answers += 1
+    if ancount and not answers:
+        raise ValueError('odpowiedź deklaruje rekordy, ale nie zawiera kompletnego rekordu odpowiedzi')
+    return flags & 0x000F, answers
 
 
 def listener_from_config(path=DEFAULT_CONFIG, key='dns', default=None):
@@ -58,6 +133,10 @@ def listener_from_config(path=DEFAULT_CONFIG, key='dns', default=None):
     Blocky może nasłuchiwać na adresie innym niż 127.0.0.1 (np. 192.168.1.5:53). Sondowanie na
     sztywno loopbacku dawałoby wtedy fałszywy alarm po każdej aktualizacji i wyłączało wykrywanie
     regresji DNS.
+
+    Adres może być IPv4, IPv6 w nawiasach (`[::1]:53`, `[fd00::5]:53`) albo nazwą hosta —
+    w każdym przypadku zwracamy adres w postaci surowej (bez nawiasów), a rodzinę adresów
+    ustalamy dopiero przy sondowaniu (`socket.getaddrinfo`).
     """
     fallback = (DEFAULT_SERVER, DEFAULT_PORT) if default is None else tuple(default)
     try:
@@ -83,13 +162,41 @@ def listener_from_config(path=DEFAULT_CONFIG, key='dns', default=None):
         if host in ('', '0.0.0.0', '127.0.0.1', 'localhost'):
             return fallback[0], port
     for host, port in candidates:
+        # IPv6: zwykły fallback to 127.0.0.1, a przy nasłuchu wyłącznie na IPv6 nie ma do czego
+        # się cofnąć — zwracamy wtedy adres pętli zwrotnej IPv6.
+        if host in ('::1', '::'):
+            return ('::1' if host == '::' else host), port
+    for host, port in candidates:
         if re.fullmatch(r'\d+\.\d+\.\d+\.\d+', host):
+            return host, port
+    for host, port in candidates:
+        # Adres IPv6 bez nawiasów albo nazwa hosta: rozstrzygnie je getaddrinfo.
+        if host:
             return host, port
     return fallback
 
 
+def endpoint_candidates(server, port):
+    """(rodzina adresów, adres) dla każdego wariantu nazwy albo adresu serwera."""
+    try:
+        infos = socket.getaddrinfo(server, port, type=socket.SOCK_DGRAM)
+    except socket.gaierror:
+        return []
+    candidates = []
+    for family, _, _, _, address in infos:
+        item = (family, address)
+        if item not in candidates:
+            candidates.append(item)
+    return candidates
+
+
+def same_endpoint(left, right):
+    """Czy dwa adresy socketów wskazują ten sam host i port."""
+    return tuple(left[:2]) == tuple(right[:2])
+
+
 def resolve(name=DEFAULT_NAME, server=None, port=None, timeout=DEFAULT_TIMEOUT):
-    """Zwraca (True, opis) tylko dla RCODE=0 z co najmniej jednym rekordem odpowiedzi."""
+    """Zwraca (True, opis) tylko dla RCODE=0 z co najmniej jednym kompletnym rekordem odpowiedzi."""
     if server is None or port is None:
         default_server, default_port = listener_from_config()
         server = default_server if server is None else server
@@ -98,24 +205,35 @@ def resolve(name=DEFAULT_NAME, server=None, port=None, timeout=DEFAULT_TIMEOUT):
         ident, query = build_query(name)
     except (UnicodeError, ValueError) as error:
         return False, f'nazwa {name!r} nie nadaje się na zapytanie DNS ({error})'
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.settimeout(timeout)
-            sock.sendto(query, (server, port))
-            data, _ = sock.recvfrom(4096)
-    except socket.timeout:
-        return False, f'brak odpowiedzi z {server}:{port} w ciągu {timeout:g} s'
-    except OSError as error:
-        return False, f'nie udało się wysłać zapytania do {server}:{port} ({error.strerror or error})'
-    try:
-        rcode, ancount = parse_response(data, ident)
-    except ValueError as error:
-        return False, str(error)
-    if rcode != 0:
-        return False, f'{RCODES.get(rcode, f"RCODE {rcode}")} dla {name}'
-    if ancount == 0:
-        return False, f'odpowiedź bez rekordów dla {name}'
-    return True, f'{name}: {ancount} rekord(ów) w odpowiedzi'
+    candidates = endpoint_candidates(server, port)
+    if not candidates:
+        return False, f'nie udało się rozwiązać adresu {server} (port {port})'
+    failure = None
+    for family, address in candidates:
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(timeout)
+                sock.sendto(query, address)
+                data, sender = sock.recvfrom(4096)
+        except socket.timeout:
+            failure = f'brak odpowiedzi z {server}:{port} w ciągu {timeout:g} s'
+            continue
+        except OSError as error:
+            failure = f'nie udało się wysłać zapytania do {server}:{port} ({error.strerror or error})'
+            continue
+        if not same_endpoint(sender, address):
+            return False, (f'odpowiedź przyszła od {sender[0]}:{sender[1]}, a nie od '
+                           f'{address[0]}:{address[1]}')
+        try:
+            rcode, answers = parse_response(data, ident, name)
+        except ValueError as error:
+            return False, str(error)
+        if rcode != 0:
+            return False, f'{RCODES.get(rcode, f"RCODE {rcode}")} dla {name}'
+        if answers == 0:
+            return False, f'odpowiedź bez rekordów dla {name}'
+        return True, f'{name}: {answers} rekord(ów) w odpowiedzi'
+    return False, failure
 
 
 def main(argv=None):

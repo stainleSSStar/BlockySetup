@@ -318,6 +318,29 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(path.read_text(), original)
             self.assertEqual(list(Path(tmp).glob("*.backup-*")), [])
 
+    def test_directory_is_closed_before_the_file_gets_its_mode(self):
+        # Plik z hasłem bazy (0644, bo UID 100 musi go czytać) nie może przez chwilę
+        # leżeć w katalogu przechodnim dla innych użytkowników: najpierw zamykamy
+        # katalog na 0700, dopiero potem nadajemy plikowi tryb.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("ports: {dns: 53, http: 4000}\n")
+            calls = []
+            original = configure.os.chmod
+
+            def record(target, mode):
+                calls.append((Path(target), mode))
+                original(target, mode)
+
+            with patch.object(configure.os, "chmod", record):
+                configure.configure(path, "abc123")
+            relevant = [call for call in calls if call[0] in (path, path.parent)]
+            self.assertEqual(len(relevant), 2)
+            self.assertEqual(relevant[0][0], path.parent)
+            self.assertEqual(relevant[0][1], configure.DIRECTORY_MODE)
+            self.assertEqual(relevant[1][0], path)
+            self.assertEqual(relevant[1][1], configure.CONFIG_MODE)
+
     def test_disable_pprof_rejects_a_scalar(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.yml"

@@ -11,13 +11,20 @@ dnsprobe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dnsprobe)
 
 
+# Kompletny rekord odpowiedzi: nazwa właściciela to wskaźnik do pytania, typ A, TTL i cztery
+# bajty adresu. Sam nagłówek z ANCOUNT>1 nie jest odpowiedzią — rekord musi być w całości.
+ANSWER = b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 60, 4) + b'\x5d\xb8\xd7\x22'
+
+
 class FakeResolver:
     """Serwer UDP na localhostu: odpowiada zgodnie z trybem albo milczy."""
 
-    def __init__(self, mode='ok'):
+    def __init__(self, mode='ok', family=socket.AF_INET):
         self.mode = mode
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(('127.0.0.1', 0))
+        self.family = family
+        self.host = '127.0.0.1' if family == socket.AF_INET else '::1'
+        self.sock = socket.socket(family, socket.SOCK_DGRAM)
+        self.sock.bind((self.host, 0))
         self.port = self.sock.getsockname()[1]
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
@@ -40,9 +47,24 @@ class FakeResolver:
                 'query': (0x0100, 0),
                 'servfail': (0x8182, 0),
                 'empty': (0x8180, 0),
+                'no-answer': (0x8180, 1),
+                'foreign-question': (0x8180, 1),
             }.get(self.mode, (0x8180, 1))
             header = struct.pack('!HHHHHH', ident, flags, 1, ancount, 0, 0)
-            self.sock.sendto(header + data[12:], addr)
+            question = data[12:]
+            if self.mode == 'foreign-question':
+                question = b'\x03www\x07example\x03com\x00' + struct.pack('!HH', 1, 1)
+            packet = header + question
+            if self.mode != 'no-answer':
+                packet += ANSWER
+            if self.mode == 'foreign-sender':
+                # Odpowiedź z innego gniazda (inny port): to nie jest serwer, do którego
+                # wysłaliśmy zapytanie.
+                with socket.socket(self.family, socket.SOCK_DGRAM) as other:
+                    other.bind((self.host, 0))
+                    other.sendto(packet, addr)
+                continue
+            self.sock.sendto(packet, addr)
 
     def close(self):
         self.sock.close()
@@ -53,6 +75,16 @@ class DnsProbeTests(unittest.TestCase):
         server = FakeResolver(mode)
         self.addCleanup(server.close)
         return dnsprobe.resolve(server='127.0.0.1', port=server.port, timeout=1.0, **kwargs)
+
+    def resolve_ipv6(self, mode='ok'):
+        try:
+            probe = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        except OSError:
+            self.skipTest('Brak IPv6 w tym środowisku')
+        probe.close()
+        server = FakeResolver(mode, socket.AF_INET6)
+        self.addCleanup(server.close)
+        return dnsprobe.resolve(server='::1', port=server.port, timeout=1.0)
 
     def test_query_layout(self):
         ident, packet = dnsprobe.build_query('example.com', ident=0x1234)
@@ -85,6 +117,33 @@ class DnsProbeTests(unittest.TestCase):
         ok, detail = self.resolve('wrong-id')
         self.assertFalse(ok)
         self.assertIn('identyfikator', detail)
+
+    def test_answer_without_a_complete_record_is_rejected(self):
+        # Nagłówek z ANCOUNT>0 sam w sobie nie jest odpowiedzią: bez kompletnego rekordu
+        # w sekcji odpowiedzi nie ma czego liczyć.
+        ok, detail = self.resolve('no-answer')
+        self.assertFalse(ok)
+        self.assertIn('kompletnego rekordu', detail)
+
+    def test_response_for_another_question_is_rejected(self):
+        # Odpowiedź na inne pytanie (inna nazwa) nie potwierdza, że Blocky rozwiązał
+        # naszą nazwę.
+        ok, detail = self.resolve('foreign-question')
+        self.assertFalse(ok)
+        self.assertIn('innego pytania', detail)
+
+    def test_response_from_another_server_is_rejected(self):
+        # Odpowiedź musi przyjść z adresu i portu, do którego wysłaliśmy zapytanie.
+        ok, detail = self.resolve('foreign-sender')
+        self.assertFalse(ok)
+        self.assertIn('nie od', detail)
+
+    def test_ipv6_listener_is_probed_over_ipv6(self):
+        # Gniazdo zawsze AF_INET oznaczałoby, że konfiguracja z samym IPv6 zgłasza
+        # „DNS nie działa" mimo działającego Blocky.
+        ok, detail = self.resolve_ipv6()
+        self.assertTrue(ok, detail)
+        self.assertIn('example.com', detail)
 
     def test_packet_without_the_response_bit_is_rejected(self):
         ok, detail = self.resolve('query')
@@ -135,6 +194,24 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(
             dnsprobe.listener_from_config(missing, key='http', default=('127.0.0.1', 4000)),
             ('127.0.0.1', 4000))
+
+    def test_ipv6_loopback_is_recognised(self):
+        path = self.config('ports:\n  dns: "[::1]:53"\n')
+        self.assertEqual(dnsprobe.listener_from_config(path), ('::1', 53))
+
+    def test_ipv6_address_is_recognised(self):
+        path = self.config('ports:\n  dns: "[fd00::5]:53"\n')
+        self.assertEqual(dnsprobe.listener_from_config(path), ('fd00::5', 53))
+
+    def test_host_name_is_recognised(self):
+        path = self.config('ports:\n  dns: blocky.lan:53\n')
+        self.assertEqual(dnsprobe.listener_from_config(path), ('blocky.lan', 53))
+
+    def test_ipv6_listener_keeps_its_own_port(self):
+        path = self.config('ports:\n  http: "[::1]:4000"\n')
+        self.assertEqual(
+            dnsprobe.listener_from_config(path, key='http', default=('127.0.0.1', 4000)),
+            ('::1', 4000))
 
 
 if __name__ == '__main__':

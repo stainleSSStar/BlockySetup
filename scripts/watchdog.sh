@@ -62,11 +62,33 @@ counter_get() {
 }
 
 counter_set() {
-    printf '%s\n' "$2" > "$state_dir/$1" || true
+    # Licznika, którego nie da się zapisać, nie wolno traktować jak zera: próg eskalacji
+    # przestałby działać, a watchdog udawałby, że pilnuje usług. Błąd zapisu kończy więc
+    # pracę jawnym błędem, a log w journalu mówi dlaczego.
+    if ! printf '%s\n' "$2" > "$state_dir/$1"; then
+        logger -p user.err -t blockysetup-watchdog "Nie mogę zapisać licznika $1 w $state_dir — watchdog nie może pilnować usług." || true
+        exit 1
+    fi
 }
 
 counter_clear() {
-    rm -f "$state_dir/$1" || true
+    if ! rm -f "$state_dir/$1"; then
+        logger -p user.err -t blockysetup-watchdog "Nie mogę usunąć licznika $1 w $state_dir — watchdog nie może pilnować usług." || true
+        exit 1
+    fi
+}
+
+# Ostrzeżenia powtarzane przy każdym przebiegu (timer co 5 minut) zalewały journal. Znakujemy
+# je w katalogu stanu: wpis powstaje raz na dobę, a po restarcie hosta (katalog /run jest
+# ulotny) ostrzeżenie wraca — nikt wtedy nie zeruje świeżego stanu.
+warn_once() {
+    local marker=$1 message=$2 today
+    today=$(date -u +%Y-%m-%d)
+    if [[ -f $marker ]] && [[ $(cat "$marker" 2>/dev/null || true) == "$today" ]]; then
+        return 0
+    fi
+    logger -p user.err -t blockysetup-watchdog "$message" || true
+    printf '%s\n' "$today" > "$marker" 2>/dev/null || true
 }
 
 # 0: usługa odpowiada, 1: nie odpowiada, 2: brak sondy dla tej usługi.
@@ -102,10 +124,14 @@ for name in blocky-db blocky blocky-prometheus blocky-grafana; do
     if [[ $name == blocky ]]; then
         # Blocky nie ma sondy hosta (wpada w "*) return 2"), więc jedynym wyzwalaczem
         # restartu jest HEALTHCHECK obrazu. Bez niego zawieszony kontener zostanie
-        # niezauważony — ostrzegamy raz na przebieg.
+        # niezauważony — ostrzegamy raz na dobę, żeby journal nie zalewał się wpisami.
         healthcheck=$(docker inspect --format '{{if .Config.Healthcheck}}yes{{else}}no{{end}}' "$name" 2>/dev/null) || healthcheck=''
         if [[ $healthcheck == no ]]; then
-            logger -p user.err -t blockysetup-watchdog "blocky: obraz nie ma HEALTHCHECK — watchdog nie zrestartuje zawieszonego kontenera." || true
+            warn_once "$state_dir/blocky.no-healthcheck" \
+                "blocky: obraz nie ma HEALTHCHECK — watchdog nie zrestartuje zawieszonego kontenera."
+        else
+            # Znak zniknie, gdy obraz znów ma HEALTHCHECK: regresja ma być zgłoszona od nowa.
+            rm -f "$state_dir/blocky.no-healthcheck" 2>/dev/null || true
         fi
     fi
     health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$name" 2>/dev/null) || continue

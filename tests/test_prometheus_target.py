@@ -24,6 +24,28 @@ scrape_configs:
       - targets: ['127.0.0.1:9090']
 """
 
+# Poprawna lista blokowa: `- targets:` bez wartości, elementy w kolejnych wierszach.
+BLOCK_TEMPLATE = """scrape_configs:
+  - job_name: blocky
+    static_configs:
+      - targets:
+        - '127.0.0.1:4000'
+        - '10.0.0.7:4000'
+  - job_name: prometheus
+    static_configs:
+      - targets: ['127.0.0.1:9090']
+"""
+
+# Lista inline z dwoma celami — drugiego nie wolno zgubić przy renderowaniu.
+MULTI_TEMPLATE = """scrape_configs:
+  - job_name: blocky
+    static_configs:
+      - targets: ['127.0.0.1:4000', '10.0.0.7:4000']
+  - job_name: prometheus
+    static_configs:
+      - targets: ['127.0.0.1:9090']
+"""
+
 
 class RenderTests(unittest.TestCase):
     def test_only_the_blocky_target_changes(self):
@@ -54,6 +76,25 @@ class RenderTests(unittest.TestCase):
             '10.0.0.7:4000')
         self.assertIsNone(prometheus_target.blocky_target('scrape_configs: []\n'))
 
+    def test_block_style_target_list_is_read(self):
+        # Poprawna lista blokowa nie jest „brakiem celu": elementy leżą w kolejnych wierszach.
+        self.assertEqual(prometheus_target.blocky_target(BLOCK_TEMPLATE), '127.0.0.1:4000')
+        self.assertEqual(prometheus_target.blocky_targets(BLOCK_TEMPLATE),
+                         ['127.0.0.1:4000', '10.0.0.7:4000'])
+
+    def test_block_style_list_is_rendered_in_place(self):
+        rendered = prometheus_target.render(BLOCK_TEMPLATE, '192.168.1.5:4000')
+        self.assertIn("- '192.168.1.5:4000'", rendered)
+        self.assertNotIn('127.0.0.1:4000', rendered)
+        self.assertIn("- targets: ['127.0.0.1:9090']", rendered)
+
+    def test_additional_targets_are_not_dropped(self):
+        rendered = prometheus_target.render(MULTI_TEMPLATE, '192.168.1.5:4000')
+        self.assertIn("- targets: ['192.168.1.5:4000', '10.0.0.7:4000']", rendered)
+        self.assertEqual(prometheus_target.blocky_target(rendered), '192.168.1.5:4000')
+        self.assertEqual(prometheus_target.blocky_targets(rendered),
+                         ['192.168.1.5:4000', '10.0.0.7:4000'])
+
 
 class EndpointTests(unittest.TestCase):
     def config(self, text):
@@ -79,6 +120,19 @@ class EndpointTests(unittest.TestCase):
     def test_missing_configuration_falls_back_to_the_default(self):
         self.assertEqual(prometheus_target.endpoint_from_config(Path('/nie-ma-mnie.yml')),
                          '127.0.0.1:4000')
+
+    def test_ipv6_listener_is_bracketed(self):
+        # Prometeus nie przyjmuje `::1:4000` — adres IPv6 musi być w nawiasach.
+        path = self.config('ports:\n  http: "[::1]:4000"\n')
+        self.assertEqual(prometheus_target.endpoint_from_config(path), '[::1]:4000')
+
+    def test_ipv6_address_is_bracketed(self):
+        path = self.config('ports:\n  http: "[fd00::5]:4000"\n')
+        self.assertEqual(prometheus_target.endpoint_from_config(path), '[fd00::5]:4000')
+
+    def test_ipv4_listener_is_not_bracketed(self):
+        path = self.config('ports:\n  http: 192.168.1.5:4000\n')
+        self.assertEqual(prometheus_target.endpoint_from_config(path), '192.168.1.5:4000')
 
 
 class CommandTests(unittest.TestCase):
