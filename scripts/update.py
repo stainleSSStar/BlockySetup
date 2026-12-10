@@ -34,15 +34,20 @@ DEFAULT_MIN_FREE_GB = 2
 TOUCHED_SERVICES = False
 
 
-def check_clock(read_only):
+def check_clock(read_only, ensure_deps=False):
     """Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany.
 
     Przed zmianami zegar musi być zsynchronizowany, więc błąd przerywa pracę. Tryby tylko do
     odczytu (`--check`, podgląd planu) nie mogą zmieniać hosta: `time-sync.sh --check` jedynie
-    raportuje stan, a brak synchronizacji zostaje ostrzeżeniem.
+    raportuje stan, a brak synchronizacji zostaje ostrzeżeniem. `ensure_deps` (tylko w trybie
+    zapisu) prosi o doinstalowanie pakietów zegara: dbus i systemd-timesyncd.
     """
+    if read_only and ensure_deps:
+        raise ValueError('Tryb tylko do odczytu nie może instalować zależności zegara')
     command = ['bash', str(Path(__file__).resolve().parent / 'time-sync.sh')]
     if not read_only:
+        if ensure_deps:
+            command.append('--ensure-deps')
         subprocess.run(command, check=True)
         return
     if subprocess.run(command + ['--check']).returncode != 0:
@@ -425,8 +430,10 @@ def main():
     if os.geteuid() != 0:
         raise ValueError('Uruchom jako root')
     # Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany; kontrola przed pierwszym
-    # wywołaniem dockera. Tryb --check niczego nie zmienia, więc zegar tylko raportuje.
-    check_clock(read_only=args.check)
+    # wywołaniem dockera. Tryb --check niczego nie zmienia, więc zegar tylko raportuje; tryb
+    # zapisu doinstalowuje też pakiety zegara (dbus, systemd-timesyncd), których minimalna
+    # instalacja Debiana nie ma.
+    check_clock(read_only=args.check, ensure_deps=not args.check)
     if os.environ.get('DOCKER_HOST') or os.environ.get('DOCKER_CONTEXT'):
         raise ValueError('Aktualizator obsługuje tylko lokalny Docker')
     context = docker('context', 'show', capture_output=True, text=True).stdout.strip()

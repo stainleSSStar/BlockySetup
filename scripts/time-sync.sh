@@ -10,12 +10,13 @@
 set -euo pipefail
 
 usage() {
-    echo 'Użycie: bash scripts/time-sync.sh [--wait SEKUND] [--check]' >&2
+    echo 'Użycie: bash scripts/time-sync.sh [--wait SEKUND] [--check | --ensure-deps]' >&2
 }
 
 wait_seconds=60
 wait_given=false
 read_only=false
+ensure_deps=false
 while [[ $# -gt 0 ]]; do
     case $1 in
         --wait)
@@ -29,12 +30,21 @@ while [[ $# -gt 0 ]]; do
             read_only=true
             shift
             ;;
+        --ensure-deps)
+            ensure_deps=true
+            shift
+            ;;
         *) usage; exit 2 ;;
     esac
 done
 [[ $wait_seconds =~ ^[0-9]+$ ]] || { usage; exit 2; }
 if $read_only && $wait_given; then
     echo 'Tryb --check tylko raportuje stan: nie łącz go z --wait.' >&2
+    usage
+    exit 2
+fi
+if $read_only && $ensure_deps; then
+    echo 'Tryb --check tylko raportuje stan: nie łącz go z --ensure-deps (instalacja pakietów).' >&2
     usage
     exit 2
 fi
@@ -76,8 +86,73 @@ report() {
     echo "Zegar hosta zsynchronizowany ($(date -u '+%Y-%m-%d %H:%M:%S UTC'), usługa: $1)."
 }
 
+# Instalacja pakietów zegara: `apt-get update` wykonujemy raz na cały przebieg, bo na świeżym
+# systemie puste listy kończą się „Unable to locate package”.
+apt_updated=false
+
+apt_refresh() {
+    if $apt_updated; then
+        return 0
+    fi
+    apt_updated=true
+    apt-get update || echo 'apt-get update nie powiodło się (błędny zegar albo brak sieci) — próbuję instalację mimo to.' >&2
+}
+
+apt_install() {
+    local package=$1
+    apt_refresh
+    if ! apt-get install -y --no-install-recommends "$package"; then
+        echo "Nie udało się zainstalować pakietu $package (brak uprawnień roota, brak sieci, przestarzałe listy pakietów albo błędny zegar, przy którym APT odmawia)." >&2
+        return 1
+    fi
+}
+
+# Zegar hosta zależy od dwóch pakietów, których minimalna instalacja Debiana nie ma: dbus
+# (bez szyny systemowej timedatectl nie rozmawia z systemd-timedated) oraz systemd-timesyncd
+# (bez niego `timedatectl set-ntp true` się nie powiedzie). `--ensure-deps` doinstalowuje je
+# i włącza pilnowanie zegara także wtedy, gdy zegar jest już zsynchronizowany, ale nic go nie
+# pilnuje — inaczej po restarcie albo zaniku prądu znów się rozjedzie.
+ensured_daemon=''
+
+ensure_dependencies() {
+    if ! systemctl is-active --quiet dbus.service 2>/dev/null; then
+        if ! systemctl start dbus.service 2>/dev/null; then
+            echo 'Szyna D-Bus nie działa: instaluję pakiet dbus.' >&2
+            apt_install dbus || {
+                echo 'Bez szyny D-Bus timedatectl nie zadziała — zainstaluj pakiet dbus ręcznie i uruchom skrypt ponownie.' >&2
+                exit 1
+            }
+            systemctl start dbus.service || {
+                echo 'Pakiet dbus zainstalowany, ale dbus.service nie wstał.' >&2
+                exit 1
+            }
+        fi
+    fi
+    # Działającego chrony/ntpd/ntpsec nie dotykamy: dwa demony NTP naraz to przepychanka o zegar.
+    if [[ -n $(active_daemon || true) ]]; then
+        return 0
+    fi
+    if ! dpkg -s systemd-timesyncd >/dev/null 2>&1; then
+        echo 'Brak pakietu systemd-timesyncd: instaluję.' >&2
+        apt_install systemd-timesyncd || {
+            echo 'Nie udało się zainstalować systemd-timesyncd — zegar nie będzie pilnowany po restarcie.' >&2
+            exit 1
+        }
+    fi
+    # `timedatectl set-ntp true` uruchamia usługę i utrwala ją na kolejne starty systemu.
+    if ! timedatectl set-ntp true; then
+        echo 'timedatectl set-ntp true nie powiodło się mimo zainstalowanego systemd-timesyncd.' >&2
+        exit 1
+    fi
+    ensured_daemon=systemd-timesyncd
+}
+
+if $ensure_deps; then
+    ensure_dependencies
+fi
+
 if synced; then
-    report "$(active_daemon || echo 'nieznana')"
+    report "$(active_daemon || echo "${ensured_daemon:-nieznana}")"
     exit 0
 fi
 
@@ -89,18 +164,19 @@ if $read_only; then
 fi
 
 daemon=$(active_daemon || true)
+if [[ -z $daemon && -n $ensured_daemon ]]; then
+    # `--ensure-deps` już włączył NTP; powtórne `set-ntp` byłoby bezcelowe.
+    daemon=$ensured_daemon
+fi
 if [[ -z $daemon ]]; then
     # Żadna usługa NTP nie działa: włączamy systemd-timesyncd (domyślna na Raspberry Pi OS
     # i DietPi). Działający chrony/ntpd/ntpsec jest wykrywany wyżej i zostaje bez zmian.
     if ! timedatectl set-ntp true; then
         echo 'timedatectl set-ntp true nie powiodło się — instaluję systemd-timesyncd.' >&2
-        # Bez świeżych list APT świeży system kończy się „Unable to locate package”.
-        apt-get update || echo 'apt-get update nie powiodło się (błędny zegar albo brak sieci) — próbuję instalację mimo to.' >&2
-        if ! apt-get install -y --no-install-recommends systemd-timesyncd; then
-            echo 'Nie udało się zainstalować systemd-timesyncd (brak sieci, przestarzałe listy pakietów albo błędny zegar, przy którym APT odmawia).' >&2
+        apt_install systemd-timesyncd || {
             echo 'Zsynchronizuj zegar ręcznie i uruchom skrypt ponownie.' >&2
             exit 1
-        fi
+        }
         if ! timedatectl set-ntp true; then
             echo 'systemd-timesyncd zainstalowany, ale timedatectl set-ntp true nadal się nie powiodło.' >&2
             exit 1

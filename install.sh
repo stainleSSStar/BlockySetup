@@ -49,7 +49,9 @@ flock -n 9 || { echo 'Inna aktualizacja BlockySetup już działa.' >&2; exit 1; 
 
 # Zły zegar hosta psuje DoH (walidacja TLS), pobieranie list i wykresy Grafany. Kontrola
 # przed pierwszą zmianą: instalator przerywa, gdy zegara nie da się zsynchronizować.
-bash "$repo/scripts/time-sync.sh"
+# `--ensure-deps` doinstalowuje pakiety, bez których timedatectl w ogóle nie działa (dbus)
+# i nikt nie pilnuje zegara po restarcie (systemd-timesyncd).
+bash "$repo/scripts/time-sync.sh" --ensure-deps
 base=/opt/blocky
 monitoring=$base/monitoring
 blocky_version=v0.38.0

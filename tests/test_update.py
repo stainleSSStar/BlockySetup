@@ -303,6 +303,22 @@ class UpdateTests(unittest.TestCase):
         self.assertIn('Ostrzeżenie', stderr.getvalue())
         self.assertIn('nie jest zsynchronizowany', stderr.getvalue())
 
+    def test_clock_check_installs_dependencies_only_when_asked(self):
+        commands = []
+
+        def fake_run(command, **kwargs):
+            commands.append((command, kwargs.get('check')))
+            return types.SimpleNamespace(returncode=0)
+
+        with patch.object(u.subprocess, 'run', side_effect=fake_run):
+            u.check_clock(read_only=False, ensure_deps=True)
+        self.assertTrue(commands[0][0][-2].endswith('time-sync.sh'))
+        self.assertEqual(commands[0][0][-1], '--ensure-deps')
+
+        # Tryb tylko do odczytu nie może instalować pakietów.
+        with self.assertRaises(ValueError):
+            u.check_clock(read_only=True, ensure_deps=True)
+
     def test_failure_message_admits_that_services_were_stopped(self):
         with patch.object(u, 'TOUCHED_SERVICES', False), \
                 patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
@@ -353,7 +369,7 @@ class UpdateTests(unittest.TestCase):
                 patch.object(u.fcntl, 'flock'), \
                 patch.object(u.sys, 'argv', ['update.py', '--check']):
             u.main()
-        clock.assert_called_once_with(read_only=True)
+        clock.assert_called_once_with(read_only=True, ensure_deps=False)
         self.assertFalse(any(call[0] in ('pull', 'stop', 'rename', 'start', 'run', 'cp')
                              for call in calls))
 

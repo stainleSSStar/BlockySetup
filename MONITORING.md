@@ -114,6 +114,10 @@ zostają w przeszłości, więc w panelach mogą być przerwy za tamten okres. Z
 zmianą sprawdzają `install.sh`, `migrate.sh --apply`, `update.sh` i `restore.sh`; tryby tylko do
 odczytu (`migrate.sh` bez `--apply`, `update.sh --check`) jedynie raportują jego stan, a
 `update-docker-engine.sh` kontroli nie wykonuje (opis: „Synchronizacja czasu” w README).
+Wszystkie tryby zapisu (`install.sh`, `migrate.sh --apply`, `update.sh` bez `--check`,
+`restore.sh`) doinstalowują też pakiety `dbus` i `systemd-timesyncd`, gdy na hoście ich
+brakuje, i włączają NTP na stałe — chyba że zegar pilnuje już inny demon (`chrony`, `ntp`,
+`ntpsec`), którego nie ruszają.
 
 ## Błędy w starszej instrukcji
 

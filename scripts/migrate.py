@@ -320,7 +320,9 @@ def main():
     args = parser.parse_args()
     # Tryb podglądu niczego nie zmienia, więc zegar tylko raportujemy; przed --apply musi być
     # zsynchronizowany, bo błędny czas psuje DoH, pobieranie list i wykresy Grafany.
-    load('update').check_clock(read_only=not args.apply)
+    # `--apply` doinstalowuje też pakiety zegara (dbus, systemd-timesyncd), których minimalna
+    # instalacja Debiana nie ma — bez nich kontrola zegara nie ma jak zadziałać.
+    load('update').check_clock(read_only=not args.apply, ensure_deps=args.apply)
     if not (BASE / 'config.yml').exists():
         raise ValueError('Brak /opt/blocky/config.yml — to nie jest instalacja BlockySetup')
     state = detect()

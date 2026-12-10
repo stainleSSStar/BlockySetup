@@ -482,6 +482,16 @@ także na serwerze z niezsynchronizowanym zegarem — dostaje ostrzeżenie, nie 
 `update-docker-engine.sh` kontroli zegara **nie wykonuje** (aktualizuje pakiety APT i demona
 Dockera); przy podejrzeniu błędnego czasu sprawdź najpierw `timedatectl status`.
 
+`install.sh`, `migrate.sh --apply`, `update.sh` (bez `--check`) i `restore.sh` wołają skrypt
+z `--ensure-deps`: przed kontrolą zegara doinstalowują pakiety, bez których `timedatectl` na
+minimalnej instalacji Debiana w ogóle nie działa — `dbus` (szyna systemowa; skrypt uruchamia
+też `dbus.service`) oraz `systemd-timesyncd` (tylko wtedy, gdy nie działa już `chrony`, `ntp`
+ani `ntpsec`) — a potem włączają NTP przez `timedatectl set-ntp true`, co zostaje na kolejne
+starty systemu. Dzięki temu zegar jest pilnowany także wtedy, gdy w chwili uruchomienia był
+poprawny, ale nic go nie synchronizowało; inaczej po restarcie albo zaniku prądu znów by się
+rozjechał. Tryby tylko do odczytu (`migrate.sh` bez `--apply`, `update.sh --check`) oraz
+`BLOCKYSETUP_SKIP_TIME_CHECK=1` niczego nie instalują.
+
 Skrypt nigdy nie przestawia zegara ręcznie. Na DietPi `systemd-timesyncd` bywa skonfigurowany
 w trybie jednorazowym (boot + codziennie przez cron `dietpi-config`). `timedatectl set-ntp true`
 włącza i uruchamia usługę, ale **nie zmienia trybu w `/boot/dietpi.txt`** — jeśli cron DietPi

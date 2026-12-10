@@ -316,7 +316,8 @@ class MigrateTests(unittest.TestCase):
     def run_main(self, argv, lock=None, containers=None):
         recorded = []
         stub_update = types.SimpleNamespace(
-            check_clock=lambda read_only: recorded.append(('clock', read_only)),
+            check_clock=lambda read_only, ensure_deps=False: recorded.append(
+                ('clock', read_only, ensure_deps)),
             ready=lambda name: recorded.append(('ready', name)))
         stub_retention = types.SimpleNamespace(
             acquire_lock=lambda: (recorded.append(('lock', 'acquired')) or lock))
@@ -342,7 +343,7 @@ class MigrateTests(unittest.TestCase):
         result, recorded = self.run_main(('migrate.py',))
         self.assertEqual(result, 0)
         # Tryb podglądu nie może włączać usług NTP ani instalować pakietów.
-        self.assertEqual(recorded, [('clock', True)])
+        self.assertEqual(recorded, [('clock', True, False)])
 
     def test_apply_checks_the_clock_before_changes_and_holds_the_lock(self):
         (self.base / 'config.yml').write_text(
@@ -352,7 +353,8 @@ class MigrateTests(unittest.TestCase):
         lock = types.SimpleNamespace(close=lambda: None)
         result, recorded = self.run_main(('migrate.py', '--apply'), lock=lock)
         self.assertEqual(result, 0)
-        self.assertEqual(recorded[0], ('clock', False))
+        # `--apply` doinstalowuje pakiety zegara (dbus, systemd-timesyncd) przed pierwszą zmianą.
+        self.assertEqual(recorded[0], ('clock', False, True))
         self.assertIn(('lock', 'acquired'), recorded)
 
     def test_apply_refuses_when_another_update_holds_the_lock(self):

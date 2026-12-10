@@ -35,6 +35,10 @@ case "$1" in
       [ "$3" = "$unit" ] && exit 0
     done
     exit 3 ;;
+  start)
+    # dbus.service pojawia się dopiero po instalacji pakietu dbus.
+    [ -f "$STATE/dbus" ] || { echo 'Failed to start dbus.service: Unit dbus.service not found.' >&2; exit 5; }
+    exit 0 ;;
 esac
 exit 0
 """
@@ -45,8 +49,23 @@ if [ "$FAKE_APT" != ok ]; then
   echo 'E: Unable to fetch packages' >&2
   exit 100
 fi
+for arg in "$@"; do
+  case "$arg" in
+    dbus) : > "$STATE/dbus" ;;
+    systemd-timesyncd) : > "$STATE/timesyncd" ;;
+  esac
+done
 : > "$STATE/installed"
 exit 0
+"""
+
+DPKG = """#!/bin/sh
+echo "dpkg $*" >> "$LOG"
+case "$2" in
+  dbus) [ -f "$STATE/dbus" ] && exit 0 || exit 1 ;;
+  systemd-timesyncd) [ -f "$STATE/timesyncd" ] && exit 0 || exit 1 ;;
+esac
+exit 1
 """
 
 SLEEP = """#!/bin/sh
@@ -81,7 +100,7 @@ class TimeSyncTests(unittest.TestCase):
         (self.state / 'sleeps').write_text('0\n')
         self.log = self.folder / 'calls.log'
         for name, body in (('timedatectl', TIMEDATECTL), ('systemctl', SYSTEMCTL),
-                           ('apt-get', APT_GET), ('sleep', SLEEP), ('date', DATE)):
+                           ('apt-get', APT_GET), ('dpkg', DPKG), ('sleep', SLEEP), ('date', DATE)):
             path = self.bin / name
             path.write_text(body)
             path.chmod(0o755)
@@ -217,15 +236,89 @@ class TimeSyncTests(unittest.TestCase):
 
     def test_update_checks_time_before_the_first_docker_call(self):
         source = (ROOT / 'scripts' / 'update.py').read_text()
-        self.assertIn('check_clock(read_only=args.check)', source)
-        self.assertLess(source.index('check_clock(read_only=args.check)'),
+        self.assertIn('check_clock(read_only=args.check, ensure_deps=not args.check)', source)
+        self.assertLess(source.index('check_clock(read_only=args.check, ensure_deps=not args.check)'),
                         source.index("context = docker('context'"))
 
     def test_migrate_checks_time_before_reading_state(self):
         source = (ROOT / 'scripts' / 'migrate.py').read_text()
-        self.assertIn('check_clock(read_only=not args.apply)', source)
-        self.assertLess(source.index('check_clock(read_only=not args.apply)'),
+        self.assertIn('check_clock(read_only=not args.apply, ensure_deps=args.apply)', source)
+        self.assertLess(source.index('check_clock(read_only=not args.apply, ensure_deps=args.apply)'),
                         source.index('state = detect()'))
+
+    def test_install_ensures_clock_dependencies(self):
+        script = (ROOT / 'install.sh').read_text()
+        self.assertIn('time-sync.sh" --ensure-deps', script)
+
+    def test_restore_ensures_clock_dependencies(self):
+        # restore.sh nie ma trybu tylko do odczytu: każde uruchomienie zmienia stan hosta.
+        script = (ROOT / 'restore.sh').read_text()
+        self.assertIn('time-sync.sh" --ensure-deps', script)
+
+    def test_ensure_deps_installs_dbus_and_starts_the_bus(self):
+        # Minimalna instalacja Debiana nie ma pakietu dbus: bez szyny systemowej timedatectl
+        # nie odczyta stanu zegara, więc instalator i migracja muszą go doinstalować same.
+        result, calls = self.run_helper('--ensure-deps')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('apt-get install -y --no-install-recommends dbus', calls)
+        self.assertEqual(len([call for call in calls if call.startswith('systemctl start dbus.service')]), 2)
+
+    def test_ensure_deps_leaves_a_running_bus_alone(self):
+        result, calls = self.run_helper('--ensure-deps', FAKE_ACTIVE='dbus.service')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any(call.startswith('systemctl start dbus.service') for call in calls))
+        self.assertFalse(any(call.startswith('apt-get') and 'dbus' in call for call in calls))
+
+    def test_ensure_deps_does_not_touch_a_running_ntp_daemon(self):
+        # Działającego chrony nie wolno zastąpić systemd-timesyncd: dwa demony NTP naraz
+        # to przepychanka o zegar.
+        result, calls = self.run_helper('--ensure-deps', FAKE_ACTIVE='dbus.service chrony',
+                                        FAKE_SYNC_AFTER='2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any(call.startswith('apt-get') for call in calls))
+        self.assertFalse(any('set-ntp' in call for call in calls))
+        self.assertIn('chrony', result.stdout)
+
+    def test_ensure_deps_guards_a_synchronised_but_unwatched_clock(self):
+        # Zegar poprawny, ale nic go nie pilnuje: bez --ensure-deps skrypt kończy bez zmian,
+        # a po restarcie zegar znów może się rozjechać.
+        (self.state / 'sync').write_text('yes\n')
+        result, calls = self.run_helper('--ensure-deps')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('apt-get install -y --no-install-recommends systemd-timesyncd', calls)
+        self.assertIn('timedatectl set-ntp true', calls)
+        self.assertIn('systemd-timesyncd', result.stdout)
+
+    def test_ensure_deps_does_not_reinstall_timesyncd(self):
+        (self.state / 'timesyncd').write_text('')
+        result, calls = self.run_helper('--ensure-deps', FAKE_ACTIVE='dbus.service')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any(call.startswith('apt-get') and 'systemd-timesyncd' in call
+                             for call in calls))
+        self.assertIn('timedatectl set-ntp true', calls)
+
+    def test_ensure_deps_refreshes_apt_lists_once(self):
+        result, calls = self.run_helper('--ensure-deps')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([call for call in calls if call == 'apt-get update']), 1)
+
+    def test_ensure_deps_aborts_when_dbus_cannot_be_installed(self):
+        result, calls = self.run_helper('--ensure-deps', FAKE_APT='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('dbus', result.stderr)
+        self.assertFalse(any('set-ntp' in call for call in calls))
+
+    def test_check_mode_cannot_be_combined_with_ensure_deps(self):
+        result, calls = self.run_helper('--check', '--ensure-deps')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Użycie', result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_skip_variable_bypasses_dependency_changes(self):
+        result, calls = self.run_helper('--ensure-deps', BLOCKYSETUP_SKIP_TIME_CHECK='1')
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('Pominięto kontrolę czasu', result.stderr)
+        self.assertEqual(calls, [])
 
 
 if __name__ == '__main__':

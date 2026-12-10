@@ -39,8 +39,10 @@ exec 9>/run/blockysetup-update.lock
 flock -n 9 || { echo 'Inna aktualizacja BlockySetup już działa.' >&2; exit 1; }
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany. Kontrola przed pierwszą
-# zmianą: skrypt przerywa, gdy zegara nie da się zsynchronizować.
-bash "$repo/scripts/time-sync.sh"
+# zmianą: skrypt przerywa, gdy zegara nie da się zsynchronizować. `--ensure-deps` doinstalowuje
+# pakiety, bez których timedatectl w ogóle nie działa (dbus) i nikt nie pilnuje zegara po
+# restarcie (systemd-timesyncd). Trybu tylko do odczytu tu nie ma: każde uruchomienie zmienia.
+bash "$repo/scripts/time-sync.sh" --ensure-deps
 base=/opt/blocky
 stamp=$(date -u +%Y%m%dT%H%M%S%6NZ)
 
