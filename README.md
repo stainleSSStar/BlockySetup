@@ -347,6 +347,52 @@ Blocky; **nie były uruchamiane w Dockerze na docelowym systemie**. Przy wdroże
 5. Jeśli coś pójdzie nie tak, masz `restore.sh --backup /opt/blocky-backups/DATA --config`,
    zachowane kontenery `NAZWA-before-DATA` oraz kopię z punktu 1.
 
+## Synchronizacja czasu
+
+Zły zegar hosta psuje cały stos, a objaw bywa mylący: wykresy w Grafanie są puste, bo Prometheus
+zapisuje próbki z czasem hosta, a panel pokazuje okno liczone względem zegara przeglądarki. Przy
+błędnym czasie upstreamy DoH (`https://…`) nie przechodzą walidacji certyfikatu, więc Blocky nie
+rozwiązuje nazw, a listy blokowania się nie pobierają. Raspberry Pi 4 i starsze nie mają zegara RTC,
+a Pi 5 wymaga podłączonej baterii — po zaniku prądu system startuje z ostatnio zapisanego czasu
+i jest spóźniony o całą przerwę.
+
+`install.sh`, `migrate.sh`, `update.sh` i `restore.sh` sprawdzają zegar **przed pierwszą zmianą** —
+każdy z nich woła `scripts/time-sync.sh`, który:
+
+1. czyta `NTPSynchronized` z `timedatectl`; zsynchronizowany zegar przechodzi bez żadnych zmian,
+2. gdy zegar nie jest zsynchronizowany, sprawdza, czy działa już `chrony`, `chronyd`, `ntp`, `ntpsec`
+   albo `systemd-timesyncd` — działającej usługi **nie restartuje** i czeka na jej efekt,
+3. jeśli żadna usługa NTP nie działa, włącza `systemd-timesyncd` (`timedatectl set-ntp true`,
+   a przy braku pakietu doinstalowuje `systemd-timesyncd`),
+4. czeka do 60 s na synchronizację; gdy się nie doczeka, **przerywa kodem 1**, zanim cokolwiek
+   zmieni, i wypisuje diagnostykę.
+
+Skrypt nigdy nie przestawia zegara ręcznie. Na DietPi oznacza to przełączenie `systemd-timesyncd`
+z trybu jednorazowego (boot + codziennie) na demona — jeśli później zmienisz tryb w `dietpi-config`,
+sprawdź, czy zegar nadal się synchronizuje.
+
+Uwaga: samo włączenie usługi NTP może jednorazowo przestawić mocno spóźniony zegar — połączenia TLS
+i znaczniki czasu w bazie mogą na chwilę ucierpieć. Dlatego `install.sh` i `migrate.sh` uruchamiaj
+w oknie serwisowym, a nie w środku pracy użytkowników.
+
+Kontrolę można pominąć świadomie:
+
+```bash
+BLOCKYSETUP_SKIP_TIME_CHECK=1 bash install.sh
+```
+
+Diagnostyka na serwerze:
+
+```bash
+timedatectl status
+timedatectl timesync-status
+systemctl status systemd-timesyncd
+```
+
+Naprawienie zegara nie przenosi danych zapisanych wcześniej z błędnym czasem: próbki Prometheusa
+sprzed naprawy zostają w przeszłości, więc w panelach mogą być przerwy za tamten okres. Nowe dane
+trafiają już we właściwe miejsce.
+
 ## Pilnowanie usług po zaniku prądu
 
 `--with-watchdog` instaluje `/usr/local/sbin/blockysetup-watchdog` oraz timer systemd uruchamiany
@@ -396,6 +442,7 @@ Skrypt wymaga lokalnego Docker CE, systemd i APT; nie migruje instalacji `docker
 
 ```bash
 docker ps
+timedatectl status
 docker logs --tail 100 blocky
 docker logs --tail 100 blocky-db
 docker logs --tail 100 blocky-prometheus
@@ -404,6 +451,8 @@ curl -fsS http://127.0.0.1:4000/api/blocking/status
 curl -fsS http://127.0.0.1:9090/-/ready
 curl -fsS http://127.0.0.1:3001/api/health
 ```
+
+Puste wykresy w Grafanie zaczynają się od sprawdzenia zegara hosta — opis: „Synchronizacja czasu”.
 
 Więcej: [MONITORING.md](MONITORING.md).
 
@@ -419,7 +468,7 @@ ustaw `cachePath: /var/cache/blocky/lists`.
 ## Weryfikacja repozytorium
 
 ```bash
-shellcheck install.sh update.sh update-docker-engine.sh migrate.sh restore.sh scripts/watchdog.sh
+shellcheck install.sh update.sh update-docker-engine.sh migrate.sh restore.sh scripts/watchdog.sh scripts/time-sync.sh
 python3 -m unittest discover -s tests -v
 ```
 

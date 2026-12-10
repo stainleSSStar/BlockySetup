@@ -33,6 +33,10 @@ if ($do_database || $do_grafana) && ! $confirmed; then
 fi
 command -v docker >/dev/null || { echo 'Brak programu: docker' >&2; exit 1; }
 command -v curl >/dev/null || { echo 'Brak programu: curl' >&2; exit 1; }
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany. Kontrola przed pierwszą
+# zmianą: skrypt przerywa, gdy zegara nie da się zsynchronizować.
+bash "$repo/scripts/time-sync.sh"
 base=/opt/blocky
 stamp=$(date -u +%Y%m%dT%H%M%S%6NZ)
 

@@ -58,6 +58,11 @@ class RestoreTests(unittest.TestCase):
         for name, body in (('docker', DOCKER), ('curl', CURL), ('sleep', SLEEP)):
             (self.folder / name).write_text(body)
             (self.folder / name).chmod(0o755)
+        # restore.sh sprawdza zegar hosta przed pierwszą zmianą; atrapa potwierdza wywołanie.
+        (self.folder / 'scripts').mkdir()
+        stub = self.folder / 'scripts' / 'time-sync.sh'
+        stub.write_text('#!/bin/sh\necho "time-sync" >> "$LOG"\nexit 0\n')
+        stub.chmod(0o755)
 
     def run_restore(self, *args, fixtures=(), **fakes):
         script = (ROOT / 'restore.sh').read_text()
@@ -141,6 +146,12 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.base / 'config.yml').read_text(), 'ports: {dns: 53}\n')
         self.assertIn('restart blocky', self.calls())
+
+    def test_time_is_checked_before_any_container_is_touched(self):
+        self.write_config_backup()
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls()[0], 'time-sync')
 
     def test_root_made_dump_without_root_password_is_refused(self):
         # Zrzut --databases blocky zawiera CREATE DATABASE, którego właściciel schematu nie wykona.

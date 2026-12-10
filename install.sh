@@ -18,6 +18,9 @@ for argument in "$@"; do
 done
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# Zły zegar hosta psuje DoH (walidacja TLS), pobieranie list i wykresy Grafany. Kontrola
+# przed pierwszą zmianą: instalator przerywa, gdy zegara nie da się zsynchronizować.
+bash "$repo/scripts/time-sync.sh"
 base=/opt/blocky
 monitoring=$base/monitoring
 blocky_version=v0.38.0

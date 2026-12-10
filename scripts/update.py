@@ -370,6 +370,9 @@ def main():
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise ValueError('Uruchom jako root')
+    # Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany; kontrola przed pierwszym
+    # wywołaniem dockera. Aktualizator przerywa, gdy zegara nie da się zsynchronizować.
+    subprocess.run(['bash', str(Path(__file__).resolve().parent / 'time-sync.sh')], check=True)
     if os.environ.get('DOCKER_HOST') or os.environ.get('DOCKER_CONTEXT'):
         raise ValueError('Aktualizator obsługuje tylko lokalny Docker')
     context = docker('context', 'show', capture_output=True, text=True).stdout.strip()

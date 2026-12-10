@@ -95,6 +95,21 @@ Po 10–30 sekundach odśwież panel historii. Historię można sprawdzić też 
 docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SELECT request_ts,client_ip,question_name,response_type FROM log_entries ORDER BY request_ts DESC LIMIT 10"'
 ```
 
+## Puste wykresy a zegar hosta
+
+Prometheus zapisuje próbki z czasem hosta, a Grafana pokazuje okno liczone względem zegara
+przeglądarki. Gdy zegar hosta był błędny, próbki leżą poza oknem panelu i wykres jest pusty, mimo
+że baza i metryki działają. Sprawdź najpierw:
+
+```bash
+timedatectl status
+timedatectl timesync-status
+```
+
+Po naprawie zegara nowe próbki trafiają we właściwe miejsce; próbki zapisane z błędnym czasem
+zostają w przeszłości, więc w panelach mogą być przerwy za tamten okres. Skrypty BlockySetup
+pilnują tego samego warunku przed każdą zmianą (opis: „Synchronizacja czasu” w README).
+
 ## Błędy w starszej instrukcji
 
 - `/api/query` to **POST wykonujący zapytanie DNS**, nie GET zwracający historię.

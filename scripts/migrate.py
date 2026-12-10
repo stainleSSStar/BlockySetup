@@ -301,6 +301,8 @@ def main():
     parser.add_argument('--update', action='store_true',
                         help='Po migracji uruchom update.sh (aktualizacja obrazów)')
     args = parser.parse_args()
+    # Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany; kontrola przed odczytem stanu.
+    subprocess.run(['bash', str(Path(__file__).resolve().parent / 'time-sync.sh')], check=True)
     if not (BASE / 'config.yml').exists():
         raise ValueError('Brak /opt/blocky/config.yml — to nie jest instalacja BlockySetup')
     state = detect()
