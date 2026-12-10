@@ -1,0 +1,17 @@
+# Aktualizacje zależności repozytorium.
+#
+# Repo nie zawiera plików requirements.txt / pyproject.toml / setup.py ani
+# Dockerfile / plików compose, więc nie ma ekosystemów pip ani docker —
+# dependabot zgłaszałby w nich pusty zestaw aktualizacji.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/Warsaw"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
