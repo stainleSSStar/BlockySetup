@@ -45,6 +45,11 @@ wait_blocky() {
     return 1
 }
 
+# $1: nazwa zmiennej z hasłem wewnątrz kontenera, $2: użytkownik, $3: dodatkowe argumenty.
+restore_as() {
+    docker exec -i blocky-db sh -c "MYSQL_PWD=\"\$$1\" exec mariadb -u $2 $3" < "$dump"
+}
+
 if $do_config; then
     source_config=$backup/config/config.yml
     [[ -f $source_config ]] || { echo "Brak pliku $source_config w kopii." >&2; exit 1; }
@@ -59,8 +64,13 @@ if $do_config; then
         echo 'Kopia nie przeszła walidacji; przywrócono poprzednią konfigurację.' >&2
         exit 1
     fi
-    docker restart blocky >/dev/null
-    wait_blocky
+    if ! docker restart blocky >/dev/null || ! wait_blocky; then
+        # Poprawna składniowo konfiguracja też może nie wstać (porty, listy, cache).
+        cat "$base/config.yml.pre-restore-$stamp" > "$base/config.yml"
+        docker restart blocky >/dev/null 2>&1 || true
+        echo 'Blocky nie wstał na odtworzonej konfiguracji; przywrócono poprzednią.' >&2
+        exit 1
+    fi
     echo "Odtworzono konfigurację z $source_config (poprzednia: $base/config.yml.pre-restore-$stamp)."
 fi
 
@@ -68,11 +78,68 @@ if $do_database; then
     dump=$backup/mariadb.sql
     [[ -s $dump ]] || { echo "Brak lub pusty plik $dump w kopii." >&2; exit 1; }
     docker inspect blocky-db >/dev/null 2>&1 || { echo 'Brak kontenera blocky-db.' >&2; exit 1; }
+    scope=''
+    if [[ -f $backup/mariadb.sql.scope ]]; then scope=$(<"$backup/mariadb.sql.scope"); fi
+    if [[ -z $scope ]]; then
+        # Starsze kopie nie mają znacznika. Pełny zrzut (--all-databases) rozpoznajemy po schemacie
+        # mysql: samo CREATE DATABASE występuje również w zrzucie --databases blocky.
+        # Backtick zapisujemy jako \140, żeby wzorzec pozostał zwykłym tekstem.
+        bt=$(printf '\140')
+        if grep -qE "^USE ${bt}mysql${bt}|^CREATE DATABASE .*${bt}mysql${bt}" "$dump"; then
+            scope=all-databases
+        else
+            scope=blocky-only
+        fi
+    fi
+    has_root=true
+    if ! docker exec blocky-db sh -c 'test -n "$MARIADB_ROOT_PASSWORD"' >/dev/null 2>&1; then has_root=false; fi
+    has_use=false
+    if grep -q '^USE ' "$dump"; then has_use=true; fi
+    has_create=false
+    if grep -q '^CREATE DATABASE' "$dump"; then has_create=true; fi
+    if [[ $scope == all-databases ]]; then
+        if ! $has_root; then
+            echo 'Ta kopia obejmuje wszystkie bazy i wymaga hasła root, którego kontener nie zna.' >&2
+            exit 1
+        fi
+        echo 'Uwaga: kopia obejmuje wszystkie bazy — tabele uprawnień wrócą do stanu z chwili kopii.' >&2
+        echo 'Jeśli hasło w mariadb.env zmieniło się po kopii, odtwórz je z katalogu kopii.' >&2
+        password_var=MARIADB_ROOT_PASSWORD
+        db_user=root
+        db_extra=''
+    elif $has_root; then
+        password_var=MARIADB_ROOT_PASSWORD
+        db_user=root
+        if $has_use; then db_extra=''; else db_extra=blocky; fi
+    else
+        if $has_create; then
+            # Zrzut wykonany przez root (--databases blocky) zawiera CREATE DATABASE, którego
+            # właściciel schematu nie wykona — odmawiamy zamiast ryzykować częściowe odtworzenie.
+            echo 'Ta kopia była wykonana przez root i wymaga hasła root, którego kontener nie zna.' >&2
+            echo 'Ustaw MARIADB_ROOT_PASSWORD w mariadb.env albo użyj kopii wykonanej przez właściciela.' >&2
+            exit 1
+        fi
+        echo 'Brak hasła root — odtwarzam bazę blocky jako jej właściciel.' >&2
+        password_var=MARIADB_PASSWORD
+        db_user=blocky
+        db_extra=blocky
+    fi
     docker stop blocky >/dev/null 2>&1 || true
-    docker exec -i blocky-db sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb -u root' < "$dump"
-    docker start blocky >/dev/null
+    restore_ok=true
+    restore_as "$password_var" "$db_user" "$db_extra" || restore_ok=false
+    docker start blocky >/dev/null 2>&1 || true
+    $restore_ok || { echo 'Odtwarzanie bazy nie powiodło się.' >&2; exit 1; }
+    # Po odtworzeniu sprawdzamy, czy hasło z mariadb.env nadal działa i czy schemat ma tabele.
+    if ! tables=$(docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky --batch --skip-column-names -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()"'); then
+        echo 'Po odtworzeniu użytkownik blocky nie loguje się hasłem z mariadb.env.' >&2
+        echo 'Pełny zrzut przywraca też tabele uprawnień — hasła wróciły do stanu z kopii.' >&2
+        exit 1
+    fi
+    if [[ ! $tables =~ ^[0-9]+$ || $tables == 0 ]]; then
+        echo "Uwaga: schemat blocky ma $tables tabel po odtworzeniu." >&2
+    fi
     wait_blocky
-    echo "Odtworzono bazę z $dump."
+    echo "Odtworzono bazę z $dump (zakres: $scope)."
 fi
 
 if $do_grafana; then
@@ -81,14 +148,34 @@ if $do_grafana; then
     docker inspect blocky-grafana >/dev/null 2>&1 || { echo 'Brak kontenera blocky-grafana.' >&2; exit 1; }
     image=$(docker inspect --format '{{.Config.Image}}' blocky-grafana)
     docker stop blocky-grafana >/dev/null
-    docker run --rm --entrypoint sh \
+    # Najpierw kopiujemy do katalogu tymczasowego w wolumenie i dopiero potem
+    # podmieniamy zawartość: nieudana kopia nie może zostawić pustego wolumenu.
+    # Kontener Grafany działa jako UID 472, więc kopiujemy jako root.
+    if ! docker run --rm --user 0 --entrypoint sh \
         --mount type=volume,src=blocky_grafana_data,dst=/dst \
         --mount "type=bind,src=$data,dst=/src,readonly" \
-        "$image" -c 'find /dst -mindepth 1 -delete; cp -a /src/. /dst/'
+        "$image" -c 'set -e
+            rm -rf /dst/.restore-tmp
+            mkdir /dst/.restore-tmp
+            cp -a /src/. /dst/.restore-tmp/
+            find /dst -mindepth 1 -maxdepth 1 ! -name .restore-tmp -exec rm -rf {} +
+            find /dst/.restore-tmp -mindepth 1 -maxdepth 1 -exec mv {} /dst/ \;
+            rmdir /dst/.restore-tmp'; then
+        docker start blocky-grafana >/dev/null
+        echo 'Odtwarzanie wolumenu Grafany nie powiodło się; dane pozostały bez zmian.' >&2
+        exit 1
+    fi
     docker start blocky-grafana >/dev/null
+    grafana_ready=false
     for ((attempt=0; attempt<60; attempt++)); do
-        if curl --max-time 3 -fsS http://127.0.0.1:3001/api/health >/dev/null 2>&1; then break; fi
+        if curl --max-time 3 -fsS http://127.0.0.1:3001/api/health >/dev/null 2>&1; then
+            grafana_ready=true; break
+        fi
         sleep 2
     done
+    if ! $grafana_ready; then
+        echo 'Wolumen Grafany odtworzono, ale Grafana nie odpowiada na http://127.0.0.1:3001/api/health.' >&2
+        exit 1
+    fi
     echo "Odtworzono dane Grafany z $data."
 fi

@@ -31,10 +31,13 @@ if ! command -v docker >/dev/null; then
     command -v dietpi-software >/dev/null || { echo 'Zainstaluj Docker Engine przed instalacją.'; exit 1; }
     dietpi-software install 162
 fi
-if ! python3 -c 'import yaml' >/dev/null 2>&1 || ! command -v curl >/dev/null; then
+if ! python3 -c 'import yaml' >/dev/null 2>&1 || ! command -v curl >/dev/null || ! command -v ss >/dev/null; then
     apt-get update
-    apt-get install -y python3 python3-yaml curl ca-certificates
+    apt-get install -y python3 python3-yaml curl ca-certificates iproute2
 fi
+# Bez ss kontrole portów przechodziłyby po cichu, a konflikt na 53 wyszedłby dopiero
+# po podmianie kontenera bazy.
+command -v ss >/dev/null || { echo 'Brak programu ss (iproute2): kontrole portów nie mogą działać.' >&2; exit 1; }
 systemctl enable --now docker
 docker info >/dev/null
 
@@ -63,11 +66,20 @@ if c["HostConfig"]["NetworkMode"] != "host" or not any(
     sys.exit("Istniejący blocky musi używać host network i /opt/blocky/config.yml")
 if not any(m.get("Name")=="blocky_cache" and m.get("Destination")=="/app/cache" for m in c["Mounts"]):
     sys.exit("Istniejący blocky musi używać wolumenu blocky_cache w /app/cache")'
-    running_version=${running_image##*:}
-    running_version=${running_version%%@*}
+    # Najpierw odcinamy digest, potem bierzemy tag: dla referencji z @sha256 kolejność
+    # odwrotna dawałaby fragment hasza zamiast wersji, a to wyłączałoby pprof.
+    running_version=${running_image%%@*}
+    running_version=${running_version##*:}
+    if [[ ! $running_version =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        # Obraz pinowany digestem nie ma wersji w referencji — czytamy etykietę obrazu.
+        image_id=$(docker inspect --format '{{.Image}}' blocky)
+        running_version=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image_id" 2>/dev/null || true)
+        [[ $running_version == '<no value>' ]] && running_version=''
+    fi
 else
     [[ $mode == all ]] || { echo 'Brak kontenera blocky'; exit 1; }
-    if ss -H -lntup '( sport = :53 or sport = :4000 )' | grep -q .; then
+    # Bez potoku: `ss | grep -q` potrafi zakończyć się kodem 141 (SIGPIPE) przy pipefail.
+    if [[ -n $(ss -H -lntup '( sport = :53 or sport = :4000 )') ]]; then
         echo 'Port 53 lub 4000 zajęty. Rozwiąż konflikt przed instalacją.'; exit 1
     fi
 fi
@@ -76,36 +88,59 @@ python3 "$repo/scripts/configure.py" credentials --directory "$monitoring"
 python3 "$repo/scripts/check-containers.py" "$monitoring"
 for item in blocky-db:3307 blocky-prometheus:9090 blocky-grafana:3001; do
     name=${item%:*}; port=${item#*:}
-    if ! docker inspect "$name" >/dev/null 2>&1 && ss -H -lntup "( sport = :$port )" | grep -q .; then
+    if ! docker inspect "$name" >/dev/null 2>&1 && [[ -n $(ss -H -lntup "( sport = :$port )") ]]; then
         echo "Port $port zajęty przez inną usługę. Rozwiąż konflikt przed instalacją."; exit 1
     fi
 done
 
 # Przerwany w połowie poprzedni przebieg zostawia wolumen bez kontenera blocky-db.
-# Odzyskujemy tylko wtedy, gdy zachowany kontener potwierdza hasło z mariadb.env.
+# Odtwarzamy kontener na tym wolumenie tylko wtedy, gdy najnowszy zachowany kontener
+# potwierdza hasło z mariadb.env. Obraz bierzemy z zachowanego kontenera: podniesienie
+# wersji silnika bazy na istniejącym katalogu danych jest nieodwracalne.
+db_recovery=''
 if docker volume inspect blocky_db_data >/dev/null 2>&1 && ! docker inspect blocky-db >/dev/null 2>&1; then
-    retired=$(docker ps -a --format '{{.Names}}' | grep -E '^blocky-db-before-' | head -n 1 || true)
-    if [[ -z $retired ]]; then
-        echo 'Istnieje wolumen bazy bez kontenera blocky-db. Najpierw odtwórz kontener z jego oryginalnym hasłem.'; exit 1
-    fi
-    if ! python3 - "$monitoring/mariadb.env" "$retired" <<'PY'
-import json, subprocess, sys
+    if ! db_recovery=$(python3 - "$monitoring/mariadb.env" <<'PY'
+import json, re, subprocess, sys
 from pathlib import Path
-env = dict(line.split("=", 1) for line in Path(sys.argv[1]).read_text().splitlines()
-           if line and not line.startswith("#"))
-raw = subprocess.run(["docker", "inspect", "--format", "{{json .Config.Env}}", sys.argv[2]],
-                     capture_output=True, text=True, check=True).stdout
-actual = dict(value.split("=", 1) for value in json.loads(raw) if "=" in value)
-sys.exit(0 if actual.get("MARIADB_PASSWORD") == env.get("MARIADB_PASSWORD") else 1)
+
+try:
+    env = dict(line.split("=", 1) for line in Path(sys.argv[1]).read_text().splitlines()
+               if line and not line.startswith("#"))
+    names = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"],
+                           capture_output=True, text=True, check=True).stdout.split()
+    pattern = re.compile(r"^blocky-db-before-(\d{8}T\d{6,18})Z$")
+    retired = []
+    for name in names:
+        match = pattern.match(name)
+        if match:
+            retired.append((int(match.group(1).replace("T", "")), name))
+    retired.sort()
+    if not retired:
+        sys.exit("Istnieje wolumen bazy bez kontenera blocky-db i bez zachowanego kontenera. "
+                 "Najpierw odtwórz kontener z jego oryginalnym hasłem.")
+    _, name = retired[-1]
+    raw = subprocess.run(["docker", "inspect", "--format", "{{json .Config.Env}}", name],
+                         capture_output=True, text=True, check=True).stdout
+    actual = dict(value.split("=", 1) for value in json.loads(raw) if "=" in value)
+    if not env.get("MARIADB_PASSWORD") or actual.get("MARIADB_PASSWORD") != env["MARIADB_PASSWORD"]:
+        sys.exit(f"Kontener {name} ma inne hasło niż mariadb.env. Nie odtwarzam bazy automatycznie.")
+    print(name)
+except Exception as error:
+    sys.exit(f"Nie udało się sprawdzić zachowanych kontenerów bazy ({type(error).__name__}).")
 PY
-    then
-        echo "Kontener $retired ma inne hasło niż mariadb.env. Nie odtwarzam bazy automatycznie."; exit 1
+    ); then
+        exit 1
     fi
-    echo "Odzyskuję bazę z zachowanego kontenera $retired."
+    echo "Odtwarzam kontener blocky-db na istniejącym wolumenie (hasło potwierdzone w $db_recovery)."
 fi
 
 # Retain existing monitoring images; fetch images for new services before replacement.
-if docker inspect blocky-db >/dev/null 2>&1; then db_image=$(docker inspect --format '{{.Image}}' blocky-db); fi
+if docker inspect blocky-db >/dev/null 2>&1; then
+    db_image=$(docker inspect --format '{{.Image}}' blocky-db)
+elif [[ -n $db_recovery ]]; then
+    # Wolumen utworzył ten obraz — nie pozwalamy instalatorowi podnieść wersji silnika bazy.
+    db_image=$(docker inspect --format '{{.Image}}' "$db_recovery")
+fi
 if docker inspect blocky-prometheus >/dev/null 2>&1; then prom_image=$(docker inspect --format '{{.Image}}' blocky-prometheus); fi
 if docker inspect blocky-grafana >/dev/null 2>&1; then grafana_image=$(docker inspect --format '{{.Image}}' blocky-grafana); fi
 for image in "$blocky_image" "$prom_image" "$grafana_image" "$db_image"; do
@@ -126,7 +161,8 @@ stamp=$(date -u +%Y%m%dT%H%M%S%6NZ)
 # przerwany przebieg (np. zanik prądu) nie zostawia osieroconego wolumenu.
 retire() {
     if docker inspect "$1" >/dev/null 2>&1; then
-        docker stop "$1" >/dev/null
+        # Domyślne 10 s potrafi ubić InnoDB w trakcie zapisu; 60 s daje czas na czyste zamknięcie.
+        docker stop --timeout 60 "$1" >/dev/null
         docker rename "$1" "$1-before-$stamp"
         docker update --restart=no "$1-before-$stamp" >/dev/null
     fi
@@ -161,7 +197,10 @@ if ! $ready; then
     echo "MariaDB nie jest gotowa. Sprawdź docker logs blocky-db. Poprzedni kontener: blocky-db-before-$stamp" >&2
     exit 1
 fi
-docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SELECT 1"' >/dev/null
+if ! docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SELECT 1"' >/dev/null; then
+    echo 'Baza odrzuciła hasło z mariadb.env (użytkownik blocky). Sprawdź docker logs blocky-db.' >&2
+    exit 1
+fi
 
 configure_args=(config --directory "$monitoring" --config "$base/config.yml" --blocky-version "$running_version")
 $bind_api_local && configure_args+=(--bind-api-local)
@@ -197,7 +236,17 @@ if ! $ready; then
     echo 'Blocky nie przeszedł healthcheck. Sprawdź: docker logs --tail 100 blocky' >&2
     restore_config; docker restart blocky >/dev/null; exit 1
 fi
-if ! docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SELECT 1 FROM log_entries LIMIT 0"' >/dev/null; then
+# Blocky tworzy tabelę log_entries w tle (creationAttempts/creationCooldown), więc pytamy
+# z tolerancją zamiast kończyć instalację wyścigiem tuż po healthchecku.
+schema_ready=false
+for ((attempt=0; attempt<30; attempt++)); do
+    if docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SELECT 1 FROM log_entries LIMIT 0"' >/dev/null 2>&1; then
+        schema_ready=true; break
+    fi
+    sleep 2
+done
+if ! $schema_ready; then
+    echo 'Baza nie ma tabeli log_entries albo nie przyjęła hasła z mariadb.env. Sprawdź docker logs blocky.' >&2
     restore_config; docker restart blocky >/dev/null; exit 1
 fi
 
@@ -248,13 +297,28 @@ if $with_watchdog || $with_update_timer; then
     $with_update_timer && systemctl enable --now blockysetup-update-check.timer
 fi
 
-python3 "$repo/scripts/retention.py" --backups /opt/blocky-backups --containers \
-    --keep-backups 5 --keep-containers 3 >/dev/null || echo 'Nie posprzątano historii kopii.' >&2
+retention_report=''
+if ! retention_report=$(python3 "$repo/scripts/retention.py" --backups /opt/blocky-backups --containers \
+    --keep-backups 5 --keep-containers 3); then
+    echo 'Nie posprzątano historii kopii.' >&2
+    retention_report=''
+fi
+if [[ -n $retention_report ]]; then
+    python3 - "$retention_report" <<'PY' || true
+import json, sys
+report = json.loads(sys.argv[1])
+backups = sum(len(items) for items in report["backups"].values())
+if backups or report["containers"]:
+    print(f"Sprzątanie historii: usunięto {backups} kopii i {len(report['containers'])} starych kontenerów.")
+PY
+fi
 
 echo 'Gotowe. Grafana: http://IP_RPI:3001 — login admin.'
 echo 'Nowa instalacja: hasło w /opt/blocky/monitoring/grafana.env (GF_SECURITY_ADMIN_PASSWORD).'
 echo 'Istniejąca Grafana: zachowano dotychczasowe hasło i dane.'
 echo 'Dashboards → Blocky: statystyki oraz historia DNS. Historia zaczyna się od włączenia queryLog.'
+echo 'Istniejące kontenery Blocky i monitoringu zachowały swoje obrazy — wersje podnosi update.sh.'
+echo 'Strategia ładowania list: fast (DNS odpowiada od razu, listy dociągają się w tle).'
 if $bind_api_local; then
     echo 'API i metryki Blocky są teraz tylko na 127.0.0.1:4000.'
 else

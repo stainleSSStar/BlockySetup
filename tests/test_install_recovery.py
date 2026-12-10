@@ -45,7 +45,7 @@ class InstallRecoveryTests(unittest.TestCase):
         self.command = 'retire blocky-db'
         result, calls = self.run_fragment(['blocky-db'])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('stop blocky-db', calls)
+        self.assertIn('stop --timeout 60 blocky-db', calls)
         self.assertIn('rename blocky-db blocky-db-before-STAMP', calls)
         self.assertIn('update --restart=no blocky-db-before-STAMP', calls)
         self.assertFalse(any(call.startswith('rm ') for call in calls))

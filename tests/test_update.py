@@ -1,5 +1,6 @@
 import copy
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -175,6 +176,8 @@ class UpdateTests(unittest.TestCase):
                 return types.SimpleNamespace(stdout='mariadbd Ver 11.4.13-MariaDB')
             if args[0] == 'run' and validate_failure:
                 raise subprocess.CalledProcessError(1, args)
+            if args[:3] == ('exec', 'blocky-db', 'sh') and 'test -n' in args[-1]:
+                return types.SimpleNamespace(stdout='')
             if args[:3] == ('exec', 'blocky-db', 'sh'):
                 if backup_failure:
                     raise subprocess.CalledProcessError(1, args)
@@ -220,6 +223,10 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(renames[-1][-1], 'blocky-db')
         self.assertIn(('start', 'blocky-db'), calls)
         self.assertEqual(len([c for c in calls if c[0] == 'stop']), 1)
+        # Nazwa musi zostać zwolniona przed powrotem do poprzedniego kontenera.
+        self.assertIn(('rm', '-f', 'blocky-db'), calls)
+        last_rename = max(index for index, call in enumerate(calls) if call[0] == 'rename')
+        self.assertLess(calls.index(('rm', '-f', 'blocky-db')), last_rename)
 
     def test_failed_ready_does_not_start_old_database_on_migrated_volume(self):
         calls = self.simulate(ready_failure=True)
@@ -232,6 +239,31 @@ class UpdateTests(unittest.TestCase):
         renames = [c for c in calls if c[0] == 'rename']
         self.assertEqual(renames[-1][-1], 'blocky')
         self.assertIn(('start', 'blocky'), calls)
+        last_rename = max(index for index, call in enumerate(calls) if call[0] == 'rename')
+        self.assertGreater(calls.index(('ready', 'blocky'), last_rename), last_rename)
+
+    def test_dump_falls_back_to_blocky_user_without_root_password(self):
+        commands = []
+
+        def fake_docker(*args, **kwargs):
+            commands.append(args)
+            return types.SimpleNamespace(stdout='')
+
+        with patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u, 'has_root_password', return_value=False), \
+                patch.object(u.sys, 'stderr'):
+            self.assertEqual(u.dump_database(io.BytesIO()), 'blocky-only')
+        dump = next(call for call in commands if 'mariadb-dump' in call[-1])
+        self.assertIn('-u blocky', dump[-1])
+        self.assertNotIn('--databases', dump[-1])
+
+        commands.clear()
+        with patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u, 'has_root_password', return_value=True):
+            self.assertEqual(u.dump_database(io.BytesIO()), 'blocky-only')
+        dump = next(call for call in commands if 'mariadb-dump' in call[-1])
+        self.assertIn('--databases blocky', dump[-1])
+        self.assertNotIn('--all-databases', dump[-1])
 
     def test_unchanged_images_skip_backups_and_restarts(self):
         calls = self.simulate(unchanged=True)

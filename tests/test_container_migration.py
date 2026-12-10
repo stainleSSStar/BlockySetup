@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -22,7 +23,7 @@ class MigrationTests(unittest.TestCase):
             docker.chmod(0o755)
             env = dict(os.environ, PATH=str(folder) + ":" + os.environ["PATH"],
                        FIXTURE=str(folder / "container.json"))
-            return subprocess.run(["python3", str(ROOT / "scripts/check-containers.py"), str(folder)],
+            return subprocess.run([sys.executable, str(ROOT / "scripts/check-containers.py"), str(folder)],
                                   env=env, capture_output=True, text=True)
 
     def test_adopts_previous_manual_database(self):

@@ -50,11 +50,15 @@ blocking:
       readHeaderTimeout: 60s
       attempts: 3
       cooldown: 10s
-      cachePath: /var/cache/blocky/lists
+      cachePath: /app/cache/lists
     concurrency: 8
-    # fast: DNS odpowiada natychmiast, a listy ładują się w tle z cache na dysku.
-    # failOnError kończyłoby proces błędem, gdy po zaniku prądu nie ma internetu
-    # albo źródło list jest chwilowo niedostępne — cała sieć traciłaby DNS.
+    # fast: DNS odpowiada natychmiast, a listy ładują się w tle z cache na dysku
+    # (wolumen blocky_cache w /app/cache).
+    # failOnError przerywa start, gdy grupa list zostaje bez żadnych wpisów — wszystkie jej
+    # źródła są niedostępne, np. brak internetu po zaniku prądu. Proces kończy się wtedy błędem
+    # "can't start server", nie otwiera portu 53, a Docker podnosi kontener w pętli: cała sieć
+    # traci DNS do czasu powrotu łączności. Pojedyncze niedostępne źródło przy działającym drugim
+    # w tej samej grupie jest tylko logowane i start przechodzi. Zachowanie zmierzone na v0.38.0.
     strategy: fast
     maxErrorsPerSource: 5
 
@@ -88,7 +92,7 @@ ports:
   dns: 53
   # API REST, metryki i DoH tylko na loopbacku: każdy host w LAN mógłby wyłączyć
   # blokowanie przez /api/blocking/disable. Prometheus i healthcheck używają 127.0.0.1.
-  # Aby wystawić API w LAN, zmień na `http: 4000` (albo użyj --keep-api-lan).
+  # Aby wystawić API w LAN, zmień na `http: 4000`.
   http: 127.0.0.1:4000
 
 prometheus:
@@ -96,6 +100,7 @@ prometheus:
   path: /metrics
 
 # Profiler Go pod /debug jest domyślnie włączony i wisiałby na porcie HTTP.
+# Klucz wymaga Blocky >= v0.36 — starszy obraz odrzuci nieznany klucz.
 pprof:
   enable: false
 

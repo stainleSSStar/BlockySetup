@@ -99,12 +99,13 @@ class EngineUpdateTests(unittest.TestCase):
         self.assertFalse(any(c[:2] == ['systemctl', 'start'] for c in calls))
         self.assertFalse(backup)
 
-    def test_apt_failure_reports_backup_and_does_not_claim_success(self):
+    def test_apt_failure_restarts_daemon_and_does_not_claim_success(self):
         result, calls, backup = self.run_script('apt-fail', check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('nie powiodła', result.stderr)
         self.assertTrue(backup)
-        self.assertFalse(any(c[:2] == ['systemctl', 'start'] for c in calls))
+        # A failed postinst can leave the daemon stopped; DNS must not stay down.
+        self.assertIn(['systemctl', 'start', 'docker'], calls)
 
 
 if __name__ == '__main__':

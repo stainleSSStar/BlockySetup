@@ -8,6 +8,8 @@ bash install.sh --monitoring-only
 
 Skrypt automatycznie instaluje i konfiguruje monitoring w Dockerze, z uwzględnieniem domyślnego
 sterownika `journald` DietPi: dla kontenerów monitoringu jawnie ustawia `json-file` i rotację logów.
+Kontener Blocky nie jest w trybie `--monitoring-only` odtwarzany, więc zachowuje swój dotychczasowy
+sterownik logów — jego logi nadal czyta się przez `docker logs`.
 
 ## Co pokazuje Grafana
 

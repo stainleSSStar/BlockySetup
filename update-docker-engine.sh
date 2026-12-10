@@ -9,13 +9,14 @@ case "${1:-}" in
     --check) check=true ;;
     *) echo 'Użycie: bash update-docker-engine.sh [--check]' >&2; exit 2 ;;
 esac
-[[ $# -le 1 ]] || exit 2
+[[ $# -le 1 ]] || { echo 'Użycie: bash update-docker-engine.sh [--check]' >&2; exit 2; }
 [[ $EUID -eq 0 ]] || { echo 'Uruchom jako root.' >&2; exit 1; }
 for command in apt-get apt-cache dpkg-query dpkg apt-mark docker systemctl flock python3 timeout; do
     command -v "$command" >/dev/null || { echo "Brak programu: $command" >&2; exit 1; }
 done
 [[ -z ${DOCKER_HOST:-} && -z ${DOCKER_CONTEXT:-} ]] || { echo 'Wymagany lokalny Docker.' >&2; exit 1; }
-endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+# Bez nazwy kontekstu `docker context inspect` wypisuje wszystkie konteksty.
+endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}' "$(docker context show)")
 [[ $endpoint == unix:///var/run/docker.sock ]] || { echo 'Wymagany lokalny /var/run/docker.sock.' >&2; exit 1; }
 # Shared with update.sh: do not upgrade the daemon during a stack update.
 exec 9>/run/blockysetup-update.lock
@@ -82,6 +83,14 @@ echo 'APT może zrestartować Docker i na krótko przerwać DNS oraz monitoring.
 
 if ! apt-get -y --no-remove --no-install-recommends install --only-upgrade "${targets[@]}"; then
     echo "Aktualizacja APT nie powiodła się. Sprawdź stan pakietów. Kopia: $backup" >&2
+    # Nieudany postinst mógł zatrzymać demona: DNS i monitoring nie mogą zostać wyłączone.
+    systemctl start docker || true
+    ready=false
+    for ((attempt=0; attempt<60; attempt++)); do
+        if timeout 5 docker info >/dev/null 2>&1; then ready=true; break; fi
+        sleep 2
+    done
+    $ready || echo 'Docker nadal nie odpowiada. Sprawdź journalctl -u docker.' >&2
     exit 1
 fi
 systemctl start docker

@@ -22,8 +22,9 @@ SERVICES = ('blocky', 'blocky-db', 'blocky-prometheus', 'blocky-grafana')
 VOLUMES = ('blocky_cache', 'blocky_db_data', 'blocky_prometheus_data', 'blocky_grafana_data')
 DATA_VOLUME = {'blocky': 'blocky_cache', 'blocky-db': 'blocky_db_data',
                'blocky-prometheus': 'blocky_prometheus_data', 'blocky-grafana': 'blocky_grafana_data'}
-RETIRED = re.compile(r'^(blocky|blocky-db|blocky-prometheus|blocky-grafana)-before-\d{8}T\d{6,18}Z$')
+RETIRED = re.compile(r'^(blocky|blocky-db|blocky-prometheus|blocky-grafana)-before-(\d{8}T\d{6,18})Z$')
 BLOCKY_IMAGES = ('ghcr.io/0xerr0r/blocky', 'ghcr.io/0xERR0R/blocky', 'spx01/blocky')
+PRIVATE_MODES = (0o600, 0o400)
 
 
 def load(name):
@@ -51,15 +52,40 @@ def image_version(image):
     return tag if re.fullmatch(r'v?\d+\.\d+\.\d+', tag) else None
 
 
+def running_version(container):
+    """Version from the image reference, or from the image label when it is pinned by digest.
+
+    A digest-pinned reference hides the version, and without it `pprof` would be left at
+    Blocky's default (enabled) on an image that supports the key.
+    """
+    version = image_version(container['Config']['Image'])
+    if version:
+        return version
+    code, output = run('inspect', '--format',
+                       '{{index .Config.Labels "org.opencontainers.image.version"}}', container['Image'])
+    label = output.strip()
+    return label if code == 0 and re.fullmatch(r'v?\d+\.\d+\.\d+', label) else None
+
+
+def retired_stamp(name):
+    """Numeric UTC stamp of a NAZWA-before-DATA container; mixed widths still sort chronologically."""
+    match = RETIRED.match(name)
+    return int(match.group(2).replace('T', '')) if match else -1
+
+
 def detect():
-    state = {'containers': {}, 'volumes': {}, 'files': {}, 'retired': [], 'config': None}
+    state = {'containers': {}, 'volumes': {}, 'files': {}, 'retired': [], 'retired_containers': {},
+             'config': None, 'config_error': None}
     for name in SERVICES:
         state['containers'][name] = container_state(name)
     for name in VOLUMES:
         code, _ = run('volume', 'inspect', name)
         state['volumes'][name] = code == 0
     code, output = run('ps', '-a', '--format', '{{.Names}}')
-    state['retired'] = sorted(name for name in output.split() if RETIRED.match(name))
+    state['retired'] = sorted((name for name in output.split() if RETIRED.match(name)),
+                              key=retired_stamp)
+    for name in state['retired']:
+        state['retired_containers'][name] = container_state(name)
     for path in (BASE / 'config.yml', MONITORING / 'mariadb.env', MONITORING / 'grafana.env'):
         state['files'][str(path)] = path.stat().st_mode & 0o777 if path.exists() else None
     config_path = BASE / 'config.yml'
@@ -68,15 +94,39 @@ def detect():
         try:
             config = configure.yaml.load(config_path.read_text(), Loader=configure.UniqueLoader)
         except Exception:  # noqa: BLE001 - a broken config is reported, never rewritten
+            state['config_error'] = 'config.yml: nie udało się odczytać konfiguracji (YAML)'
             config = None
         if isinstance(config, dict):
-            state['config'] = {
-                'ports': config.get('ports'),
-                'loading_strategy': (config.get('blocking') or {}).get('loading', {}).get('strategy'),
-                'pprof': config.get('pprof'),
-                'query_log': 'queryLog' in config,
-            }
+            ports = config.get('ports')
+            blocking = config.get('blocking')
+            loading = blocking.get('loading') if isinstance(blocking, dict) else None
+            if not isinstance(ports, dict) or not isinstance(loading, dict):
+                # A structurally broken file must never be "hardened" silently.
+                state['config_error'] = 'config.yml: ports i blocking.loading muszą być mapami YAML'
+            else:
+                state['config'] = {
+                    'ports': ports,
+                    'loading_strategy': loading.get('strategy'),
+                    'pprof': config.get('pprof'),
+                    'query_log': 'queryLog' in config,
+                }
+        elif config is not None:
+            state['config_error'] = 'config.yml: konfiguracja nie jest mapą YAML'
     return state
+
+
+def _password_matches(container):
+    """A recovered database container only works with the password its volume was initialised with."""
+    env = (container.get('Config') or {}).get('Env') or []
+    actual = dict(value.split('=', 1) for value in env if '=' in value).get('MARIADB_PASSWORD')
+    path = MONITORING / 'mariadb.env'
+    if not path.exists():
+        return False
+    try:
+        expected = load('configure').validated_password(path)
+    except (OSError, ValueError):
+        return False
+    return actual == expected
 
 
 def blocking_issues(state):
@@ -92,14 +142,35 @@ def blocking_issues(state):
         if not any(m.get('Source') == str(BASE / 'config.yml')
                    and m.get('Destination') == '/app/config.yml' for m in blocky['Mounts']):
             issues.append('blocky: konfiguracja nie jest zamontowana z /opt/blocky/config.yml')
+        if not any(m.get('Name') == 'blocky_cache' and m.get('Destination') == '/app/cache'
+                   for m in blocky['Mounts']):
+            # Utwardzenie zapisuje cachePath: /app/cache/lists; bez tego wolumenu cache list
+            # byłby nietrwały, a na starszym obrazie wręcz niedostępny.
+            issues.append('blocky: brak wolumenu blocky_cache w /app/cache')
     db = state['containers']['blocky-db']
     if db is not None and not any(m.get('Name') == 'blocky_db_data' for m in db['Mounts']):
         issues.append('blocky-db: nieoczekiwany wolumen danych')
-    if state['volumes']['blocky_db_data'] and db is None and not any(
-            name.startswith('blocky-db-before-') for name in state['retired']):
-        issues.append('blocky-db: istnieje wolumen bazy bez kontenera i bez zachowanego kontenera')
-    if state['files'][str(MONITORING / 'mariadb.env')] not in (0o600, 0o400):
+    if state['volumes']['blocky_db_data'] and db is None:
+        retired = [name for name in state['retired'] if name.startswith('blocky-db-before-')]
+        if not retired:
+            issues.append('blocky-db: istnieje wolumen bazy bez kontenera i bez zachowanego kontenera')
+        else:
+            newest = retired[-1]
+            container = state['retired_containers'].get(newest)
+            if container is None:
+                issues.append(f'blocky-db: zachowany kontener {newest} zniknął; odtwórz kontener ręcznie')
+            elif not _password_matches(container):
+                issues.append(f'blocky-db: {newest} ma inne hasło niż mariadb.env; '
+                              'nie odtwarzam bazy automatycznie')
+    if state['files'][str(MONITORING / 'mariadb.env')] not in PRIVATE_MODES:
         issues.append('mariadb.env: brak pliku lub zbyt szerokie uprawnienia')
+    grafana_env = state['files'][str(MONITORING / 'grafana.env')]
+    if grafana_env is not None and grafana_env not in PRIVATE_MODES:
+        issues.append('grafana.env: zbyt szerokie uprawnienia')
+    elif grafana_env is None and state['containers']['blocky-grafana'] is not None:
+        issues.append('grafana.env: brak pliku z hasłem istniejącej Grafany')
+    if state.get('config_error'):
+        issues.append(state['config_error'])
     return issues
 
 
@@ -112,14 +183,16 @@ def plan(state, bind_api_local=False):
             continue
         retired = [item for item in state['retired'] if item.startswith(f'{name}-before-')]
         if retired:
+            # Najnowszy zachowany kontener jest ostatnim, który pracował na wolumenie.
+            newest = retired[-1]
             steps.append((f'recover-{name}',
-                          f'przywróć zachowany kontener {retired[0]} jako {name} i uruchom',
-                          _recover(retired[0], name)))
+                          f'przywróć najnowszy zachowany kontener {newest} jako {name} i uruchom',
+                          _recover(newest, name)))
     config = state['config']
     if config is not None and state['files'][str(MONITORING / 'mariadb.env')] is not None:
         configure = load('configure')
         blocky = state['containers']['blocky']
-        version = image_version(blocky['Config']['Image']) if blocky else None
+        version = running_version(blocky) if blocky else None
         parsed = configure.parse_version(version)
         # Starszy obraz odrzuciłby klucz pprof — nie planujemy go dla niego,
         # inaczej plan nigdy nie byłby pusty.
@@ -146,15 +219,24 @@ def _recover(retired, name):
             raise ValueError(f'{retired}: kontener zniknął; nic nie zmieniono')
         if not any(mount.get('Name') == DATA_VOLUME[name] for mount in container['Mounts']):
             raise ValueError(f'{retired}: nieoczekiwany wolumen danych; nie odtwarzam')
+        if name == 'blocky-db' and not _password_matches(container):
+            raise ValueError(f'{retired}: hasło bazy różni się od mariadb.env; nie odtwarzam')
         subprocess.run(['docker', 'rename', retired, name], check=True)
-        subprocess.run(['docker', 'start', name], check=True)
+        try:
+            # Archiwalne kontenery mają --restart=no; odtworzone musi wstać po zaniku prądu.
+            subprocess.run(['docker', 'update', '--restart=unless-stopped', name], check=True)
+            subprocess.run(['docker', 'start', name], check=True)
+        except subprocess.CalledProcessError:
+            # Zostawiamy stan jak zastany, żeby kolejne uruchomienie znów zaplanowało odzysk.
+            subprocess.run(['docker', 'rename', name, retired], check=False)
+            raise
     return action
 
 
 def _harden(version, bind_api_local=False):
     def action():
         configure = load('configure')
-        password = configure.read_env(MONITORING / 'mariadb.env')['MARIADB_PASSWORD']
+        password = configure.validated_password(MONITORING / 'mariadb.env')
         backup = configure.configure(BASE / 'config.yml', password, version, bind_api_local)
         print(f'  kopia konfiguracji: {backup}' if backup else '  konfiguracja bez zmian')
         blocky = container_state('blocky')
@@ -172,6 +254,8 @@ def _harden(version, bind_api_local=False):
                 # Zapis w miejscu: kontener montuje ten plik po inode.
                 (BASE / 'config.yml').write_text(backup.read_text())
                 subprocess.run(['docker', 'restart', 'blocky'], check=False)
+                # Treść wróciła do config.yml; kopia z hasłem bazy nie jest już potrzebna.
+                backup.unlink(missing_ok=True)
                 print('  przywrócono poprzednią konfigurację Blocky', file=sys.stderr)
             raise
     return action
@@ -194,7 +278,7 @@ def report(state, steps, issues):
               f'ports={config["ports"]}, queryLog={config["query_log"]}')
     blocky = state['containers']['blocky']
     if blocky is not None:
-        current = image_version(blocky['Config']['Image'])
+        current = running_version(blocky)
         if current and current != TARGET_BLOCKY_VERSION:
             print(f'  Blocky {current} -> dostępne {TARGET_BLOCKY_VERSION}; '
                   'aktualizację obrazów wykonuje update.sh')
@@ -239,6 +323,6 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f'Migracja przerwana ({type(error).__name__}): {error}', file=sys.stderr)
         sys.exit(1)

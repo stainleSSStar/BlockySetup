@@ -14,8 +14,10 @@ PPROF_MIN_VERSION = (0, 36, 0)
 # Loopback-only HTTP listener: the REST API has no authentication and could
 # otherwise be used by any LAN host to disable blocking or flush the cache.
 API_LOCALHOST = "127.0.0.1:4000"
-# `failOnError` keeps Blocky in initialisation when a list source is unreachable,
-# so the DNS port never opens after a power cut without connectivity.
+# `failOnError` aborts startup when a list group ends up with no entries at all — every source
+# of that group unreachable, e.g. no connectivity after a power cut. Blocky then exits with an
+# error, never opens the DNS port and Docker restarts the container in a loop, so the whole LAN
+# loses DNS. A single unreachable source next to a working one is only logged. Measured on v0.38.0.
 LOADING_STRATEGY = "fast"
 
 
@@ -41,6 +43,14 @@ def read_env(path):
                 if line and not line.startswith("#"))
 
 
+def validated_password(path):
+    """Return the database password, rejecting values that neither Docker nor the DSN can carry."""
+    password = read_env(path).get("MARIADB_PASSWORD", "")
+    if not password or any(char in password for char in "'\r\n"):
+        raise ValueError("Nieprawidłowe hasło w mariadb.env")
+    return password
+
+
 def write_env(path, values):
     # Credentials never go into the git checkout or stdout.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -56,9 +66,7 @@ def credentials(directory):
         db = read_env(db_path)
         if db.get("MARIADB_DATABASE") != "blocky" or db.get("MARIADB_USER") != "blocky":
             raise ValueError("Istniejący mariadb.env musi wskazywać bazę i użytkownika blocky")
-        password = db.get("MARIADB_PASSWORD", "")
-        if not password or any(char in password for char in "'\r\n"):
-            raise ValueError("Nieprawidłowe hasło w mariadb.env")
+        password = validated_password(db_path)
         os.chmod(db_path, 0o600)
     else:
         password = secrets.token_hex(24)
@@ -118,7 +126,10 @@ def configure(path, password, blocky_version=None, bind_api_local=False):
         return None
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     backup = path.with_name(f"{path.name}.backup-{stamp}")
-    backup.write_text(original)
+    # Kopia zawiera DSN z hasłem bazy: tworzymy ją od razu jako 0600, bez okna na 0644.
+    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        stream.write(original)
     os.chmod(backup, 0o600)
     # Keep the inode: running Docker containers bind-mount this single file.
     path.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True))

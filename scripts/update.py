@@ -37,7 +37,10 @@ def docker(*args, **kwargs):
 
 
 def inspect(kind, name):
-    return json.loads(docker(kind, 'inspect', name, capture_output=True, text=True).stdout)[0]
+    try:
+        return json.loads(docker(kind, 'inspect', name, capture_output=True, text=True).stdout)[0]
+    except subprocess.CalledProcessError:
+        raise ValueError(f'Nie znaleziono {kind}: {name}') from None
 
 
 def version(tag):
@@ -96,15 +99,60 @@ def pull(image, attempts=3):
             time.sleep(5 * (attempt + 1))
 
 
-def require_free_space(min_gb, paths=('/opt', '/var/lib/docker')):
+def has_root_password():
+    """Legacy installations may run with MARIADB_RANDOM_ROOT_PASSWORD and no known root password."""
+    if not inspect('container', 'blocky-db')['State']['Running']:
+        raise RuntimeError('blocky-db nie działa; nie wykonuję zrzutu bazy')
+    try:
+        docker('exec', 'blocky-db', 'sh', '-c', 'test -n "$MARIADB_ROOT_PASSWORD"',
+               capture_output=True, text=True)
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
+def dump_database(output):
+    """Dump the blocky schema as root, or as its owner when the root password is unknown.
+
+    Only the `blocky` database is dumped: accounts and grants come from mariadb.env, which
+    the backup already contains, and restoring them from a dump would roll every password
+    back to the state of the backup. Returns the scope recorded next to the dump.
+    """
+    if has_root_password():
+        command = ('MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb-dump -u root '
+                   '--databases blocky --single-transaction --routines --events --triggers')
+    else:
+        print('Brak MARIADB_ROOT_PASSWORD w kontenerze bazy: zrzut wykonuje właściciel bazy blocky '
+              '(bez procedur i zdarzeń).', file=sys.stderr, flush=True)
+        command = ('MYSQL_PWD="$MARIADB_PASSWORD" exec mariadb-dump -u blocky '
+                   '--single-transaction blocky')
+    docker('exec', 'blocky-db', 'sh', '-c', command, stdout=output)
+    return 'blocky-only'
+
+
+def data_size(name):
+    """Size of a service's data directory in KiB, or None when it cannot be measured."""
+    try:
+        output = docker('exec', name, 'du', '-sk', SERVICES[name][1], capture_output=True, text=True).stdout
+        return int(output.split()[0])
+    except (subprocess.CalledProcessError, ValueError, IndexError):
+        return None
+
+
+def require_free_bytes(min_bytes, paths):
     """Abort before touching services when the backup or image storage is nearly full."""
     for path in paths:
         try:
             usage = shutil.disk_usage(path)
         except OSError:
             continue
-        if usage.free < min_gb * 1024 ** 3:
-            raise ValueError(f'Za mało wolnego miejsca w {path}: wymagane co najmniej {min_gb} GiB')
+        if usage.free < min_bytes:
+            raise ValueError(f'Za mało wolnego miejsca w {path}: wymagane co najmniej '
+                             f'{min_bytes / 1024 ** 3:.1f} GiB')
+
+
+def require_free_space(min_gb, paths=('/opt', '/var/lib/docker')):
+    require_free_bytes(min_gb * 1024 ** 3, paths)
 
 
 def prune_history(args):
@@ -138,7 +186,7 @@ def validate_container(name, container):
     if not (image.startswith(allowed) or managed):
         raise ValueError(f'{name}: nieoczekiwany obraz')
     if not container['State']['Running']:
-        raise ValueError(f'{name}: kontener musi działać przed aktualizacją')
+        raise ValueError(f'{name}: kontener musi działać przed aktualizacją (docker start {name})')
     if not any(m.get('Name') == volume and m['Destination'] == target
                for m in container['Mounts']):
         raise ValueError(f'{name}: nieoczekiwany wolumen danych')
@@ -164,7 +212,13 @@ def create_payload(container, old_image, new_image):
             else:
                 config.pop(key, None)
     defaults = dict(value.split('=', 1) for value in new_defaults.get('Env', []) if '=' in value)
-    defaults.update(value.split('=', 1) for value in config.get('Env', []) if '=' in value)
+    old_env = dict(value.split('=', 1) for value in old_defaults.get('Env', []) if '=' in value)
+    # Wartości odziedziczone ze starego obrazu ustępują domyślnym nowego (np. MARIADB_VERSION);
+    # jawne ustawienia operatora — inne niż domyślne starego obrazu — zostają.
+    explicit = {key: value for key, value in
+                (item.split('=', 1) for item in config.get('Env', []) if '=' in item)
+                if old_env.get(key) != value}
+    defaults.update(explicit)
     config['Env'] = [f'{key}={value}' for key, value in defaults.items()]
     if config.get('Hostname') == container['Id'][:12]:
         config.pop('Hostname')
@@ -240,13 +294,31 @@ def ready(name, timeout=600):
     raise RuntimeError(f'{name}: przekroczono czas startu; sprawdź docker logs {name}')
 
 
-def rollback_blocky(previous, created, name):
+def try_remove(name):
+    """Remove a container that a failed create may have left behind; absence is fine."""
+    try:
+        docker('rm', '-f', name)
+    except subprocess.CalledProcessError:
+        pass
+
+
+def restart_policy(container):
+    """The container's own restart policy, in `docker update --restart=` syntax."""
+    policy = (container.get('HostConfig') or {}).get('RestartPolicy') or {}
+    name = policy.get('Name') or 'no'
+    if name == 'on-failure' and policy.get('MaximumRetryCount'):
+        return f"on-failure:{policy['MaximumRetryCount']}"
+    return name
+
+
+def rollback_blocky(previous, created, name, policy='unless-stopped'):
     """Blocky keeps no migrated state, so returning to the previous container is safe."""
     try:
         docker('rm', '-f', created)
     except subprocess.CalledProcessError:
         pass
     docker('rename', previous, name)
+    docker('update', f'--restart={policy}', name)
     docker('start', name)
     ready(name)
 
@@ -300,8 +372,10 @@ def main():
         raise ValueError('Uruchom jako root')
     if os.environ.get('DOCKER_HOST') or os.environ.get('DOCKER_CONTEXT'):
         raise ValueError('Aktualizator obsługuje tylko lokalny Docker')
-    context = docker('context', 'inspect', capture_output=True, text=True)
-    if json.loads(context.stdout)[0]['Endpoints']['docker']['Host'] != 'unix:///var/run/docker.sock':
+    context = docker('context', 'show', capture_output=True, text=True).stdout.strip()
+    endpoint = docker('context', 'inspect', '--format', '{{.Endpoints.docker.Host}}', context,
+                      capture_output=True, text=True).stdout.strip()
+    if endpoint != 'unix:///var/run/docker.sock':
         raise ValueError('Aktualizator wymaga lokalnego /var/run/docker.sock')
     os.umask(0o077)
     with open('/run/blockysetup-update.lock', 'w') as lock:
@@ -311,7 +385,12 @@ def main():
 
 def run_update(args):
     allow_major = getattr(args, 'allow_major', False)
-    containers = {name: inspect('container', name) for name in SERVICES}
+    containers = {}
+    for name in SERVICES:
+        try:
+            containers[name] = inspect('container', name)
+        except ValueError as error:
+            raise ValueError(f'{error}. Przerwana aktualizacja? Odtwórz kontenery: bash migrate.sh --apply') from None
     for name, container in containers.items():
         validate_container(name, container)
     db_version = docker('exec', 'blocky-db', 'mariadbd', '--version', capture_output=True, text=True).stdout
@@ -354,10 +433,13 @@ def run_update(args):
         print('Wszystkie obrazy są aktualne. Nie restartowano usług.')
         return
     payloads = {name: create_payload(containers[name], old_images[name], new_images[name]) for name in changed}
-    # Validate against precisely the current mounts, including /root/blocky.
-    docker('run', '--rm', '--network', 'host', '--volumes-from', 'blocky:ro',
-           '--entrypoint', '/app/blocky', new_images['blocky']['Id'],
-           'validate', '--config', '/app/config.yml')
+    if 'blocky' in changed:
+        # Validate against precisely the current mounts, including /root/blocky.
+        docker('run', '--rm', '--network', 'host', '--volumes-from', 'blocky:ro',
+               '--entrypoint', '/app/blocky', new_images['blocky']['Id'],
+               'validate', '--config', '/app/config.yml')
+    # Rozmiar katalogów danych mierzymy, zanim cokolwiek zatrzymamy.
+    data_sizes = {name: data_size(name) for name in ('blocky-db', 'blocky-grafana') if name in changed}
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     backup = Path(BACKUP_ROOT) / stamp
     backup.mkdir(parents=True, mode=0o700)
@@ -374,28 +456,39 @@ def run_update(args):
     (backup / 'plan.json').write_text(json.dumps(targets, indent=2))
     print(f'Kopia: {backup}', flush=True)
     with (backup / 'mariadb.sql').open('wb') as output:
-        docker('exec', 'blocky-db', 'sh', '-c',
-               'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb-dump -u root '
-               '--all-databases --single-transaction --routines --events --triggers', stdout=output)
+        scope = dump_database(output)
     if not (backup / 'mariadb.sql').stat().st_size:
         raise ValueError('Pusta kopia bazy; aktualizacja przerwana')
+    # Zakres zapisujemy obok zrzutu: restore.sh nie może zgadywać, co zawiera kopia.
+    (backup / 'mariadb.sql.scope').write_text(f'{scope}\n')
     api = docker('version', '--format', '{{.Server.APIVersion}}', capture_output=True, text=True).stdout.strip()
     for name in changed:
         previous = f'{name}-before-{stamp}'
+        policy = restart_policy(containers[name])
         print(f'Aktualizacja {name}...', flush=True)
         docker('stop', '--timeout', '60', name)
         # These copies are made while the writers are stopped; safe for migration rollback.
         try:
             if name in ('blocky-db', 'blocky-grafana'):
+                size = data_sizes.get(name)
+                if size is not None:
+                    require_free_bytes(size * 1024 + DEFAULT_MIN_FREE_GB * 1024 ** 3, ('/opt',))
                 docker('cp', f'{name}:{SERVICES[name][1]}', str(backup / (name + '-data')))
         except BaseException:
+            # Nieudana kopia nie może zostawić pełnego dysku ani półproduktu w katalogu kopii.
+            shutil.rmtree(backup / (name + '-data'), ignore_errors=True)
             docker('start', name)
             raise
         docker('rename', name, previous)
+        # Archiwalny kontener nie może wstać razem z nowym po restarcie hosta.
+        docker('update', '--restart=no', previous)
         try:
             created = create_container(name, payloads[name], api)
         except BaseException:
+            # A partially created container can still hold the name; clear it first.
+            try_remove(name)
             docker('rename', previous, name)
+            docker('update', f'--restart={policy}', name)
             docker('start', name)
             raise
         try:
@@ -404,7 +497,7 @@ def run_update(args):
         except BaseException:
             if name == 'blocky':
                 try:
-                    rollback_blocky(previous, created, name)
+                    rollback_blocky(previous, created, name, policy)
                 except BaseException:
                     print(f'Blocky nie przeszedł kontroli gotowości, a powrót do {previous} też się '
                           f'nie powiódł. Kopia: {backup}', file=sys.stderr)
@@ -415,7 +508,6 @@ def run_update(args):
             print(f'Przerwano. Poprzedni kontener: {previous}. Kopia: {backup}. '
                   f'Nie uruchamiaj starszej wersji na zmigrowanych danych.', file=sys.stderr)
             raise
-        docker('update', '--restart=no', previous)
     prune_history(args)
     print('Gotowe. Sprawdź historię i wykresy w Grafanie. Stare kontenery i kopie zachowano.')
 

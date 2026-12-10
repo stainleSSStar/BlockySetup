@@ -1,4 +1,7 @@
+import contextlib
+import fcntl
 import importlib.util
+import io
 from pathlib import Path
 import tempfile
 import types
@@ -31,6 +34,77 @@ class RetentionTests(unittest.TestCase):
             removed = r.prune_directories(root, 1, dry_run=True)
             self.assertEqual(len(removed), 1)
             self.assertTrue((root / '20260101T000000000000Z').exists())
+
+    def test_mixed_stamp_widths_sort_chronologically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for stamp in ('20260101T000000Z', '20260101T000000123456Z', '20260102T000000000000Z'):
+                (root / stamp).mkdir()
+            removed = r.prune_directories(root, 1)
+            self.assertEqual(removed, [str(root / '20260101T000000123456Z'),
+                                       str(root / '20260101T000000Z')])
+            self.assertTrue((root / '20260102T000000000000Z').exists())
+
+    def test_cleanup_lock_is_shared_with_the_updater(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'lock'
+            holder = open(path, 'w')
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            self.assertIsNone(r.acquire_lock(str(path)))
+            holder.close()
+            handle = r.acquire_lock(str(path))
+            self.assertIsNotNone(handle)
+            handle.close()
+
+    def test_lock_is_held_for_the_whole_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / 'lock')
+            original = r.acquire_lock
+            held = []
+
+            def fake_prune(root, keep, dry_run=False):
+                # Druga sesja nie może zdobyć blokady w trakcie sprzątania.
+                probe = open(path, 'w')
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                except OSError:
+                    held.append(True)
+                finally:
+                    probe.close()
+                return []
+
+            argv = ['retention.py', '--backups', tmp, '--keep-backups', '1']
+            with patch.object(r, 'acquire_lock', lambda: original(path)), \
+                    patch.object(r, 'prune_directories', fake_prune), \
+                    patch.object(r.sys, 'argv', argv), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                r.main()
+            self.assertEqual(held, [True])
+            handle = original(path)
+            self.assertIsNotNone(handle)
+            handle.close()
+
+    def test_cleanup_is_skipped_while_the_updater_holds_the_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / 'lock')
+            original = r.acquire_lock
+            holder = open(path, 'w')
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            calls = []
+
+            def fake_prune(*args, **kwargs):
+                calls.append(args)
+                return []
+
+            argv = ['retention.py', '--backups', tmp]
+            with patch.object(r, 'acquire_lock', lambda: original(path)), \
+                    patch.object(r, 'prune_directories', fake_prune), \
+                    patch.object(r.sys, 'argv', argv), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(r.main(), 1)
+            holder.close()
+            self.assertEqual(calls, [])
 
     def test_missing_directory_is_not_an_error(self):
         self.assertEqual(r.prune_directories('/nonexistent/blocky-backups', 5), [])

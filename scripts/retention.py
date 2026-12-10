@@ -7,6 +7,7 @@ everything after a power cut. Only entries created by BlockySetup are touched:
 timestamped backup directories and stopped `NAZWA-before-DATA` containers.
 """
 import argparse
+import fcntl
 import json
 import re
 import shutil
@@ -16,6 +17,28 @@ from pathlib import Path
 
 STAMP = re.compile(r"^\d{8}T\d{6,18}Z$")
 RETIRED = re.compile(r"^(blocky|blocky-db|blocky-prometheus|blocky-grafana)-before-(\d{8}T\d{6,18}Z)$")
+# Ta sama blokada, którą trzyma update.py: sprzątanie nie może kasować kopii w trakcie zapisu.
+LOCK_PATH = "/run/blockysetup-update.lock"
+
+
+def stamp_key(stamp):
+    """Numeric value of a UTC stamp; mixed widths (6-18 time digits) still sort chronologically."""
+    digits = stamp.replace("T", "").replace("Z", "")
+    return int(digits) if digits.isdigit() else -1
+
+
+def acquire_lock(path=LOCK_PATH):
+    """Return an exclusive lock handle, or None when another update holds it."""
+    try:
+        handle = open(path, "w")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
 
 
 def prune_directories(root, keep, dry_run=False):
@@ -25,7 +48,7 @@ def prune_directories(root, keep, dry_run=False):
         return []
     entries = sorted((path for path in root.iterdir()
                       if path.is_dir() and not path.is_symlink() and STAMP.match(path.name)),
-                     key=lambda path: path.name, reverse=True)
+                     key=lambda path: stamp_key(path.name), reverse=True)
     removed = []
     for path in entries[keep:]:
         if not dry_run:
@@ -51,7 +74,7 @@ def prune_containers(keep, dry_run=False):
     """Remove all but the `keep` newest stopped retired containers of each service."""
     removed = []
     for service, entries in sorted(list_retired().items()):
-        for _, name in sorted(entries, reverse=True)[keep:]:
+        for _, name in sorted(entries, key=lambda item: stamp_key(item[0]), reverse=True)[keep:]:
             if not dry_run:
                 subprocess.run(["docker", "rm", name], check=True, capture_output=True, text=True)
             removed.append(name)
@@ -70,17 +93,30 @@ def main():
     args = parser.parse_args()
     if args.keep_backups < 1 or args.keep_containers < 1:
         raise ValueError("Liczba zachowywanych kopii musi być dodatnia")
-    report = {"backups": {}, "containers": []}
-    for root in args.backups:
-        report["backups"][str(root)] = prune_directories(root, args.keep_backups, args.dry_run)
-    if args.containers:
-        report["containers"] = prune_containers(args.keep_containers, args.dry_run)
+    lock = None
+    if not args.dry_run:
+        # Uchwyt musi zostać w zmiennej: flock jest zwalniany razem z zamknięciem fd, więc obiekt
+        # tymczasowy z `acquire_lock() is None` oddawałby blokadę przed rozpoczęciem sprzątania.
+        lock = acquire_lock()
+        if lock is None:
+            print("Inna aktualizacja BlockySetup działa albo brak dostępu do blokady; pomijam sprzątanie.",
+                  file=sys.stderr)
+            return 1
+    try:
+        report = {"backups": {}, "containers": []}
+        for root in args.backups:
+            report["backups"][str(root)] = prune_directories(root, args.keep_backups, args.dry_run)
+        if args.containers:
+            report["containers"] = prune_containers(args.keep_containers, args.dry_run)
+    finally:
+        if lock is not None:
+            lock.close()
     print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main() or 0)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Nie udało się posprzątać historii ({type(error).__name__}).", file=sys.stderr)
         sys.exit(1)
