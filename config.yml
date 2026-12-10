@@ -68,6 +68,9 @@ caching:
   prefetching: true
   prefetchExpires: 2h
   prefetchThreshold: 5
+  # Limit domen śledzonych do prefetchu (0 = bez limitu). Bez niego mapa prefetchu rośnie
+  # bez końca, tak jak cache przed ustawieniem maxItemsCount.
+  prefetchMaxItemsCount: 10000
   cacheTimeNegative: 30m
   # Miękki limit wpisów cache (0 = bez limitu). Chroni Raspberry Pi przed nieograniczonym
   # wzrostem pamięci, gdy w oknie maxTime pojawi się bardzo dużo unikalnych domen.

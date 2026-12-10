@@ -70,6 +70,13 @@ Hasła i konfiguracja produkcyjna powstają poza checkoutem repozytorium.
 Ponowna instalacja zachowuje hasła oraz wolumeny. Zmiana `GF_SECURITY_ADMIN_PASSWORD` w env nie resetuje
 hasła już istniejącego użytkownika w bazie Grafany.
 
+Odtwarzanie (`restore.sh --grafana`) wymaga w kopii `grafana.db` z niepustym schematem
+(co najmniej jedna tabela i tabela `user`) oraz zgodności `PRAGMA quick_check`; pusta albo
+zerobajtowa baza jest odrzucana, bo Grafana wstałaby na świeżej bazie i przeszła `/api/health`.
+Przy odtwarzaniu zrzutu `all-databases` wracają stare hasła z `mysql.user`, a `grafana.env`
+pozostaje bez zmian — skrypt ostrzega, że źródło danych `BlockyLogs` czyta hasło z `grafana.env`
+i przestanie działać, dopóki hasła nie wrócą do spójności.
+
 ## Kontenery monitoringu
 
 `install.sh` tworzy `blocky-db`, `blocky-prometheus` i `blocky-grafana` z `--pids-limit`
@@ -117,6 +124,10 @@ Cel zadania `blocky` w `prometheus.yml` instalator renderuje z `ports.http`: prz
 `ports.http: 192.168.x.x:4000` Prometheus zbiera metryki z tego adresu, a nie ze sztywnego
 `127.0.0.1:4000`. Gdy adres zmienisz później ręcznie, `update.sh` ostrzeże o rozjazdzie — metryki
 znikają bez błędu, więc sprawdź `up{job="blocky"}`.
+
+Cel jest renderowany także dla adresu IPv6 (w nawiasach, np. `[fd00::5]:4000`) i dla nazwy
+hosta, a parser obsługuje zarówno listę inline, jak i blokową oraz kilka celów w zadaniu —
+podmienia wyłącznie cele zadania `blocky`, zostawiając pozostałe zadania i komentarze.
 
 Nie włączaj `prometheus.enableClientLabel` na instalacji, której `ports.http` jest dostępny z LAN:
 `{clientID}` z DoH podaje klient i nikt go nie uwierzytelnia, więc każdy host w sieci może tworzyć

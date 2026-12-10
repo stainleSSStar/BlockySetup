@@ -31,10 +31,21 @@ Flagi instalatora:
 | `--with-watchdog` | instaluje i włącza timer systemd pilnujący kontenerów |
 | `--with-update-timer` | instaluje i włącza cotygodniowe sprawdzanie dostępnych aktualizacji |
 | `--units-only` | instaluje wyłącznie jednostki systemd i kończy pracę — bez odtwarzania kontenerów, bez zmian w konfiguracji i bez kontroli zegara |
+| `--recover-data` | zezwala na automatyczne odtworzenie kontenera `blocky-db` z zachowanego kontenera `NAZWA-before-DATA` na osieroconym wolumenie; bez tej flagi instalator odmawia (starszy obraz na zmigrowanym wolumenie) |
+| `--allow-no-dns` | pozwala zakończyć instalację, gdy końcowa sonda DNS zawiedzie na świeżej instalacji; domyślnie skrypt wycofuje konfigurację i kończy się błędem |
+| `-h`, `--help` | wypisuje użycie i kończy pracę bez żadnych zmian; nieznana flaga kończy pracę błędem zamiast uruchamiać instalację |
 
 Na działającym serwerze watchdog włączysz bez przerywania usług:
 `bash install.sh --units-only --with-watchdog`. Pełny `install.sh --with-watchdog` odtwarza
 przy okazji kontenery monitoringu na ich dotychczasowych wolumenach i obrazach.
+
+Instalator sprawdza własność repozytorium przed zainstalowaniem jednostek systemd — w trybie
+`--units-only` i w pełnym przebiegu z `--with-watchdog` / `--with-update-timer`: katalog
+repozytorium, katalogi `scripts/` i `systemd/`, `update.sh` i wszystkie skrypty wykonywane
+jako root muszą należeć do roota i nie mogą być zapisywalne dla grupy ani innych
+użytkowników, a `update.sh` musi mieć bit wykonania (timer uruchamia go przez `exec`).
+Świeża instalacja wymaga też działającej sondy DNS po starcie Blocky: bez niej skrypt
+wycofuje konfigurację i kończy się błędem, chyba że podasz `--allow-no-dns`.
 
 ## Dodanie monitoringu do istniejącego Blocky
 
@@ -182,6 +193,17 @@ sed -n 's/^GF_SECURITY_ADMIN_PASSWORD=//p' /opt/blocky/monitoring/grafana.env
 ```
 
 Jeżeli Grafana już wcześniej działała, użyj jej dotychczasowego hasła; powyższy plik go nie resetuje.
+
+Jeżeli Grafana już istnieje, a `/opt/blocky/monitoring/grafana.env` nie zawiera
+`GF_SECURITY_ADMIN_PASSWORD`, instalator **odmawia** startu: hasło administratora siedzi w bazie
+Grafany i nowe niczego w niej nie zmieni. Odtwórz plik z kopii albo ustaw hasło ręcznie
+i dopisz je do pliku:
+
+```bash
+docker exec -it blocky-grafana grafana cli admin reset-admin-password 'NOWE_HASŁO'
+printf 'GF_SECURITY_ADMIN_PASSWORD=NOWE_HASŁO\n' >> /opt/blocky/monitoring/grafana.env
+```
+
 W **Dashboards → Blocky** znajdziesz dwa gotowe panele. Nie trzeba dodawać źródeł danych ani importować ID.
 Statystyki zaczynają się od uruchomienia Prometheusa; historia DNS od włączenia `queryLog`.
 Historia jest zapisywana co 10 sekund i przechowywana 7 dni; panele odświeżają się co 15 sekund.
@@ -391,15 +413,23 @@ zainicjalizował wolumen, i z hasłem już wpisanym do `mariadb.env` — a dopie
 instalator:
 
 ```bash
-docker run -d --name blocky-db --restart unless-stopped --network host \
+docker run -d --name blocky-db --restart unless-stopped \
+  -p 127.0.0.1:3307:3306 \
   --env-file /opt/blocky/monitoring/mariadb.env \
   --mount type=volume,src=blocky_db_data,dst=/var/lib/mysql OBRAZ_WOLUMENU
 bash /root/BlockySetup/install.sh
 ```
 
+Kontener musi wystawiać port `127.0.0.1:3307` — DSN w `config.yml` (dopisuje go
+`configure.py`) wskazuje właśnie ten port, a bez mapowania MariaDB nasłuchiwałby na 3306
+i historia DNS nie zapisywałaby się do czasu ponownego uruchomienia instalatora.
+
 `--recover-data` (opis: „Migracja istniejącego serwera”) dotyczy wyłącznie sytuacji, w której
 zachowany kontener istnieje; tutaj go nie ma, więc flaga niczego nie zmieni. Podniesienie wersji
 silnika bazy na istniejącym katalogu danych jest nieodwracalne — nie podstawiaj nowszego obrazu.
+
+Ta sama zasada obowiązuje teraz w `install.sh`: bez `--recover-data` instalator odmawia
+automatycznego odtworzenia kontenera bazy z zachowanego kontenera.
 
 ## Aktualizacja istniejącego środowiska
 
@@ -418,6 +448,12 @@ bash /root/BlockySetup/update.sh --check
 `--check` wymaga działających czterech kontenerów (czyta ich stan, wolumeny i wersje obrazów),
 ale niczego nie zmienia — także na hoście: zegar sprawdza `time-sync.sh --check`, który tylko
 raportuje stan. Brak synchronizacji jest w tym trybie ostrzeżeniem, nie błędem.
+
+`--check` bierze też tę samą wyłączną blokadę `/run/blockysetup-update.lock`, żeby nie czytać
+stanu w trakcie cudzej aktualizacji: gdy blokadę trzyma `update.sh`, `migrate.sh --apply`,
+`restore.sh`, `install.sh`, `update-docker-engine.sh`, sprzątanie kopii albo watchdog, podgląd
+odmawia startu. Cotygodniowy timer zapisze wtedy porażkę jednostki — to nie jest błąd
+aktualizatora.
 
 Aktualizator wybiera najnowsze stabilne wydania Blocky, Prometheusa i Grafany z oficjalnych
 GitHub Releases. MariaDB dostaje najnowszą poprawkę w **obecnej serii major.minor**
@@ -463,8 +499,9 @@ zrzucie zostaje nadpisany właściwym zakresem: przerwany zrzut zostawia w katal
 Kopie i stare kontenery `NAZWA-before-DATA` nie są automatycznie usuwane po jednej
 aktualizacji; sprzątanie zachowuje ostatnie N wpisów. Kopie zawierają hasła i historię DNS:
 katalog konkretnej kopii (`/opt/blocky-backups/DATA/`) ma tryb 0700. Katalog nadrzędny
-`/opt/blocky-backups` może mieć tryb 0755 — inne lokalne konta zobaczą wtedy nazwy kopii,
-ale nie ich zawartość.
+`/opt/blocky-backups` skrypty również ustawiają na 0700 (`migrate.py` przy zrzucie
+bezpieczeństwa, `update.py` przy zakładaniu katalogu), więc inne lokalne konta nie widzą
+nawet nazw kopii.
 
 Aktualizacja powoduje krótkie przerwy w usługach; DNS podczas wymiany Blocky, zapis historii
 podczas wymiany MariaDB. Grafana może potrzebować kilku minut na migrację bazy; skrypt czeka
@@ -472,6 +509,12 @@ do 10 minut na gotowość każdej usługi. Nie przerywaj go podczas wymiany kont
 
 Konfigurację Blocky waliduje **tylko wtedy, gdy zmienia się obraz Blocky** — aktualizacja samej
 bazy albo Grafany nie jest blokowana przez walidację niezwiązaną z tymi usługami.
+
+Aktualizator i migracja odrzucają kontener `blocky` z wolumenem `blocky_cache` zamontowanym tylko
+do odczytu (Blocky nie zapisałby pobranych list), a tryb zapisu dodatkowo pilnuje, żeby
+`/opt/blocky` należał do roota i miał 0700, a `config.yml` 0644 — także wtedy, gdy żaden obraz
+się nie zmienia. Updater obsługuje też SIGTERM: przerwany przebieg cofa utwardzenie `pprof`
+i podnosi zatrzymany kontener.
 
 Gdy utworzenie kontenera się nie uda — także przy błędzie zmiany nazwy albo wyłączenia autostartu
 kontenera archiwalnego — aktualizator przywraca nazwę, pierwotną politykę restartu, uruchamia
@@ -563,6 +606,10 @@ bash /root/BlockySetup/restore.sh --backup /opt/blocky-backups/DATA --grafana --
 bash /root/BlockySetup/restore.sh --backup /opt/blocky-backups/DATA --all --yes
 ```
 
+Flagi: `--backup KATALOG` (wymagana), `--config`, `--database`, `--grafana`, `--all`, `--yes`
+(zgoda na nadpisanie danych i zmianę portów), `--allow-incomplete-dump` (zrzut bez znacznika
+końca) oraz `--allow-empty-schema` (pusty schemat po imporcie).
+
 Skrypt bierze tę samą blokadę co `update.sh`, `migrate.sh` i `update-docker-engine.sh` — przy
 trwającej aktualizacji odmawia startu, zamiast odtwarzać dane w trakcie wymiany kontenerów.
 Wymaga roota.
@@ -577,15 +624,19 @@ Zakres zrzutu bazy skrypt odczytuje z `mariadb.sql.scope`:
 | Zawartość kopii | Zachowanie `restore.sh --database` |
 |---|---|
 | `blocky-only` (kopie z tej gałęzi) | odtwarza wyłącznie schemat `blocky` — hasła i uprawnienia zostają takie jak teraz |
-| `all-databases` albo stara kopia bez znacznika z `CREATE DATABASE` | odtwarza cały zrzut jako root i **ostrzega**, że tabele uprawnień wrócą do stanu z chwili kopii; wymaga hasła root w kontenerze |
+| `all-databases` | odtwarza cały zrzut jako root i **ostrzega**, że tabele uprawnień wrócą do stanu z chwili kopii; wymaga hasła root w kontenerze |
+| stara kopia bez znacznika | zakres rozpoznaje sam skrypt: `all-databases`, gdy zrzut zawiera schemat `mysql` (instrukcja `USE` albo `CREATE DATABASE` z nazwą `mysql`), w przeciwnym razie `blocky-only` |
 | `incomplete` | **odmawia** — zrzut bazy został przerwany w trakcie aktualizacji |
 | `blocky-only-no-routines` | zrzut właściciela bazy: odtwarza schemat `blocky` i **ostrzega**, że kopia nie ma procedur, zdarzeń i wyzwalaczy |
 
 Po odtworzeniu skrypt sprawdza, czy użytkownik `blocky` loguje się hasłem z `mariadb.env`
-i czy schemat ma tabele; przy pustym schemacie wypisuje ostrzeżenie, przy złym haśle kończy się
-błędem. Kopia katalogu danych `blocky-db-data` nie jest używana przez `restore.sh` — to surowa
-kopia na wypadek ręcznego odzysku (opis: „Aktualizacja istniejącego środowiska”);
-`blocky-grafana-data` jest używana przez `--grafana`.
+obowiązującego po odtworzeniu (ze środowiska kontenera tylko wtedy, gdy pliku nie da się
+odczytać; źródło hasła skrypt wypisuje), a pusty schemat — zero tabel — kończy się błędem,
+chyba że podasz `--allow-empty-schema`. Przed usunięciem schematu skrypt wymaga też, żeby
+zrzut zawierał tabelę `log_entries`, jeśli żywa baza ją ma: odtworzenie kopii bez historii
+DNS nie może przejść jako sukces. Kopia katalogu danych `blocky-db-data` nie jest używana
+przez `restore.sh` — to surowa kopia na wypadek ręcznego odzysku (opis: „Aktualizacja
+istniejącego środowiska”); `blocky-grafana-data` jest używana przez `--grafana`.
 
 Przed importem bazy skrypt zatrzymuje Blocky i wykonuje **zrzut bezpieczeństwa** bieżącego stanu
 do `/opt/blocky-backups/pre-restore-DATA/` (katalog 0700; `mariadb.sql.scope` powstaje najpierw jako
@@ -594,6 +645,10 @@ i z uruchomionym Blocky. **Nieudany import zostawia Blocky zatrzymany** — baza
 odtworzona, a start na niepełnych tabelach utrudniłby powrót; skrypt wypisuje wtedy ścieżkę zrzutu
 bezpieczeństwa i polecenie powrotu
 (`bash restore.sh --backup /opt/blocky-backups/pre-restore-DATA --database --yes`).
+
+Katalog bezpieczeństwa zawiera też `mariadb.env` obowiązujący w chwili zrzutu — powrót
+z `pre-restore-DATA` loguje się hasłem z tej kopii, a nie bieżącym plikiem.
+
 Odtworzenie wolumenu Grafany ma cztery kroki: kopia trafia do `.restore-tmp` i tam dostaje
 właściciela z obrazu kontenera (dzięki temu działają też kopie zrobione `docker cp` bez `-a`), stare
 dane jadą do `.restore-old`, nowe zajmują ich miejsce samymi `rename`, a Grafana startuje — dopiero
@@ -620,17 +675,27 @@ w kopii różnią się od aktywnej konfiguracji, skrypt wymaga `--yes` — zmian
 całej sieci. `--config` odtwarza razem z `config.yml` także `monitoring/mariadb.env` (DSN niesie
 hasło), a celowo zatrzymanego Blocky'ego nie uruchamia.
 
+Skrypt wymaga ponadto, żeby **żywy** kontener `blocky` montował `/opt/blocky/config.yml`
+w `/app/config.yml` — inaczej odtwarzałby plik, którego Blocky nie używa. Przerwanie sygnałem
+(INT/TERM) cofa parę `config.yml` + `mariadb.env` razem, tak samo jak błąd zapisu, a po udanym
+zapisie tryb pliku wraca do 0644 (katalog 0700).
+
 Przed importem skrypt **usuwa schemat `blocky`** (`DROP DATABASE IF EXISTS blocky`, a gdy zrzut nie
 zawiera `CREATE DATABASE` — zakłada pusty): import na istniejący schemat zostawiłby tabele i wiersze,
 których nie ma w kopii. Nieudane usunięcie schematu kończy pracę z uruchomionym Blocky'm i bez
 importu; nieudane ponowne utworzenie zostawia Blocky zatrzymany i wskazuje zrzut bezpieczeństwa.
 
 Zrzut bez znacznika końca (`-- Dump completed on`) jest traktowany jako ucięty: `restore.sh`
-odmawia, chyba że podasz `--allow-incomplete-dump`. Kopia `blocky-grafana-data` przechodzi kontrolę
-`PRAGMA quick_check` bazy `grafana.db`, a po odtworzeniu skrypt porównuje rozmiar bazy w wolumenie
-z kopią — Grafana, która wstała ze świeżą bazą zamiast odtworzonej, powoduje powrót do
-`.restore-old`. Skrypt wymaga lokalnego Dockera i programu `python3` (z PyYAML) dla `--config`
-i `--grafana`.
+odmawia, chyba że podasz `--allow-incomplete-dump`. Kopia `blocky-grafana-data` musi zawierać
+`grafana.db` z niepustym schematem (co najmniej jedna tabela i tabela `user`) i przechodzi
+kontrolę `PRAGMA quick_check` — pusta albo zerobajtowa baza jest odrzucana, bo Grafana wstałaby
+na świeżej bazie i przeszła `/api/health`. Po odtworzeniu skrypt liczy wiersze w tabelach
+`dashboard` i `datasource` — w kopii i w wolumenie — i wycofuje odtworzenie tylko wtedy, gdy
+kopia ma wiersze, a wolumen nie ma żadnego, czyli Grafana wstała ze świeżą bazą zamiast
+odtworzonej; częściowej utraty wierszy to porównanie nie wykrywa. Kontrolę rozmiaru stosuje
+wyłącznie wtedy, gdy liczb wierszy nie da się odczytać. W pierwszym przypadku skrypt wraca do
+`.restore-old`, a legalna kompakcja bazy go nie wywołuje. Skrypt wymaga lokalnego Dockera
+i programu `python3` (z PyYAML) dla `--config` i `--grafana`.
 
 ## Wdrożenie na produkcji — procedura
 
@@ -639,15 +704,34 @@ Blocky (także konfiguracji wygenerowanej przez `configure.py`); **nie były uru
 na docelowym systemie**. Całą procedurę wykonuj jako root, w oknie serwisowym. Przy wdrożeniu na
 żywym serwerze:
 
-1. Zrób kopię w układzie, który rozumie `restore.sh` — katalog z podkatalogiem `config/`
-   oraz plikami `mariadb.sql` i `mariadb.sql.scope`:
+1. Zrób kopię w układzie, który rozumie `restore.sh` — katalog z podkatalogiem `config/`,
+   plikami `mariadb.sql` i `mariadb.sql.scope` oraz metadanymi `containers.json` i `plan.json`
+   (bez nich `--config` odrzuci kopię):
 
    ```bash
-   DATA=/opt/blocky-backups/$(date -u +%Y%m%dT%H%M%S)
+   DATA=/opt/blocky-backups/$(date -u +%Y%m%dT%H%M%S%6NZ)
    mkdir -p "$DATA" && chmod 700 "$DATA"
    cp -a /opt/blocky "$DATA/config"
    docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump -u root --databases blocky --single-transaction --routines --events --triggers' > "$DATA/mariadb.sql"
    printf 'blocky-only\n' > "$DATA/mariadb.sql.scope"
+   # Metadane w formacie update.py: słownik {nazwa: docker inspect} i {nazwa: obraz}
+   python3 - "$DATA" <<'PY'
+   import json, subprocess, sys
+   from pathlib import Path
+
+   target = Path(sys.argv[1])
+   containers, plan = {}, {}
+   for name in ('blocky', 'blocky-db', 'blocky-prometheus', 'blocky-grafana'):
+       inspected = subprocess.run(['docker', 'inspect', name], capture_output=True, text=True)
+       if inspected.returncode == 0:
+           containers[name] = json.loads(inspected.stdout)[0]
+       image = subprocess.run(['docker', 'inspect', '--format', '{{.Config.Image}}', name],
+                              capture_output=True, text=True)
+       if image.returncode == 0:
+           plan[name] = image.stdout.strip()
+   (target / 'containers.json').write_text(json.dumps(containers, indent=2))
+   (target / 'plan.json').write_text(json.dumps(plan, indent=2))
+   PY
    ```
 
    Zrzut wszystkich baz też jest dopuszczalny, ale `restore.sh` ostrzeże, że przywraca
@@ -674,6 +758,7 @@ na docelowym systemie**. Całą procedurę wykonuj jako root, w oknie serwisowym
    obrazie i wersji nie zmienia.
 7. Jeśli coś pójdzie nie tak, masz `restore.sh --backup "$DATA" --config`, zachowane kontenery
    `NAZWA-before-DATA` oraz kopię z punktu 1.
+   Kopia z punktu 1 ma już `containers.json` i `plan.json`, więc `--config` ją przyjmie.
 
 ## Synchronizacja czasu
 
