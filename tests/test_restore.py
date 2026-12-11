@@ -142,7 +142,21 @@ case "$1" in
       *skip-column-names*) [ "$FAKE_VERIFY" = ok ] || exit 1; echo "${FAKE_TABLES:-3}"; exit 0 ;;
       *'DROP DATABASE'*) [ "$FAKE_SCHEMA_DROP" = ok ] && exit 0 || exit 1 ;;
       *'CREATE DATABASE'*) [ "$FAKE_SCHEMA_CREATE" = ok ] && exit 0 || exit 1 ;;
-      *log_entries*) printf '%s\n' "${FAKE_LIVE_LOG_ENTRIES:-0}"; exit 0 ;;
+      *information_schema*log_entries*)
+        # Zapytanie o żywą tabelę: atrapa odtwarza zachowanie serwera, a nie zwraca
+        # gotowej liczby dla każdej komendy ze słowem log_entries.
+        case "${FAKE_LIVE_LOG_ENTRIES}" in
+          fail) printf '%s\n' 'ERROR 1146 (42S02): Table does not exist' >&2; exit 1 ;;
+          garbage) printf '%s\n' 'nie-liczba'; exit 0 ;;
+          *)
+            # Backtick w SQL to cudzysłów identyfikatora: `blocky` nie jest kolumną
+            # information_schema.tables, więc takie zapytanie kończy się błędem.
+            case "$*" in
+              *'`'*) printf '%s\n' 'ERROR 1054 (42S22): Unknown column in where clause' >&2; exit 1 ;;
+            esac
+            printf '%s\n' "${FAKE_LIVE_LOG_ENTRIES:-0}"
+            exit 0 ;;
+        esac ;;
       *) [ "$FAKE_RESTORE" = ok ] && exit 0 || exit 1 ;;
     esac
     ;;
@@ -314,6 +328,11 @@ class RestoreTests(unittest.TestCase):
         return [call for call in self.calls()
                 if call.startswith(('stop', 'start', 'restart')) or 'blockysetup:swap' in call
                 or 'mariadb-dump' in call]
+
+    def control_query_calls(self):
+        """Wywołania z zapytaniem o żywą tabelę log_entries."""
+        return [call for call in self.calls()
+                if 'information_schema' in call and 'log_entries' in call]
 
     def write_config_backup(self, text=BACKUP_CONFIG, env=None, cache_volume='blocky_cache'):
         (self.backup / 'config').mkdir(exist_ok=True)
@@ -1151,6 +1170,85 @@ class RestoreTests(unittest.TestCase):
                                   fixtures=('blocky-db',), fake_live_log_entries='1')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('DROP DATABASE', self.log_text())
+
+    def test_live_log_entries_query_uses_quoted_literals(self):
+        # Zapytanie o żywą tabelę musi używać literałów tekstowych: backtick w SQL to
+        # cudzysłów identyfikatora, a `blocky` nie jest kolumną information_schema.tables.
+        (self.backup / 'mariadb.sql').write_text(
+            dump_text('CREATE TABLE `log_entries` (`id` int);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        queries = self.control_query_calls()
+        self.assertEqual(len(queries), 1)
+        self.assertIn("table_schema = 'blocky'", queries[0])
+        self.assertIn("table_name = 'log_entries'", queries[0])
+        self.assertNotIn('`', queries[0])
+
+    def test_failed_live_log_entries_query_aborts_before_the_drop(self):
+        # Zapytanie, które się nie wykonało, nie może przejść jako "nie ma log_entries".
+        (self.backup / 'mariadb.sql').write_text(
+            dump_text('CREATE TABLE `log_entries` (`id` int);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie udało się sprawdzić tabeli log_entries', result.stderr)
+        self.assertNotIn('DROP DATABASE', self.log_text())
+        self.assertEqual(self.imports(), [])
+        self.assertEqual(self.mutations(), [])
+
+    def test_unparsable_live_log_entries_query_aborts_before_the_drop(self):
+        # Wynik, którego nie da się odczytać jako liczby, też przerywa odtwarzanie.
+        (self.backup / 'mariadb.sql').write_text(
+            dump_text('CREATE TABLE `log_entries` (`id` int);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='garbage')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie umiem odczytać', result.stderr)
+        self.assertNotIn('DROP DATABASE', self.log_text())
+        self.assertEqual(self.imports(), [])
+        self.assertEqual(self.mutations(), [])
+
+    def test_dump_with_log_entries_only_in_a_comment_is_refused(self):
+        # Komentarz w zrzucie nie definiuje tabeli: bramka musi go odrzucić.
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            '-- MariaDB dump 10.11.6\n-- CREATE TABLE `log_entries` (\nINSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie zawiera tabeli log_entries', result.stderr)
+        self.assertNotIn('DROP DATABASE', self.log_text())
+        self.assertEqual(self.imports(), [])
+        self.assertEqual(self.mutations(), [])
+
+    def test_dump_with_only_inserts_into_log_entries_is_refused(self):
+        # Same dane bez definicji tabeli nie wystarczą: po DROP zniknąłby schemat historii.
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            '-- MariaDB dump 10.11.6\nINSERT INTO `log_entries` VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie zawiera tabeli log_entries', result.stderr)
+        self.assertNotIn('DROP DATABASE', self.log_text())
+        self.assertEqual(self.imports(), [])
+        self.assertEqual(self.mutations(), [])
+
+    def test_allow_missing_log_entries_permits_a_dump_without_the_table(self):
+        # Kopia sprzed włączenia queryLog nie ma tabeli log_entries: flaga omija bramkę.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  '--allow-missing-log-entries', fixtures=('blocky-db',),
+                                  fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--allow-missing-log-entries', result.stderr)
+        self.assertIn('UWAGA', result.stderr)
+        self.assertIn('DROP DATABASE', self.log_text())
+
+    def test_help_lists_the_allow_missing_log_entries_flag(self):
+        result = subprocess.run(['bash', str(ROOT / 'restore.sh'), '--help'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--allow-missing-log-entries', result.stdout + result.stderr)
 
     def test_truncated_config_snapshot_is_refused_before_any_change(self):
         self.write_config_backup()

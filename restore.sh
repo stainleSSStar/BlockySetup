@@ -5,7 +5,7 @@
 set -euo pipefail
 
 usage() {
-    echo 'Użycie: bash restore.sh --backup KATALOG [--config] [--database] [--grafana] [--all] [--yes] [--allow-incomplete-dump] [--allow-empty-schema]' >&2
+    echo 'Użycie: bash restore.sh --backup KATALOG [--config] [--database] [--grafana] [--all] [--yes] [--allow-incomplete-dump] [--allow-empty-schema] [--allow-missing-log-entries]' >&2
 }
 
 # Każdy argument to osobna linia komunikatu.
@@ -14,7 +14,6 @@ die() {
     exit 1
 }
 
-[[ $EUID -eq 0 ]] || { echo 'Uruchom jako root.' >&2; exit 1; }
 backup=''
 do_config=false
 do_database=false
@@ -22,6 +21,7 @@ do_grafana=false
 confirmed=false
 allow_incomplete_dump=false
 allow_empty_schema=false
+allow_missing_log_entries=false
 while [[ $# -gt 0 ]]; do
     case $1 in
         --backup) [[ $# -ge 2 ]] || { usage; exit 2; }; backup=$2; shift 2 ;;
@@ -32,9 +32,13 @@ while [[ $# -gt 0 ]]; do
         --yes) confirmed=true; shift ;;
         --allow-incomplete-dump) allow_incomplete_dump=true; shift ;;
         --allow-empty-schema) allow_empty_schema=true; shift ;;
+        --allow-missing-log-entries) allow_missing_log_entries=true; shift ;;
+        -h|--help) usage; exit 0 ;;
         *) usage; exit 2 ;;
     esac
 done
+# Kontrola roota po parsowaniu: `--help` i błędne wywołanie działają bez uprawnień.
+[[ $EUID -eq 0 ]] || { echo 'Uruchom jako root.' >&2; exit 1; }
 [[ -n $backup && -d $backup ]] || { echo 'Podaj istniejący katalog kopii (--backup).' >&2; exit 1; }
 $do_config || $do_database || $do_grafana || { usage; exit 1; }
 if ($do_database || $do_grafana) && ! $confirmed; then
@@ -288,14 +292,30 @@ if $do_database; then
     fi
     # Żywa baza ma tabelę log_entries: zrzut musi ją zawierać, inaczej po DROP zniknęłaby
     # cała historia DNS. Sprawdzamy to, zanim cokolwiek zmienimy.
-    live_log_entries=$(docker exec blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec mariadb -u $db_user -N -B -e 'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ${bt}blocky${bt} AND table_name = ${bt}log_entries${bt}'" 2>/dev/null || echo '')
-    # Nazwa tabeli musi kończyć się na granicy słowa: `log_entries_archive` to inna
-    # tabela, a `.*log_entries` przyjmowało ją za historię DNS. Backtick bierzemy z ${bt}.
-    log_entries_pattern="CREATE TABLE (IF NOT EXISTS )?${bt}?log_entries${bt}?([ (]|$)|INSERT INTO ${bt}?log_entries${bt}?([ (]|$)"
+    # Nazwy tabel i schematu podajemy jako literały tekstowe w cudzysłowie pojedynczym:
+    # backtick w SQL to cudzysłów identyfikatora, a `blocky` nie jest kolumną
+    # information_schema.tables, więc zapytanie z backtickami kończy się błędem.
+    live_log_entries=$(docker exec blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec mariadb -u $db_user -N -B -e \"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'blocky' AND table_name = 'log_entries'\"" 2>&1) ||
+        die 'Nie udało się sprawdzić tabeli log_entries w żywej bazie; nie odtwarzam.' \
+            "Baza pozostaje nietknięta. Odpowiedź bazy: $live_log_entries"
+    [[ $live_log_entries =~ ^[0-9]+$ ]] ||
+        die 'Zapytanie o tabelę log_entries zwróciło wynik, którego nie umiem odczytać; nie odtwarzam.' \
+            "Baza pozostaje nietknięta. Odpowiedź bazy: $live_log_entries"
+    # Wzorzec musi zaczynać się od CREATE TABLE: komentarz (`-- CREATE TABLE log_entries (`)
+    # i sama instrukcja INSERT nie definiują tabeli, więc zrzut bez definicji nie wystarczy.
+    # Nazwa tabeli musi kończyć się na granicy słowa: `log_entries_archive` to inna tabela.
+    # Backtick bierzemy z ${bt}: w wyrażeniu regularnym jest znakiem dosłownym.
+    log_entries_pattern="^CREATE TABLE (IF NOT EXISTS )?${bt}?log_entries${bt}?([ (]|$)"
     if [[ $live_log_entries =~ ^[1-9][0-9]*$ ]] &&
         ! grep -qiE "$log_entries_pattern" "$dump"; then
-        die "Kopia nie zawiera tabeli log_entries, a żywa baza ją ma; nie odtwarzam." \
-            "Baza pozostaje nietknięta. Zrzut: $dump"
+        if $allow_missing_log_entries; then
+            echo 'UWAGA: zrzut nie zawiera definicji tabeli log_entries, a żywa baza ją ma.' >&2
+            echo 'Odtwarzam mimo to (--allow-missing-log-entries): historia DNS zniknie z bazy.' >&2
+        else
+            die "Kopia nie zawiera tabeli log_entries, a żywa baza ją ma; nie odtwarzam." \
+                "Baza pozostaje nietknięta. Zrzut: $dump" \
+                'Jeśli kopia pochodzi sprzed włączenia queryLog, powtórz z --allow-missing-log-entries.'
+        fi
     fi
 fi
 
