@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 LIVE_CONFIG = 'ports: {dns: 53, http: 4000}\n'
 BACKUP_CONFIG = 'ports: {dns: 53, http: 4000}\n# z kopii\n'
 DUMP_FOOTER = '-- Dump completed on 2026-12-10 12:00:00\n'
+# Sekcja queryLog z DSN-em. Skrypt porównuje hasło z DSN z hasłem w mariadb.env kopii,
+# więc sekcja bez odczytywalnego hasła oznacza odmowę — w teście hasło musi się zgadzać.
+QUERY_LOG = 'queryLog: {type: mysql, target: "blocky:z-kopii@tcp(127.0.0.1:3307)/blocky"}\n'
 
 
 def dump_text(body):
@@ -99,10 +102,37 @@ case "$1" in
           case "$4" in
             blocky-grafana)
               # Grafana ma własny stan: kontener celowo zatrzymany ma zostać zatrzymany.
+              # `fail` udaje awarię demona, `counter_fail` — awarię od drugiego odpytania.
+              [ "$FAKE_GRAFANA_STATE_INSPECT" = fail ] && exit 1
+              if [ "$FAKE_GRAFANA_STATE_INSPECT" = counter_fail ]; then
+                count=$(cat "$FAKE_GRAFANA_INSPECT_COUNT" 2>/dev/null || echo 0)
+                count=$((count + 1))
+                printf '%s\n' "$count" > "$FAKE_GRAFANA_INSPECT_COUNT"
+                [ "$count" -le 1 ] || exit 1
+              fi
               if [ -f "$FAKE_GRAFANA_STATE" ]; then cat "$FAKE_GRAFANA_STATE"; else printf '%s\n' "${FAKE_GRAFANA_RUNNING-true}"; fi
               exit 0 ;;
           esac
-          if [ -f "$FAKE_STATE" ]; then cat "$FAKE_STATE"; else printf '%s\n' "${FAKE_BLOCKY_RUNNING-true}"; fi
+          # Stan trzymamy w pliku: `stopping` oznacza, że kontener jeszcze pracuje,
+          # a kontener zatrzymany (`false`) dopiero po zakończeniu.
+          if [ -f "$FAKE_STATE" ]; then
+            state=$(cat "$FAKE_STATE")
+            if [ "$state" = stopping ]; then
+              # Kontener wciąż się zatrzymuje: .State.Running zostaje true, dopóki
+              # proces nie wyjdzie. Po kilku odpytykach stan się ustabilizuje.
+              count=$(cat "$FAKE_STOPPING_COUNT" 2>/dev/null || echo 0)
+              count=$((count + 1))
+              printf '%s\n' "$count" > "$FAKE_STOPPING_COUNT"
+              if [ "$FAKE_STOP_STUCK" = yes ] || [ "$count" -lt 3 ]; then
+                printf '%s\n' true
+                exit 0
+              fi
+              printf '%s\n' false > "$FAKE_STATE"
+            fi
+            printf '%s\n' "$state"
+            exit 0
+          fi
+          printf '%s\n' "${FAKE_BLOCKY_RUNNING-true}"
           exit 0 ;;
       esac
     fi
@@ -185,17 +215,32 @@ case "$1" in
         # Kontener leży, a klient zwraca błąd: tak wygląda zgubiony klient dockera.
         [ "$FAKE_STOP_FAIL_AFTER_STOP" = yes ] && { printf 'false\n' > "$FAKE_STATE"; exit 1; }
         [ "$FAKE_STOP_NOOP" = yes ] && exit 0
+        # `stopping`: kontener jeszcze działa, dopóki proces nie wyjdzie.
+        if [ "$FAKE_STOP_STOPPING" = yes ]; then printf 'stopping\n' > "$FAKE_STATE"; exit 0; fi
         printf 'false\n' > "$FAKE_STATE"
         # Pauza w trakcie zatrzymywania: test zdąży przerwać skrypt, zanim klient wróci.
         [ -n "$FAKE_STOP_SLEEP" ] && /bin/sleep "$FAKE_STOP_SLEEP"
         exit 0 ;;
       blocky-grafana)
+        [ "$FAKE_GRAFANA_STOP_FAIL" = yes ] && exit 1
+        # Po podmianie stop zawodzi i kontener zostaje w stanie „running”: powrót do
+        # .restore-old nie może przenosić plików bez potwierdzonego zatrzymania.
+        if [ "$FAKE_GRAFANA_STOP_FAIL_AFTER_SWAP" = yes ] && [ -e "$FAKE_DST/.restore-commit" ]; then
+          printf 'true\n' > "$FAKE_GRAFANA_STATE"
+          exit 1
+        fi
         printf 'false\n' > "$FAKE_GRAFANA_STATE"
         exit 0 ;;
     esac
     exit 0 ;;
   ps)
+    [ "$FAKE_PS_FAIL" = yes ] && exit 1
     # Kontenery korzystające z wolumenu: atrapa zwraca listę z FAKE_VOLUME_USERS.
+    # FAKE_VOLUME_BUSY_AFTER_SWAP: wolumen jest zajęty dopiero od rozpoczęcia podmiany —
+    # przed podmianą skrypt ma prawo go zająć.
+    if [ "$FAKE_VOLUME_BUSY_AFTER_SWAP" = yes ] && [ ! -e "$FAKE_DST/.restore-tmp" ]; then
+      exit 0
+    fi
     printf '%s\n' "${FAKE_VOLUME_USERS-}" | sed '/^$/d'
     exit 0 ;;
   restart)
@@ -216,6 +261,16 @@ case "$1" in
         exit 1 ;;
       *skip-column-names*) [ "$FAKE_VERIFY" = ok ] || exit 1; echo "${FAKE_TABLES:-3}"; exit 0 ;;
       *'DROP DATABASE'*) [ "$FAKE_SCHEMA_DROP" = ok ] && exit 0 || exit 1 ;;
+      *information_schema.schemata*)
+        # Stan schematu blocky po nieudanym DROP: `present` — schemat stoi, `gone` — zniknął,
+        # `fail` — nie da się sprawdzić.
+        case "$FAKE_SCHEMA_STATE" in
+          gone) printf '0\n'; exit 0 ;;
+          present) printf '1\n'; exit 0 ;;
+          fail) printf '%s\n' 'ERROR 1045 (28000): Access denied' >&2; exit 1 ;;
+          garbage) printf '%s\n' 'nie-liczba'; exit 0 ;;
+          *) printf '1\n'; exit 0 ;;
+        esac ;;
       *'CREATE DATABASE'*) [ "$FAKE_SCHEMA_CREATE" = ok ] && exit 0 || exit 1 ;;
       *information_schema*log_entries*)
         # Zapytanie o żywą tabelę: atrapa odtwarza zachowanie serwera, a nie zwraca
@@ -228,6 +283,12 @@ case "$1" in
             # information_schema.tables, więc takie zapytanie kończy się błędem.
             case "$*" in
               *'`'*) printf '%s\n' 'ERROR 1054 (42S22): Unknown column in where clause' >&2; exit 1 ;;
+            esac
+            # Zapytanie z znacznikiem „po odtworzeniu” pyta o stan po imporcie.
+            case "$*" in
+              *'po odtworzeniu'*)
+                printf '%s\n' "${FAKE_LOG_ENTRIES_AFTER-${FAKE_LIVE_LOG_ENTRIES:-0}}"
+                exit 0 ;;
             esac
             printf '%s\n' "${FAKE_LIVE_LOG_ENTRIES:-0}"
             exit 0 ;;
@@ -409,6 +470,8 @@ class RestoreTests(unittest.TestCase):
                    FAKE_VOLUME_USERS='', FAKE_STOP_FAIL_AFTER_STOP='', FAKE_STOP_SLEEP='',
                    FAKE_BLOCKY_START='ok', FAKE_GRAFANA_RUNNING='true',
                    FAKE_STDIN_LOG=str(self.folder / 'stdin.log'),
+                   FAKE_STOPPING_COUNT=str(self.folder / 'stopping.count'),
+                   FAKE_GRAFANA_INSPECT_COUNT=str(self.folder / 'grafana-inspect.count'),
                    FAKE_BASE=str(self.base))
         env.update({key.upper(): value for key, value in fakes.items()})
         return patched, env
@@ -444,6 +507,28 @@ class RestoreTests(unittest.TestCase):
         """Wywołania z zapytaniem o żywą tabelę log_entries."""
         return [call for call in self.calls()
                 if 'information_schema' in call and 'log_entries' in call]
+
+    def without_pyyaml(self):
+        """Podmienia python3 w PATH na interpreter bez PyYAML: oba helpery DSN
+        (config_dsn_password i config_has_query_log) schodzą wtedy na skan tekstowy."""
+        wrapper = self.folder / 'python3'
+        wrapper.write_text(
+            f'''#!{sys.executable}
+import os
+import sys
+sys.modules['yaml'] = None
+if sys.argv[1:2] == ["-"]:
+    source = sys.stdin.read()
+    sys.argv = ["-"] + sys.argv[2:]
+    exec(compile(source, '<stdin>', 'exec'), {{'__name__': '__main__'}})
+elif sys.argv[1:2] == ["-c"]:
+    code = sys.argv[2]
+    sys.argv = ["-c"] + sys.argv[3:]
+    exec(compile(code, '<string>', 'exec'), {{'__name__': '__main__'}})
+else:
+    os.execv(sys.executable, [sys.executable] + sys.argv[1:])
+''')
+        wrapper.chmod(0o755)
 
     def write_config_backup(self, text=BACKUP_CONFIG, env=None, cache_volume='blocky_cache'):
         (self.backup / 'config').mkdir(exist_ok=True)
@@ -592,7 +677,7 @@ class RestoreTests(unittest.TestCase):
         self.assertFalse(any(call.startswith(('restart', 'start')) for call in self.calls()))
 
     def test_mariadb_env_is_restored_with_the_configuration(self):
-        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+        self.write_config_backup(text=BACKUP_CONFIG + QUERY_LOG,
                                  env='MARIADB_PASSWORD=z-kopii\n')
         (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
         result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
@@ -604,7 +689,7 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual([item.read_text() for item in previous], ['MARIADB_PASSWORD=obecne\n'])
 
     def test_restored_password_that_the_database_rejects_is_reported(self):
-        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+        self.write_config_backup(text=BACKUP_CONFIG + QUERY_LOG,
                                  env='MARIADB_PASSWORD=z-kopii\n')
         result = self.run_restore('--backup', str(self.backup), '--config',
                                   fixtures=('blocky', 'blocky-db'), fake_credentials='fail')
@@ -1170,7 +1255,7 @@ class RestoreTests(unittest.TestCase):
 
     def test_signal_rolls_back_the_configuration_and_the_password_file(self):
         # Sygwał w trakcie walidacji: para config.yml + mariadb.env musi wrócić razem.
-        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+        self.write_config_backup(text=BACKUP_CONFIG + QUERY_LOG,
                                  env='MARIADB_PASSWORD=z-kopii\n')
         (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
         marker = self.folder / 'validate.marker'
@@ -1339,7 +1424,7 @@ class RestoreTests(unittest.TestCase):
     def test_rollback_of_the_pair_happens_before_blocky_is_started_again(self):
         # Wycofanie pary musi poprzedzać start Blocky: inaczej proces działa na DSN-ie
         # z odtwarzanej kopii, a na dysku leży stara para.
-        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+        self.write_config_backup(text=BACKUP_CONFIG + QUERY_LOG,
                                  env='MARIADB_PASSWORD=z-kopii\n')
         (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
         (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
@@ -1472,7 +1557,8 @@ class RestoreTests(unittest.TestCase):
         # przerwać handlera pułapki: `set -e` zatrzymałoby go na pierwszym błędzie, więc
         # `exit 130` nigdy by nie zadziałał, a w `on_exit` uzgodnienie w ogóle by nie nastąpiło.
         self.write_grafana_backup()
-        status, err = self.run_grafana_with_signal('chown -R', fake_volume_users='inny-kontener')
+        status, err = self.run_grafana_with_signal('chown -R', fake_volume_users='inny-kontener',
+                                                   fake_volume_busy_after_swap='yes')
         err_text = err.decode('utf-8', errors='replace')
         self.assertEqual(status, 130, err_text)
         self.assertIn('nierozstrzygnięta', err_text)
@@ -1681,10 +1767,13 @@ class RestoreTests(unittest.TestCase):
                                   fixtures=('blocky-db',), fake_live_log_entries='1')
         self.assertEqual(result.returncode, 0, result.stderr)
         queries = self.control_query_calls()
-        self.assertEqual(len(queries), 1)
-        self.assertIn("table_schema = 'blocky'", queries[0])
-        self.assertIn("table_name = 'log_entries'", queries[0])
-        self.assertNotIn('`', queries[0])
+        # Dwa zapytania: kontrola żywej bazy przed importem i kontrola po odtworzeniu.
+        self.assertEqual(len(queries), 2)
+        live = [query for query in queries if 'po odtworzeniu' not in query]
+        self.assertEqual(len(live), 1)
+        self.assertIn("table_schema = 'blocky'", live[0])
+        self.assertIn("table_name = 'log_entries'", live[0])
+        self.assertNotIn('`', live[0])
 
     def test_failed_live_log_entries_query_aborts_before_the_drop(self):
         # Zapytanie, które się nie wykonało, nie może przejść jako "nie ma log_entries".
@@ -1873,7 +1962,7 @@ class RestoreTests(unittest.TestCase):
     def test_failed_import_in_all_rolls_back_the_configuration_pair(self):
         # Import bazy zawiódł: /opt/blocky ma trzymać parę opisującą bazę sprzed
         # odtworzenia (zrzut bezpieczeństwa), a nie parę z kopii.
-        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+        self.write_config_backup(text=BACKUP_CONFIG + QUERY_LOG,
                                  env='MARIADB_PASSWORD=z-kopii\n')
         (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
         (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
@@ -1926,7 +2015,7 @@ class RestoreTests(unittest.TestCase):
     def test_blocky_is_not_left_running_with_a_dsn_that_does_not_match_the_database(self):
         # Zrzut jednej bazy nie przywraca tabel uprawnień, a hasło zmieniło się od chwili
         # kopii: DSN z kopii nie pasuje do żywej bazy, więc Blocky nie zostaje uruchomiony.
-        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+        self.write_config_backup(text=BACKUP_CONFIG + QUERY_LOG,
                                  env='MARIADB_PASSWORD=z-kopii\n')
         (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
         (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
@@ -1939,7 +2028,7 @@ class RestoreTests(unittest.TestCase):
         self.assertIn('restart blocky', self.calls())
 
     def test_truncated_password_snapshot_is_refused_before_any_change(self):
-        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+        self.write_config_backup(text=BACKUP_CONFIG + QUERY_LOG,
                                  env='MARIADB_PASSWORD=z-kopii\n')
         (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
         (self.folder / 'cp').write_text(CP_TRUNCATE_ENV)
@@ -1954,6 +2043,375 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(list((self.base / 'monitoring').glob('mariadb.env.pre-restore-*')), [])
         self.assertEqual(self.mutations(), [])
 
+
+
+
+    # ------------------------------------------------------------------
+    # Runda 5: bramki fail-closed. Gdy nie da się potwierdzić stanu,
+    # operacja się nie zaczyna (albo nie kończy sukcesem).
+    # ------------------------------------------------------------------
+
+    def path_without_python(self):
+        """PATH bez Pythona: brak interpretera w ścieżce bazy musi być widoczny."""
+        tools = self.folder / 'tools'
+        tools.mkdir(exist_ok=True)
+        wanted = ('awk', 'bash', 'cat', 'chmod', 'cmp', 'cp', 'date', 'dirname', 'grep',
+                  'head', 'install', 'ln', 'ls', 'mkdir', 'sync', 'tar', 'tr', 'wc',
+                  'r' + 'm', 'rmd' + 'ir', 'sle' + 'ep')
+        for name in wanted:
+            source = shutil.which(name)
+            if source:
+                (tools / name).symlink_to(source)
+        # Atrapy Dockera, kurla, snu i blokady (oraz mv i chown dla skryptów podmiany).
+        for name in ('docker', 'curl', 'flock'):
+            (tools / name).symlink_to(self.folder / name)
+        for name in ('mv', 'chown'):
+            (tools / name).symlink_to(self.bin / name)
+        return str(tools)
+
+    def test_unknown_grafana_state_aborts_before_the_volume_is_touched(self):
+        # R5-01: `docker inspect` zawiódł. Nieznany stan to nie "kontener zatrzymany" —
+        # bez potwierdzenia zapis żywej Grafany trafiłby do usuwanego katalogu.
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',),
+                                  fake_grafana_state_inspect='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie udało się ustalić stanu kontenera blocky-grafana', result.stderr)
+        self.assertEqual(self.mutations(), [])
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_failed_rollback_does_not_start_grafana(self):
+        # R5-03: powrót do .restore-old się nie udał, więc Grafana nie może wstać na
+        # danych, których treści nie znamy. .restore-old zostaje jako jedyna kopia.
+        self.write_grafana_backup()
+        status, err = self.run_grafana_with_signal('mv "$item" /dst/ || exit 11',
+                                                   fake_rollback_fail='yes')
+        err_text = err.decode('utf-8', errors='replace')
+        self.assertEqual(status, 130, err_text)
+        self.assertIn('Nie udało się wycofać podmiany wolumenu Grafany', err_text)
+        self.assertNotIn('start blocky-grafana', self.calls())
+
+    def test_broken_docker_ps_blocks_the_grafana_swap(self):
+        # R5-04: `docker ps` zawiódł, więc nie wiemy, kto trzyma wolumen — podmiana nie rusza.
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_ps_fail='yes')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('wolumen Grafany jest wolny', result.stderr)
+        self.assertNotIn('blockysetup:swap', self.log_text())
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_unknown_grafana_state_blocks_the_grafana_swap(self):
+        # R5-04: stan Grafany przestaje być znany w trakcie podmiany — wolumenu nie ruszamy.
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',),
+                                  fake_grafana_state_inspect='counter_fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('wolumen Grafany jest wolny', result.stderr)
+        self.assertNotIn('blockysetup:swap', self.log_text())
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_dump_with_log_entries_only_in_a_block_comment_is_refused(self):
+        # R5-05: komentarz /* ... */ nie definiuje tabeli. Definicja w jego wnętrzu musi
+        # być pominięta, inaczej bramka przepuszcza zrzut bez tabeli historii DNS.
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            '-- MariaDB dump 10.11.6\n/*\nCREATE TABLE `log_entries` (`id` int);\n*/\n'
+            'INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie zawiera tabeli log_entries', result.stderr)
+        self.assertNotIn('DROP DATABASE', self.log_text())
+        self.assertEqual(self.imports(), [])
+        self.assertEqual(self.mutations(), [])
+
+    def test_log_entries_missing_after_the_import_is_reported(self):
+        # R5-05: bramka widziała definicję w zrzucie, ale po imporcie tabeli nie ma —
+        # historia DNS zniknęłaby bezgłośnie, więc odtworzenie musi się nie udać.
+        (self.backup / 'mariadb.sql').write_text(
+            dump_text('CREATE TABLE `log_entries` (`id` int);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1',
+                                  fake_log_entries_after='0')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie ma tabeli log_entries', result.stderr)
+        self.assertIn('pre-restore-', result.stderr)
+        self.assertNotIn('start blocky', self.calls())
+
+    def test_log_entries_in_another_schema_does_not_invalidate_the_blocky_definition(self):
+        # R5-06: obca definicja w innym schemacie nie unieważnia poprawnej definicji
+        # w schemacie blocky — po imporcie blocky.log_entries istnieje.
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            'USE `inny_schemat`;\nCREATE TABLE `log_entries` (`id` int);\n'
+            'USE `blocky`;\nCREATE TABLE `log_entries` (`id` int);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('DROP DATABASE', self.log_text())
+
+    def test_log_entries_in_another_schema_after_the_blocky_definition_is_allowed(self):
+        # R5-06: ta sama sytuacja w odwrotnej kolejności — wynik musi być taki sam.
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            'USE `blocky`;\nCREATE TABLE `log_entries` (`id` int);\n'
+            'USE `inny_schemat`;\nCREATE TABLE `log_entries` (`id` int);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('DROP DATABASE', self.log_text())
+
+    def test_two_definitions_of_log_entries_in_the_blocky_schema_are_refused(self):
+        # R5-06: dwie definicje w schemacie blocky to niejednoznaczny kontekst — odmowa.
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            'USE `blocky`;\nCREATE TABLE `log_entries` (`id` int);\n'
+            'CREATE TABLE `log_entries` (`id` int);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('więcej niż raz', result.stderr)
+        self.assertNotIn('DROP DATABASE', self.log_text())
+        self.assertEqual(self.imports(), [])
+
+    def test_quoted_query_log_key_is_seen_by_the_backup_gate(self):
+        # R5-07: `"queryLog":` to poprawny YAML. Bramka szuka sekcji parserem, więc musi
+        # ją zobaczyć — inaczej kopia bez mariadb.env przeszłaby bez DSN-u.
+        self.write_config_backup(text=BACKUP_CONFIG + '"queryLog": {type: mysql}\n')
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie zawiera config/monitoring/mariadb.env', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual(self.mutations(), [])
+
+    def test_quoted_query_log_key_is_seen_by_the_dsn_gate_after_the_restore(self):
+        # R5-07: ta sama bramka po odtworzeniu bazy. DSN zapisany w cudzysłowie musi
+        # zostać porównany z hasłem bazy — inaczej Blocky wstaje z DSN-em, który nic
+        # nie zapisuje, a skrypt kończy się sukcesem.
+        self.write_config_backup(
+            text=BACKUP_CONFIG + '"queryLog": {type: mysql, target: "blocky:z-kopii@tcp(127.0.0.1:3307)/blocky"}\n',
+            env='MARIADB_PASSWORD=z-kopii\n')
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--all', '--yes',
+                                  fixtures=('blocky', 'blocky-db', 'blocky-grafana'))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Hasło w DSN (queryLog) nie pasuje do odtworzonej bazy', result.stderr)
+        self.assertNotIn('start blocky', self.calls())
+
+    def test_copy_with_an_unreadable_dsn_password_is_refused(self):
+        # R5-07: sekcja queryLog jest, ale hasła DSN nie da się z niej odczytać. Nie
+        # potrafimy potwierdzić spójności pary config.yml + mariadb.env, więc odmawiamy
+        # zamiast ostrzegać i iść dalej.
+        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+                                 env='MARIADB_PASSWORD=z-kopii\n')
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie udało się z niej odczytać hasła DSN', result.stderr)
+        self.assertNotIn('Uwaga', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual(self.mutations(), [])
+
+    def test_the_backup_gate_works_without_pyyaml(self):
+        # Przegląd: bez PyYAML oba helpery DSN schodzą na skan tekstowy. Niespójna para
+        # w kopii musi zostać odrzucona także wtedy, gdy interpreter nie ma PyYAML.
+        self.without_pyyaml()
+        self.write_config_backup(text=BACKUP_CONFIG + QUERY_LOG, env='MARIADB_PASSWORD=inne\n')
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('niespójne hasła', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual(self.mutations(), [])
+
+    def test_a_quoted_query_log_key_is_seen_by_the_backup_gate_without_pyyaml(self):
+        # Przegląd: `"queryLog":` to poprawny YAML, a skan tekstowy w config_dsn_password
+        # widział tylko zapis bez cudzysłowów — bez PyYAML bramka pary sama się wyłączała
+        # i niespójna para przechodziła bez porównania haseł.
+        self.without_pyyaml()
+        self.write_config_backup(
+            text=BACKUP_CONFIG + '"queryLog": {type: mysql, target: "blocky:z-kopii@tcp(127.0.0.1:3307)/blocky"}\n',
+            env='MARIADB_PASSWORD=inne\n')
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('niespójne hasła', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual(self.mutations(), [])
+
+    def test_a_quoted_query_log_key_in_its_own_lines_is_seen_without_pyyaml(self):
+        # Przegląd: sekcja w osobnych liniach, klucze w cudzysłowach. Skan tekstowy ma
+        # zobaczyć sekcję i odczytać hasło — inaczej bramka pary znowu się wyłączy.
+        self.without_pyyaml()
+        self.write_config_backup(
+            text=BACKUP_CONFIG + '"queryLog":\n  type: mysql\n  "target": "blocky:z-kopii@tcp(127.0.0.1:3307)/blocky"\n',
+            env='MARIADB_PASSWORD=inne\n')
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('niespójne hasła', result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual(self.mutations(), [])
+
+    def test_a_matching_pair_with_quoted_keys_is_restored_without_pyyaml(self):
+        # Przegląd: poprawna para z kluczami w cudzysłowach nie może trafić w odmowę
+        # „nie udało się odczytać hasła DSN”. Bez PyYAML porównanie portów jest niemożliwe,
+        # więc skrypt wymaga --yes.
+        self.without_pyyaml()
+        self.write_config_backup(
+            text=BACKUP_CONFIG + '"queryLog":\n  type: mysql\n  "target": "blocky:z-kopii@tcp(127.0.0.1:3307)/blocky"\n',
+            env='MARIADB_PASSWORD=z-kopii\n')
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        result = self.run_restore('--backup', str(self.backup), '--config', '--yes', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.base / 'monitoring' / 'mariadb.env').read_text(), 'MARIADB_PASSWORD=z-kopii\n')
+
+    def test_a_quoted_query_log_key_is_seen_without_pyyaml_when_the_backup_has_no_env(self):
+        # Przegląd: druga strona tej samej rodziny — kopia bez mariadb.env z `"queryLog":`
+        # musi zostać odrzucona także bez PyYAML (config_has_query_log, skan tekstowy).
+        self.without_pyyaml()
+        self.write_config_backup(text=BACKUP_CONFIG + '"queryLog": {type: mysql}\n')
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie zawiera config/monitoring/mariadb.env', result.stderr)
+        self.assertEqual(self.mutations(), [])
+
+    def test_dsn_password_with_an_at_sign_is_read_in_full(self):
+        # A1: sterownik bazy bierze ostatni `@` jako separator, więc hasło z własnym `@`
+        # (dopuszczalnym w mariadb.env) musi zostać w całości.
+        self.write_config_backup(
+            text=BACKUP_CONFIG + 'queryLog: {type: mysql, target: "blocky:ha@s@tcp(127.0.0.1:3307)/blocky"}\n',
+            env='MARIADB_PASSWORD=ha@s\n')
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('niespójne hasła', result.stderr)
+
+    def test_grafana_restore_old_refuses_to_move_files_when_the_container_does_not_stop(self):
+        # R5-10: powrót do .restore-old przenosi pliki na wolumenie. Bez potwierdzonego
+        # zatrzymania Grafany zapis trafiłby do usuwanego katalogu.
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_grafana_start='fail',
+                                  fake_grafana_stop_fail_after_swap='yes')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie udało się potwierdzić zatrzymania kontenera blocky-grafana',
+                      result.stderr)
+        # Pliki zostały tam, gdzie były: nic nie przeniesiono do .restore-old.
+        self.assertTrue((self.volume / '.restore-old').is_dir())
+        self.assertNotEqual((self.volume / 'grafana.db').read_bytes(), 'żywa baza\n'.encode())
+
+    def test_a_busy_volume_stops_the_swap_before_it_starts(self):
+        # #4: inny kontener trzyma wolumen Grafany — podmiana nie rusza danych, do których
+        # ten kontener może zapisywać, a skrypt mówi, kto wolumen trzyma.
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_volume_users='inny-kontener')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('wolumen Grafany jest wolny', result.stderr)
+        self.assertIn('inny-kontener', result.stderr)
+        self.assertNotIn('blockysetup:swap', self.log_text())
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_failed_drop_with_a_missing_schema_keeps_blocky_stopped(self):
+        # #14: DROP DATABASE mógł się wykonać, a klient zwrócił błąd. Schematu już nie ma,
+        # więc Blocky zostaje zatrzymany, a operator dostaje wskazówkę zrzutu bezpieczeństwa.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_schema_drop='fail',
+                                  fake_schema_state='gone')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('schematu blocky już nie ma', result.stderr)
+        self.assertIn('pre-restore-', result.stderr)
+        self.assertNotIn('start blocky', self.calls())
+        self.assertEqual(self.imports(), [])
+
+    def test_failed_drop_with_an_unknown_schema_keeps_blocky_stopped(self):
+        # #14: stanu schematu nie da się ustalić — Blocky nie startuje automatycznie.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_schema_drop='fail',
+                                  fake_schema_state='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('stanu schematu nie dało się ustalić', result.stderr)
+        self.assertNotIn('start blocky', self.calls())
+        self.assertEqual(self.imports(), [])
+
+    def test_blocky_is_started_only_after_it_actually_stopped(self):
+        # A2: `docker stop` wraca, zanim kontener leży. Skrypt musi poczekać na faktyczne
+        # zatrzymanie, inaczej `docker start` w tym oknie byłby cichym no-opem.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_stop_stopping='yes')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('start blocky', self.calls())
+        self.assertIn('DROP DATABASE', self.log_text())
+
+    def test_a_container_that_never_stops_blocks_the_import_and_the_start(self):
+        # A2: budżet czekania się wyczerpał, więc import nie rusza, a Blocky nie startuje
+        # automatycznie — stan kontenera jest nieznany.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_stop_stopping='yes',
+                                  fake_stop_stuck='yes')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('wciąż działa', result.stderr)
+        self.assertNotIn('mariadb-dump', self.log_text())
+        self.assertNotIn('start blocky', self.calls())
+        self.assertEqual(self.imports(), [])
+
+    def test_the_pair_is_rolled_back_before_blocky_is_started_again(self):
+        # A4: hasło z mariadb.env nie pasuje do odtworzonej bazy. Para wraca do stanu
+        # sprzed odtworzenia, a dopiero potem startuje Blocky — inaczej proces czytałby
+        # DSN z odtwarzanej kopii, a na dysku leżałaby stara para.
+        self.write_config_backup(text=BACKUP_CONFIG + QUERY_LOG, env='MARIADB_PASSWORD=z-kopii\n')
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--all', '--yes',
+                                  fixtures=('blocky', 'blocky-db', 'blocky-grafana'),
+                                  fake_verify='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie loguje się hasłem z mariadb.env', result.stderr)
+        # W chwili startu Blocky na dysku była już stara para config.yml + mariadb.env.
+        self.assertEqual((self.folder / 'config-at-start.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual((self.base / 'monitoring' / 'mariadb.env').read_text(),
+                         'MARIADB_PASSWORD=obecne\n')
+
+    def test_database_restore_without_python_is_refused(self):
+        # B4: bez Pythona ścieżka bazy nie ma jak sprawdzić DSN-u. Kontrola musi odmówić,
+        # a nie przejść po cichu do importu.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        patched, env = self.prepare(fixtures=('blocky-db',))
+        env['PATH'] = self.path_without_python()
+        result = subprocess.run(['bash', str(patched), '--backup', str(self.backup),
+                                 '--database', '--yes'], env=env, capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Brak programu: python3', result.stderr)
+        self.assertNotIn('DROP DATABASE', self.log_text())
+        self.assertEqual(self.imports(), [])
+
+    def test_database_restore_without_pyyaml_is_refused(self):
+        # B4: bez PyYAML nie ma parsera DSN-u — kontrola musi odmówić.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        broken = self.folder / 'python3'
+        broken.write_text('#!/bin/sh\nexit 1\n')
+        broken.chmod(0o755)
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Brak modułu PyYAML', result.stderr)
+        self.assertNotIn('DROP DATABASE', self.log_text())
+        self.assertEqual(self.imports(), [])
+
+    def test_the_grafana_volume_is_reconciled_only_once(self):
+        # B7: on_error kończy się wyjściem, które uruchamia pułapkę EXIT. Uzgodnienie
+        # wolumenu wykonuje się co najwyżej raz na przebieg — powtórka przenosiłaby pliki
+        # na wolumenie po raz drugi.
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_grafana_stop_fail='yes')
+        self.assertEqual(result.returncode, 1)
+        reconciliations = [call for call in self.calls() if 'blockysetup:state' in call]
+        self.assertEqual(len(reconciliations), 1)
 
 
 if __name__ == '__main__':

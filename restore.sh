@@ -91,6 +91,21 @@ wait_grafana() {
     return 1
 }
 
+# Czekamy, aż kontener naprawdę się zatrzyma. `docker stop` wraca, gdy kontener przeszedł
+# już w stan „stopping", a `docker start` w tym oknie jest cichym no-opem: klient zwraca
+# kod 0, a kontener zostaje zatrzymany. Bez potwierdzenia zatrzymania powrót usług nic
+# nie daje, a import mógłby trafić na żywą bazę.
+# $1: nazwa kontenera. Kody wyjścia: 0 — kontener leży, 1 — nie udało się potwierdzić.
+wait_container_stopped() {
+    local name=$1 attempt state
+    for ((attempt=0; attempt<30; attempt++)); do
+        state=$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) || return 1
+        if [[ $state == false ]]; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+
 # MariaDB w kontenerze bazy. Hasło bierzemy z kontenera (z nim baza startowała), a gdy ono
 # nie zadziała — z pliku env, który opisuje żywą bazę: po odtworzeniu wszystkich baz tabele
 # uprawnień wracają do stanu z kopii i hasło z kontenera przestaje pasować. Hasło z pliku
@@ -160,7 +175,9 @@ def from_yaml():
 
 
 def from_text():
-    """Target z tekstu config.yml, gdy PyYAML nie ma: (target, czy_sekcja_jest)."""
+    """Target z tekstu config.yml, gdy PyYAML nie ma: (target, czy_sekcja_jest).
+    Klucze rozpoznajemy tak samo jak w config_has_query_log: `queryLog:` i `"queryLog":` —
+    oba zapisy są poprawnym YAML-em; w sekcji rozpoznajemy też `"target":`."""
     section = False
     for raw in text.splitlines():
         stripped = raw.strip()
@@ -168,14 +185,14 @@ def from_text():
             continue
         if section:
             if raw[:1] in (' ', '\t'):
-                match = re.match(r'\s*target\s*:\s*(.*)$', raw)
+                match = re.match(r'\s*"?target"?\s*:\s*(.*)$', raw)
                 if match:
                     return match.group(1).strip().strip('"\''), True
                 continue
             section = False
-        match = re.match(r'^queryLog\s*:\s*(.*)$', raw)
-        if match:
-            rest = match.group(1).strip()
+        key, colon, rest = raw.partition(':')
+        if colon and key.strip().strip('"\'') == 'queryLog':
+            rest = rest.strip()
             if rest.startswith('{'):
                 inner = re.search(r'''target\s*:\s*(?:"([^"]*)"|'([^']*)'|([^,}]+))''', rest)
                 if inner:
@@ -192,14 +209,66 @@ if not has_section:
     raise SystemExit(3)
 if not target:
     raise SystemExit(4)
-# DSN bazy: user:hasło@tcp(host:port)/baza. Adres URL sprawdzamy pierwszy, bo
-# w formie postgres://user:hasło@host/dba dwukropek jest także w schemacie.
-match = re.match(r'^[a-zA-Z][\w+.-]*://[^:/]*:([^@]*)@', target)
-if not match:
-    match = re.match(r'^[^:]*:([^@]*)@', target)
-if not match:
+# DSN bazy: user:hasło@tcp(host:port)/baza. Hasło to wszystko między pierwszym
+# dwukropkiem po użytkowniku a ostatnim `@`: sterownik bazy bierze ostatni `@` jako
+# separator, więc hasło z własnym `@` (dopuszczalnym w mariadb.env) musi zostać w całości.
+# Adres URL rozpoznajemy po `://`, bo w formie postgres://user:hasło@host/dba dwukropek
+# jest także w schemacie.
+at = target.rfind('@')
+scheme_at = target.find('://')
+colon_at = target.find(':')
+if scheme_at >= 0 and scheme_at <= colon_at:
+    start = scheme_at + 3
+else:
+    start = 0
+colon = target.find(':', start)
+if at < 0 or colon < 0 or colon >= at:
     raise SystemExit(4)
-print(match.group(1))
+print(target[colon + 1:at])
+PY
+}
+
+# Czy config.yml ma sekcję queryLog. Klucz może być zapisany dowolnie poprawnym YAML —
+# `queryLog:` albo `"queryLog":` — więc szukamy go parserem, a nie dopasowaniem tekstowym.
+# $1: plik config.yml.
+# Kody wyjścia: 0 — sekcja jest, 1 — sekcji nie ma, 2 — nie da się ustalić.
+config_has_query_log() {
+    python3 - "$1" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+try:
+    text = path.read_text()
+except OSError:
+    raise SystemExit(2)
+
+def from_text():
+    """Skan tekstowy: klucz zapisany w cudzysłowie albo bez niego."""
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        if stripped.split(':', 1)[0].strip().strip('"\'') == 'queryLog':
+            return True
+    return False
+
+
+try:
+    import yaml
+except ImportError:
+    # Bez PyYAML zostaje skan tekstowy — tak samo, jak w odczycie hasła DSN.
+    raise SystemExit(0 if from_text() else 1)
+
+try:
+    document = yaml.safe_load(text)
+except yaml.YAMLError:
+    # Pliku nie da się sparsować: skan tekstowy wciąż potrafi znaleźć sekcję, a odmowa
+    # z powodu obcego parsera YAML-a byłaby bardziej kłopotliwa niż niedokładne sprawdzenie.
+    raise SystemExit(0 if from_text() else 1)
+if not isinstance(document, dict):
+    raise SystemExit(1)
+raise SystemExit(0 if 'queryLog' in document else 1)
 PY
 }
 
@@ -207,31 +276,67 @@ PY
 # Wypisuje jeden z wyników:
 #   ok               — definicja należy do schematu blocky,
 #   missing          — w zrzucie nie ma definicji log_entries,
-#   foreign SCHEMAT  — definicja należy do innego schematu,
-#   ambiguous        — schematu definicji nie da się ustalić.
+#   foreign SCHEMAT  — w zrzucie nie ma definicji w schemacie blocky,
+#   ambiguous        — schematu definicji nie da się ustalić,
+#   duplicate        — schemat blocky ma więcej niż jedną definicję.
 # Definicja należy do schematu aktywnego w chwili jej zapisania, czyli do ostatniego
 # `USE` przed nią. Zrzut bez żadnego `USE` importujemy do schematu blocky, więc
 # definicja z takiego zrzutu też należy do blocky.
+# Treść komentarzy SQL (`--` i `/* ... */`) nie definiuje tabeli: komentarz nie jest
+# instrukcją, więc definicja wewnątrz niego musi być pominięta.
 dump_log_entries_schema() {
     awk '
-        BEGIN { schema = ""; total_use = 0; hits = 0 }
+        BEGIN { schema = ""; total_use = 0; hits = 0; in_comment = 0 }
         {
             line = $0
             sub(/\r$/, "", line)
-            lower = tolower(line)
+            # Usuwamy komentarze SQL: `--` do końca linii oraz `/* ... */`, który może
+            # trwać wiele linii. Definicja tabeli w komentarzu niczego nie definiuje.
+            code = ""
+            rest = line
+            while (length(rest) > 0) {
+                if (in_comment) {
+                    end = index(rest, "*/")
+                    if (end == 0) { rest = ""; break }
+                    rest = substr(rest, end + 2)
+                    in_comment = 0
+                    continue
+                }
+                block = index(rest, "/*")
+                dash = index(rest, "--")
+                if (block > 0 && (dash == 0 || block < dash)) {
+                    code = code substr(rest, 1, block - 1)
+                    rest = substr(rest, block + 2)
+                    in_comment = 1
+                    continue
+                }
+                if (dash > 0) {
+                    after = substr(rest, dash + 2)
+                    # MySQL i MariaDB uznają `--` za komentarz tylko z białym znakiem obok.
+                    if (after == "" || after ~ /^[ \t]/) {
+                        code = code substr(rest, 1, dash - 1)
+                        rest = ""
+                        break
+                    }
+                }
+                code = code rest
+                rest = ""
+            }
+            lower = tolower(code)
             if (match(lower, /^[ \t]*use[ \t]+/)) {
-                rest = substr(line, RSTART + RLENGTH)
+                rest = substr(code, RSTART + RLENGTH)
                 sub(/;.*$/, "", rest)
                 gsub(/`/, "", rest)
                 gsub(/[ \t\r]/, "", rest)
                 if (rest != "") { schema = rest; total_use = 1 }
             }
             if (match(lower, /^[ \t]*create[ \t]+table[ \t]+/)) {
-                rest = substr(line, RSTART + RLENGTH)
+                rest = substr(code, RSTART + RLENGTH)
                 lower_rest = tolower(rest)
                 if (match(lower_rest, /^[ \t]*if[ \t]+not[ \t]+exists[ \t]+/)) {
                     rest = substr(rest, RLENGTH + 1)
                 }
+                sub(/^[ \t]+/, "", rest)
                 name = rest
                 if (match(name, /[ \t(]/)) name = substr(name, 1, RSTART - 1)
                 gsub(/`/, "", name)
@@ -249,21 +354,38 @@ dump_log_entries_schema() {
         }
         END {
             if (hits == 0) { print "missing"; exit 0 }
-            verdict = "ok"
+            blocky_hits = 0
+            foreign_schema = ""
+            ambiguous_hits = 0
             for (i = 1; i <= hits; i++) {
                 owner = hit_explicit[i]
                 if (owner == "") {
                     if (hit_use[i] == 0) {
                         # Definicja bez USE przed nią: schematem byłby cel importu (blocky),
                         # ale tylko w zrzucie, który w ogóle nie zmienia schematu.
-                        if (total_use == 0) continue
-                        verdict = "ambiguous"; break
+                        if (total_use == 0) {
+                            owner = "blocky"
+                        } else {
+                            ambiguous_hits++
+                            continue
+                        }
+                    } else {
+                        owner = hit_schema[i]
                     }
-                    owner = hit_schema[i]
                 }
-                if (owner != "blocky") { verdict = "foreign " owner; break }
+                if (owner == "blocky") {
+                    blocky_hits++
+                } else {
+                    if (foreign_schema == "") foreign_schema = owner
+                }
             }
-            print verdict
+            # Jednoznaczna definicja w schemacie blocky wystarcza: obca definicja w innym
+            # schemacie nie unieważnia odtworzenia blocky.log_entries — po imporcie i tak
+            # sprawdzamy, czy tabela naprawdę jest w odtworzonym schemacie.
+            if (ambiguous_hits > 0) { print "ambiguous"; exit 0 }
+            if (blocky_hits == 0) { print "foreign " foreign_schema; exit 0 }
+            if (blocky_hits > 1) { print "duplicate"; exit 0 }
+            print "ok"
         }
     ' "$1"
 }
@@ -367,9 +489,22 @@ PY
     # przestałaby działać.
     if [[ -f $backup/config/monitoring/mariadb.env ]]; then
         env_source=$backup/config/monitoring/mariadb.env
-    elif grep -q '^queryLog:' "$config_source"; then
-        die "Kopia nie zawiera config/monitoring/mariadb.env, a config.yml ma sekcję queryLog z DSN." \
-            'Hasło z kopii jest nieznane: odtworzenie samego config.yml złamałoby historię DNS.'
+    else
+        # Sekcję queryLog szukamy parserem YAML: klucz może być zapisany jako
+        # `queryLog:` albo `"queryLog":`, a dopasowanie tekstowe pierwszego zapisu nie
+        # widziało drugiego.
+        query_log_state=0
+        config_has_query_log "$config_source" || query_log_state=$?
+        case $query_log_state in
+            0)
+                die "Kopia nie zawiera config/monitoring/mariadb.env, a config.yml ma sekcję queryLog z DSN." \
+                    'Hasło z kopii jest nieznane: odtworzenie samego config.yml złamałoby historię DNS.'
+                ;;
+            2)
+                die "Nie udało się ustalić, czy $config_source ma sekcję queryLog; nie odtwarzam." \
+                    'Bez odczytanej sekcji nie wiadomo, czy kopia niesie DSN z hasłem do bazy.'
+                ;;
+        esac
     fi
     # Para z kopii musi być spójna: hasło w DSN (config.yml) i hasło w mariadb.env.
     # Niespójna para w kopii oznacza, że po odtworzeniu Blocky dostałby DSN, który nic
@@ -389,8 +524,16 @@ PY
                 'Popraw kopię albo odtwórz konfigurację i bazę z tego samego źródła.'
         fi
         if [[ $copy_dsn_state == 4 ]]; then
-            echo "Uwaga: $config_source ma sekcję queryLog, ale nie udało się z niej odczytać hasła DSN." >&2
-            echo 'Nie mogę porównać hasła DSN z hasłem z mariadb.env.' >&2
+            # Sekcja queryLog jest, a hasła DSN nie da się z niej odczytać: nie potrafimy
+            # potwierdzić spójności pary, więc nie odtwarzamy (ostrzeżenie wystarczyłoby
+            # przy porównaniu, tu zostawiałoby DSN, którego nikt nie sprawdził).
+            die "Kopia ma sekcję queryLog w $config_source, ale nie udało się z niej odczytać hasła DSN." \
+                'Nie mogę porównać hasła DSN z hasłem z mariadb.env, więc nie odtwarzam.' \
+                'Popraw kopię albo odtwórz konfigurację i bazę z tego samego źródła.'
+        fi
+        if [[ $copy_dsn_state == 5 ]]; then
+            die "Nie udało się odczytać $config_source, więc nie mogę porównać hasła DSN z hasłem z mariadb.env." \
+                'Nie odtwarzam: bez odczytanej konfiguracji nie potwierdzę spójności pary.'
         fi
     fi
     # Inne porty nasłuchu zmieniają dostępność DNS dla całej sieci: wymagają jawnej zgody.
@@ -427,7 +570,16 @@ db_password_var=''
 db_user=''
 db_extra=''
 db_dump_args=''
+# Liczba tabel log_entries w żywej bazie (pusta — jeszcze nie sprawdziliśmy).
+live_log_entries=''
+# Operator zaakceptował brak tabeli log_entries w zrzucie (--allow-missing-log-entries):
+# po imporcie nie wolno wtedy żądać jej obecności, bo zniknie z bazy i tak.
+db_log_entries_waived=false
 if $do_database; then
+    # Ścieżka bazy korzysta z parsera YAML (bramka DSN) i z parsera zrzutu: brak Pythona
+    # albo PyYAML oznaczałby ciche pominięcie kontroli DSN i przejście do importu.
+    command -v python3 >/dev/null || die 'Brak programu: python3 (kontrola DSN i definicji tabeli log_entries).'
+    python3 -c 'import yaml' >/dev/null 2>&1 || die 'Brak modułu PyYAML (kontrola DSN w config.yml).'
     dump=$backup/mariadb.sql
     [[ -s $dump ]] || die "Brak lub pusty plik $dump w kopii."
     # Backtick zapisujemy jako \140, żeby wzorzec pozostał zwykłym tekstem.
@@ -546,6 +698,7 @@ if $do_database; then
             ok) ;;
             missing)
                 if $allow_missing_log_entries; then
+                    db_log_entries_waived=true
                     echo 'UWAGA: zrzut nie zawiera definicji tabeli log_entries, a żywa baza ją ma.' >&2
                     echo 'Odtwarzam mimo to (--allow-missing-log-entries): historia DNS zniknie z bazy.' >&2
                 else
@@ -557,6 +710,7 @@ if $do_database; then
             foreign*)
                 foreign_schema=${log_entries_schema#foreign }
                 if $allow_missing_log_entries; then
+                    db_log_entries_waived=true
                     echo "UWAGA: zrzut definiuje tabelę log_entries w schemacie $foreign_schema, a nie w blocky." >&2
                     echo 'Odtwarzam mimo to (--allow-missing-log-entries): historia DNS zniknie z bazy.' >&2
                 else
@@ -569,6 +723,11 @@ if $do_database; then
                 die 'Kopia definiuje tabelę log_entries poza jednoznacznym schematem blocky; nie odtwarzam.' \
                     "Baza pozostaje nietknięta. Zrzut: $dump" \
                     'Definicja tabeli stoi przed pierwszym USE, a zrzut zmienia schemat w trakcie.'
+                ;;
+            duplicate)
+                die 'Kopia definiuje tabelę log_entries w schemacie blocky więcej niż raz; nie odtwarzam.' \
+                    "Baza pozostaje nietknięta. Zrzut: $dump" \
+                    'Nie da się ustalić, która z definicji trafi do odtworzonego schematu.'
                 ;;
             *)
                 die "Nie udało się ustalić schematu tabeli log_entries w zrzucie $dump; nie odtwarzam." \
@@ -786,6 +945,8 @@ write_config() {
 # ---------------------------------------------------------------------------
 # Czy w tej rundzie w ogóle dotykamy wolumenu Grafany (pułapki uzgadniają tylko wtedy).
 grafana_swap_active=false
+# Kontenery, które w ostatnim sprawdzeniu trzymały wolumen Grafany — komunikat dla operatora.
+grafana_volume_holders=''
 # Czy odtworzone dane Grafany przeszły weryfikację (zdrowie i treść bazy). Dopiero
 # wtedy .restore-old przestaje być jedyną kopią danych sprzed odtworzenia i wolno ją
 # usunąć. Ustawiana wyłącznie w głównym przebiegu, tuż przed sprzątaniem.
@@ -793,6 +954,8 @@ grafana_verified=false
 # Czy powrót do poprzednich danych się nie udał: wtedy .restore-old to jedyna kopia
 # danych sprzed odtworzenia i nikt nie może jej skasować.
 grafana_rollback_failed=false
+# Czy uzgodnienie wolumenu Grafany już się odbyło: na przebieg wykonuje się raz.
+grafana_reconciled=false
 # Czy Grafana działała przed odtwarzaniem: kontener celowo zatrzymany ma zostać
 # zatrzymany, także po wycofaniu podmiany.
 grafana_was_running=false
@@ -932,8 +1095,21 @@ grafana_stage_volume() {
 }
 # Wracamy do .restore-old i kończymy skrypt: używane, gdy odtworzone dane nie nadają się
 # do pracy (Grafana nie wstała albo wstała ze świeżą bazą zamiast odtworzonej).
+# Powrót przenosi pliki na wolumenie, więc kontener Grafany musi naprawdę leżeć: `docker
+# stop` może zawieść albo wrócić, zanim kontener się zatrzyma, a wtedy Grafana pisałaby
+# do plików, które właśnie przenosimy, a zapis trafiłby do usuwanego katalogu.
 grafana_restore_old() {
     docker stop blocky-grafana >/dev/null 2>&1 || true
+    if ! wait_container_stopped blocky-grafana; then
+        echo 'Nie udało się potwierdzić zatrzymania kontenera blocky-grafana; nie ruszam plików na wolumenie.' >&2
+        echo 'Powrót do poprzednich danych musi zaczekać, aż Grafana przestanie korzystać z wolumenu.' >&2
+        return 1
+    fi
+    if ! grafana_wait_volume_free; then
+        echo 'Nie udało się potwierdzić, że wolumen Grafany jest wolny; nie ruszam plików na wolumenie.' >&2
+        echo "Wolumen: $grafana_volume." >&2
+        return 1
+    fi
     grafana_volume_run "$grafana_rollback_swap_script" ''
 }
 # Grafana startuje tylko wtedy, gdy działała przed odtwarzaniem: kontener celowo
@@ -947,16 +1123,31 @@ grafana_start_if_was_running() {
 # Czekamy, aż wolumen zwolnią inne kontenery: klient `docker run` mógł zginąć, a
 # kontener podmieniający dalej pracuje na wolumenie. Ograniczony czas, bo czekanie
 # w nieskończoność nie pomaga.
+# Błąd Dockera to „nie wiemy”, a nie „wolumen wolny”: brak potwierdzenia blokuje
+# przenoszenie danych, bo zapis pod działającym kontenerem trafiłby do usuwanego katalogu.
 grafana_wait_volume_free() {
-    local attempt users
+    local attempt users state
+    grafana_volume_holders=''
     for ((attempt=0; attempt<15; attempt++)); do
-        # Grafana sama wisi na tym wolumenie: dopóki działa, nie ruszamy danych pod nią.
-        if [[ $(docker inspect --format '{{.State.Running}}' blocky-grafana 2>/dev/null || echo '') == true ]]; then
+        # Stan Grafana czytamy z rozróżnieniem trzech odpowiedzi: „true" — działa albo się
+        # zatrzymuje, „false" — leży, błąd — nie wiemy. Tylko „false" pozwala ruszać dane.
+        state=$(docker inspect --format '{{.State.Running}}' blocky-grafana 2>/dev/null) || state=''
+        if [[ $state == true ]]; then
+            # Grafana wciąż pracuje na wolumenie: czekamy, aż zwolni go.
+            sleep 1
+            continue
+        fi
+        if [[ $state != false ]]; then
+            # Stan nieznany: wolumenu nie wolno ruszać.
             return 1
         fi
-        users=$(docker ps --filter "volume=$grafana_volume" --format '{{.Names}}' 2>/dev/null) || return 0
+        if ! users=$(docker ps --filter "volume=$grafana_volume" --format '{{.Names}}' 2>/dev/null); then
+            # `docker ps` zawiódł: nie wiemy, kto trzyma wolumen, więc go nie ruszamy.
+            return 1
+        fi
         users=$(printf '%s\n' "$users" | grep -v '^blocky-grafana$' || true)
         if [[ -z $users ]]; then return 0; fi
+        grafana_volume_holders=$users
         sleep 1
     done
     return 1
@@ -966,6 +1157,11 @@ grafana_wait_volume_free() {
 # zatrzymaną bez wyjaśnienia.
 grafana_reconcile_volume() {
     $grafana_swap_active || return 0
+    # Uzgodnienie wykonuje się co najwyżej raz na przebieg: `on_error` kończy się wyjściem,
+    # które uruchamia pułapkę EXIT, a ta nie może powtarzać pracy przenoszącej pliki na
+    # wolumenie.
+    $grafana_reconciled && return 0
+    grafana_reconciled=true
     local state=''
     # Stan wolumenu czytamy zawsze, także wtedy, gdy Grafana na nim pracuje: podmiana mogła się
     # dokończyć, a Grafana wstać na nowych danych (sygnał w oknie `wait_grafana`). W stanie
@@ -1012,8 +1208,13 @@ grafana_reconcile_volume() {
             if grafana_volume_run "$grafana_rollback_swap_script" ''; then
                 echo 'Podmiana wolumenu Grafany została wycofana; dane sprzed odtworzenia są z powrotem na miejscu.' >&2
             else
+                # Powrót się nie udał: .restore-old to jedyna kopia danych sprzed odtworzenia.
+                # Grafana nie wstaje — na wolumenie leży stan, którego treści nie znamy.
+                grafana_rollback_failed=true
                 echo 'Nie udało się wycofać podmiany wolumenu Grafany.' >&2
                 echo "Poprzednie dane: /var/lib/grafana/.restore-old w wolumenie $grafana_volume." >&2
+                echo 'Grafana pozostaje zatrzymana: na wolumenie leżą dane, których nie da się cofnąć.' >&2
+                return 1
             fi
             ;;
         old)
@@ -1021,8 +1222,12 @@ grafana_reconcile_volume() {
             if grafana_volume_run "$grafana_rollback_prepare_script" ''; then
                 echo 'Podmiana wolumenu Grafany została wycofana; dane sprzed odtworzenia są z powrotem na miejscu.' >&2
             else
+                # Jak wyżej: bez powrotu nie ma sensu podnosić Grafany na niepewnych danych.
+                grafana_rollback_failed=true
                 echo 'Nie udało się wycofać podmiany wolumenu Grafany.' >&2
                 echo "Poprzednie dane: /var/lib/grafana/.restore-old w wolumenie $grafana_volume." >&2
+                echo 'Grafana pozostaje zatrzymana: na wolumenie leżą dane, których nie da się cofnąć.' >&2
+                return 1
             fi
             ;;
         tmp)
@@ -1146,6 +1351,14 @@ blocky_ready() {
 start_blocky_again() {
     $blocky_stopped_by_script || return 0
     blocky_stopped_by_script=false
+    # `docker stop` wraca, gdy kontener dopiero wszedł w stan „stopping". `docker start`
+    # w tym oknie jest cichym no-opem (kod 0, kontener zostaje zatrzymany), więc DNS
+    # zniknąłby bez powodu. Czekamy na faktyczne zatrzymanie; przekroczenie budżetu to
+    # brak potwierdzenia — wtedy nie startujemy, bo cichy sukces gorszy jest od jawnego.
+    if ! wait_container_stopped blocky; then
+        blocky_restart_note='Nie udało się potwierdzić zatrzymania kontenera blocky: DNS pozostaje wyłączony.'
+        return 1
+    fi
     if ! docker start blocky >/dev/null 2>&1; then
         blocky_restart_note='Nie udało się uruchomić ponownie kontenera blocky: DNS nie wrócił. Uruchom go ręcznie: docker start blocky'
         return 1
@@ -1165,7 +1378,7 @@ recover_blocky() {
         return 0
     fi
     if ! start_blocky_again; then
-        echo 'Nie udało się uruchomić ponownie kontenera blocky: DNS nie wrócił.' >&2
+        echo "$blocky_restart_note" >&2
         echo 'Uruchom go ręcznie: docker start blocky' >&2
         return 1
     fi
@@ -1353,8 +1566,13 @@ if $do_database; then
             die 'Nie udało się zatrzymać kontenera blocky; baza pozostaje nietknięta.'
         fi
         # Zatrzymanie zapamiętujemy: gdy skrypt przerwie się albo zawiedzie, DNS ma wrócić.
-        if [[ $(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null || echo '') != false ]]; then
-            die 'Kontener blocky wciąż działa po docker stop; baza pozostaje nietknięta.'
+        # `docker stop` wraca, gdy kontener dopiero wszedł w stan „stopping" — wtedy Blocky
+        # jeszcze działa na żywej bazie, a `docker start` w tym oknie jest cichym no-opem.
+        # Czekamy na faktyczne zatrzymanie; przekroczenie budżetu to brak potwierdzenia,
+        # więc import nie rusza.
+        if ! wait_container_stopped blocky; then
+            die 'Kontener blocky wciąż działa po docker stop (nie zatrzymał się w wyznaczonym czasie); baza pozostaje nietknięta.' \
+                'Nie uruchamiam Blocky automatycznie — sprawdź stan kontenera: docker ps -a blocky'
         fi
     fi
     if [[ ! -d $safety_root ]]; then
@@ -1411,12 +1629,40 @@ $safety_env_note"
     # niepełnej bazie dopisałby wpisy do uszkodzonych tabel.
     db_destruction_started=true
     if ! db_mariadb mariadb "-u $db_user -e 'DROP DATABASE IF EXISTS blocky'" >/dev/null; then
-        # DROP DATABASE jest atomowy: schemat blocky pozostał taki jak przed odtwarzaniem.
-        db_destruction_started=false
-        rollback_and_start_blocky
-        die 'Usunięcie schematu blocky przed importem nie powiodło się; nic nie zaimportowano.' \
-            "$blocky_restart_note" \
-            "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir"
+        # Błąd klienta to nie informacja o stanie schematu: DROP mógł się wykonać, a klient
+        # zginął albo zwrócił błąd.
+        db_schema_probe=$(db_mariadb mariadb "-u $db_user -N -B -e \"SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = 'blocky'\"" 2>&1) ||
+            db_schema_probe=''
+        db_schema_state=unknown
+        if [[ $db_schema_probe =~ ^[0-9]+$ ]]; then
+            if [[ $db_schema_probe == 0 ]]; then db_schema_state=gone; else db_schema_state=present; fi
+        fi
+        case $db_schema_state in
+            gone)
+                # Schemat zniknął: baza jest zniszczona, więc Blocky zostaje zatrzymany
+                # i wskazujemy zrzut bezpieczeństwa.
+                die 'Usunięcie schematu blocky przed importem nie powiodło się, ale schematu blocky już nie ma.' \
+                    'Blocky pozostaje zatrzymany: baza blocky nie istnieje.' \
+                    "Zrzut bezpieczeństwa stanu sprzed odtworzenia: $safety_dir" \
+                    "$safety_hint"
+                ;;
+            present)
+                # Schemat jest, a DROP nic nie zniszczył: obecne zachowanie.
+                db_destruction_started=false
+                rollback_and_start_blocky
+                die 'Usunięcie schematu blocky przed importem nie powiodło się; nic nie zaimportowano.' \
+                    "$blocky_restart_note" \
+                    "Zrzut bezpieczeństwa stanu sprzed odtworzenia: $safety_dir"
+                ;;
+            *)
+                # Nie wiemy, czy schemat istnieje: nie uruchamiamy Blocky automatycznie.
+                die 'Usunięcie schematu blocky przed importem nie powiodło się, a stanu schematu nie dało się ustalić.' \
+                    'Blocky pozostaje zatrzymany: baza mogła zostać usunięta albo nietknięta.' \
+                    'Sprawdź schemat ręcznie: docker exec blocky-db mariadb -e "SHOW DATABASES"' \
+                    "Zrzut bezpieczeństwa stanu sprzed odtworzenia: $safety_dir" \
+                    "$safety_hint"
+                ;;
+        esac
     fi
     if ! $has_create; then
         if ! db_mariadb mariadb "-u $db_user -e 'CREATE DATABASE blocky'" >/dev/null; then
@@ -1459,9 +1705,14 @@ $safety_env_note"
         tables=$(docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky --batch --skip-column-names -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()"') || tables=''
     fi
     if [[ ! $tables =~ ^[0-9]+$ ]]; then
-        start_blocky_again
+        # Wycofanie pary musi poprzedzać start Blocky: proces ma czytać pliki, które
+        # wróciły na dysku, a nie te z odtwarzanej kopii. `rollback_and_start_blocky`
+        # startuje Blocky także wtedy, gdy start się nie powiedzie — dzięki temu die
+        # poniżej wypisuje przyczynę, zamiast kończyć się bez komunikatu.
+        rollback_and_start_blocky
         if $db_grants_restored; then
             die 'Po odtworzeniu użytkownik blocky nie loguje się hasłem z mariadb.env.' \
+                "$blocky_restart_note" \
                 "Użyte źródło hasła: hasło z $password_source." \
                 'Pełny zrzut przywraca też tabele uprawnień — hasła wróciły do stanu z kopii.'
         else
@@ -1474,13 +1725,43 @@ $safety_env_note"
         if $allow_empty_schema; then
             echo "Uwaga: schemat blocky ma $tables tabel po odtworzeniu (dopuszczono flagą --allow-empty-schema)." >&2
         else
-            start_blocky_again
+            rollback_and_start_blocky
             die "Schemat blocky ma $tables tabel po odtworzeniu; odtworzenie uznaję za nieudane." \
+                "$blocky_restart_note" \
                 'Jeśli pusty schemat jest oczekiwany, powtórz odtwarzanie z flagą --allow-empty-schema.' \
                 "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir"
         fi
     fi
     echo "Kontrola hasła po odtworzeniu: hasło z $password_source."
+    # Tabela historii DNS musi naprawdę być w odtworzonym schemacie: bramka przed importem
+    # oceniała treść zrzutu, a import mógł ją pominąć (warunki w skrypcie, wykonywalne
+    # komentarze). Bez log_entries historia zniknęłaby bezgłośnie, a Blocky dostałby DSN
+    # do pustej tabeli. Gdy operator zaakceptował brak tabeli (--allow-missing-log-entries),
+    # nie wymagamy jej obecności — zniknie i tak.
+    if [[ $live_log_entries =~ ^[1-9][0-9]*$ ]] && ! $db_log_entries_waived; then
+        # Znacznik w zapytaniu odróżnia tę kontrolę od zapytania sprzed odtworzenia.
+        log_entries_query="SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'blocky' AND table_name = 'log_entries' /* po odtworzeniu */"
+        if [[ -n $restored_db_password ]]; then
+            restored_log_entries=$(printf '%s\n' "$restored_db_password" |
+                docker exec -i blocky-db sh -c "read -r MYSQL_PWD && export MYSQL_PWD && exec mariadb --user=blocky --database=blocky -N -B -e \"$log_entries_query\"" 2>&1) ||
+                restored_log_entries=''
+        else
+            restored_log_entries=$(docker exec blocky-db sh -c "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --user=blocky --database=blocky -N -B -e \"$log_entries_query\"" 2>&1) ||
+                restored_log_entries=''
+        fi
+        if [[ ! $restored_log_entries =~ ^[0-9]+$ ]]; then
+            die 'Nie udało się sprawdzić tabeli log_entries w odtworzonej bazie.' \
+                'Blocky pozostaje zatrzymany: nie wiadomo, czy historia DNS jest w bazie.' \
+                "Zrzut bezpieczeństwa stanu sprzed odtworzenia: $safety_dir" \
+                "$safety_hint"
+        fi
+        if [[ $restored_log_entries == 0 ]]; then
+            die 'Po odtworzeniu schemat blocky nie ma tabeli log_entries; historia DNS zniknęła.' \
+                'Blocky pozostaje zatrzymany: tabela historii DNS jest potrzebna.' \
+                "Zrzut bezpieczeństwa stanu sprzed odtworzenia: $safety_dir" \
+                "$safety_hint"
+        fi
+    fi
     # DSN w config.yml niesie hasło z mariadb.env: po odtworzeniu para musi wskazywać hasło,
     # które działa na żywej bazie. Inaczej Blocky działałby z DSN-em, który nic nie zapisuje
     # (historia DNS), a operator nie ma żadnego ostrzeżenia. Wolimy zatrzymać Blocky i wskazać
@@ -1500,7 +1781,15 @@ $safety_env_note"
         echo "Uwaga: $base/config.yml ma sekcję queryLog, ale nie udało się z niej odczytać hasła DSN." >&2
         echo 'Nie mogę porównać hasła DSN z hasłem odtworzonej bazy.' >&2
     fi
-    if [[ -n $restored_db_password ]] && grep -q '^queryLog:' "$base/config.yml"; then
+    # Sekcję queryLog szukamy parserem YAML: zapis `"queryLog":` jest poprawnym YAML-em,
+    # a dopasowanie tekstowe go nie widziało — kontrola DSN przeszła bez porównania.
+    db_query_log_state=0
+    config_has_query_log "$base/config.yml" || db_query_log_state=$?
+    if [[ $db_query_log_state == 2 ]]; then
+        die "Nie udało się ustalić, czy $base/config.yml ma sekcję queryLog; nie odtwarzam." \
+            'Nie mogę porównać hasła DSN z hasłem odtworzonej bazy, więc Blocky zostaje zatrzymany.'
+    fi
+    if [[ -n $restored_db_password && $db_query_log_state == 0 ]]; then
         if [[ $db_dsn_state == found && $db_dsn_password != "$restored_db_password" ]]; then
             # Odtworzona konfiguracja zostaje: naprawę DSN robi operator, a wycofanie całej
             # konfiguracji po odtworzeniu baza zrobiłoby więcej szkody.
@@ -1543,12 +1832,32 @@ if $do_grafana; then
     # Kod wyjścia 11 oznacza porażkę po zakończeniu kroku 2: w /dst jest już tylko to, co
     # przyszło z .restore-tmp, więc powrót może to bezpiecznie odłożyć.
     grafana_was_running=false
-    if [[ $(docker inspect --format '{{.State.Running}}' blocky-grafana 2>/dev/null || echo '') == true ]]; then
-        grafana_was_running=true
-    fi
+    # Stan Grafany musi być znany: nieznany stan to nie "kontener zatrzymany". Traktując
+    # go jak zatrzymany, pominęlibyśmy zatrzymanie i kontrolę gotowości, a zapis żywej
+    # Grafany trafiłby do usuwanego katalogu. Nie da się ustalić stanu — przerywamy,
+    # zanim cokolwiek zmienimy na wolumenie.
+    grafana_state=$(docker inspect --format '{{.State.Running}}' blocky-grafana 2>/dev/null) || grafana_state=''
+    case $grafana_state in
+        true) grafana_was_running=true ;;
+        false) ;;
+        *)
+            die 'Nie udało się ustalić stanu kontenera blocky-grafana; nie ruszam wolumenu.' \
+                "Nieznany stan to nie \"kontener zatrzymany\": zapis żywej Grafany trafiłby do usuwanego katalogu."
+            ;;
+    esac
     grafana_swap_active=true
     if $grafana_was_running; then
         docker stop blocky-grafana >/dev/null
+        # Wolumen musi być wolny, zanim podmienimy pliki: inny kontener, który go trzyma,
+        # dostałby dane z kopii pod nosem, a jego zapis trafiłby do usuwanego katalogu.
+        if ! grafana_wait_volume_free; then
+            if [[ -n $grafana_volume_holders ]]; then
+                echo "Wolumen Grafany trzymają: $grafana_volume_holders." >&2
+            fi
+            die "Nie udało się potwierdzić, że wolumen Grafany jest wolny; nie podmieniam danych." \
+                "Wolumen: $grafana_volume." \
+                "Sprawdź, kto go trzyma: docker ps --filter volume=$grafana_volume"
+        fi
     else
         echo 'Kontener blocky-grafana był zatrzymany przed odtwarzaniem — zostawiam go zatrzymanym.' >&2
     fi
