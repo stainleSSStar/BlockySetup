@@ -138,6 +138,13 @@ completed=false
 # w całości zapisana (kopia tymczasowa weryfikowana, potem przeniesiona).
 config_backup_ready=false
 monitoring_backup_ready=false
+# Usługi monitoringu, których następca (nowy kontener) stoi już w miejscu starego:
+# plików monitoringu dla nich nie przywracamy, bo następca korzysta z nowych plików.
+replaced_services=''
+# Czy przywróciliśmy pliki danej usługi monitoringu: kontener czyta je przy
+# starcie, więc po ich przywróceniu musi zostać zrestartowany.
+monitoring_prometheus_restored=false
+monitoring_grafana_restored=false
 # Zatrzymywane archiwalne kontenery bazy: podnosimy je przy wycofaniu, o ile
 # następca (blocky-db) nie przejął już bazy; nazwa trafia tu przed `docker stop`.
 archival_stopped=''
@@ -154,7 +161,7 @@ retired_policy=''
 # wejścia dla sygnału, błędu i nieoczekiwanego zakończenia — każda z tych dróg musi
 # cofnąć te same zmiany.
 abort_run() {
-    local status=$1 name undone=0 restore_source monitoring_restored=false
+    local status=$1 name undone=0 restore_source recovered='' restored
     # Po zakończonym przebiegu nie ma czego wycofywać: sygnał w oknie końcowych
     # komunikatów (albo błąd `echo` na zamkniętym potoku) nie może cofnąć instalacji,
     # którą skrypt już zamknął. Wcześniej `completed` pilnował tylko pułapki EXIT.
@@ -171,12 +178,17 @@ abort_run() {
     # działającym kontenerem unieważnia bind-mount.
     if restore_monitoring; then
         undone=1
-        monitoring_restored=true
         # Kopia monitoringu była tylko buforem wycofania — po jej użyciu ją usuwamy.
         rm -rf "$monitoring_backup"
     fi
     for name in ${pending_recovery-}; do
-        recover "$name" || echo "Nie udało się przywrócić kontenera $name." >&2
+        if recover "$name"; then
+            # Kontener wstał już z przywróconymi plikami monitoringu, więc drugi raz
+            # go nie restartujemy.
+            recovered="$recovered $name"
+        else
+            echo "Nie udało się przywrócić kontenera $name." >&2
+        fi
         undone=1
     done
     # Ścieżkę kopii znamy z dwóch źródeł: z configure.py (gdy zwrócił ją poprawnie)
@@ -208,16 +220,21 @@ abort_run() {
         docker start "$name" >/dev/null 2>&1 ||
             echo "Nie udało się podnieść archiwalnego kontenera bazy $name." >&2
     done
-    # Monitoring wczytuje pliki przy starcie: po ich przywróceniu restartujemy
-    # działające kontenery, żeby widziały poprawną konfigurację i bind-mount.
-    if $monitoring_restored; then
-        for name in blocky-prometheus blocky-grafana; do
-            if [[ $(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
-                docker restart "$name" >/dev/null 2>&1 ||
-                    echo "Nie udało się zrestartować $name po przywróceniu plików monitoringu." >&2
-            fi
-        done
-    fi
+    # Monitoring czyta pliki przy starcie: kontener podniesiony przez `recover`
+    # wstał już z przywróconymi plikami, więc restartuje się tylko ten, który
+    # działał już przed ich przywróceniem.
+    for name in blocky-prometheus blocky-grafana; do
+        case $name in
+            blocky-prometheus) restored=${monitoring_prometheus_restored:-false} ;;
+            *) restored=${monitoring_grafana_restored:-false} ;;
+        esac
+        $restored || continue
+        if [[ " $recovered " == *" $name "* ]]; then continue; fi
+        if [[ $(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
+            docker restart "$name" >/dev/null 2>&1 ||
+                echo "Nie udało się zrestartować $name po przywróceniu plików monitoringu." >&2
+        fi
+    done
     if (( undone )); then
         echo 'Kontenery, które zdążyły się podmienić, zostają w nowej wersji.' >&2
     fi
@@ -295,20 +312,37 @@ restore_config() {
 # Przywrócenie plików monitoringu sprzed podmiany: kontenery montują je właśnie
 # z /opt/blocky/monitoring, więc uszkodzony plik po podmianie obciąża ich bind-mount.
 # Brak kopii oznacza, że nie było czego przywracać.
-# Sprawdza, że kopia katalogu zawiera każdy element źródła: niekompletna kopia
-# podczas wycofania skasowałaby żywe pliki monitoringu.
+# Sprawdza, że kopia katalogu zawiera każdy plik źródła (rekurencyjnie):
+# niekompletna kopia podczas wycofania skasowałaby żywe pliki monitoringu.
 copy_directory_complete() {
-    local source=$1 copy=$2 entry name
-    for entry in "$source"/* "$source"/.[!.]*; do
-        [[ -e $entry ]] || continue
-        name=${entry##*/}
-        [[ -e "$copy/$name" ]] || return 1
-    done
+    local source=$1 copy=$2 relative source_list copy_list
+    # Sama obecność katalogu nie wystarczy: kopia bez pliku w podkatalogu (np. w
+    # provisioning/datasources) też jest niekompletna, a wycofanie skasowałoby
+    # nim żywe pliki monitoringu. Porównujemy listy plików i ich treść.
+    source_list=$(cd "$source" && find . -type f | LC_ALL=C sort) || return 1
+    copy_list=$(cd "$copy" && find . -type f | LC_ALL=C sort) || return 1
+    [[ $source_list == "$copy_list" ]] || return 1
+    while IFS= read -r relative; do
+        [[ -n $relative ]] || continue
+        cmp -s "$source/$relative" "$copy/$relative" || return 1
+    done <<< "$source_list"
     return 0
+}
+
+# Czy dana usługa została już zastąpiona nowym kontenerem? Dla takiej usługi
+# plików monitoringu nie przywracamy — następca korzysta z nowych plików.
+service_replaced() {
+    local name=$1 entry
+    for entry in ${replaced_services-}; do
+        [[ $entry == "$name" ]] && return 0
+    done
+    return 1
 }
 
 restore_monitoring() {
     local part
+    monitoring_prometheus_restored=false
+    monitoring_grafana_restored=false
     if [[ -z ${monitoring_backup-} || ! -d ${monitoring_backup-} || -z ${monitoring-} ]]; then
         return 1
     fi
@@ -318,23 +352,36 @@ restore_monitoring() {
         echo "Kopia monitoringu ($monitoring_backup) jest niekompletna — nie ruszam plików." >&2
         return 1
     fi
-    # Pliki zapisujemy w miejscu: kontener montuje je po inode.
-    if [[ -f $monitoring_backup/prometheus.yml ]]; then
-        cat "$monitoring_backup/prometheus.yml" > "$monitoring/prometheus.yml" || return 1
-    fi
-    for part in provisioning dashboards; do
-        if [[ -d $monitoring_backup/$part ]]; then
-            # Usuwamy zawartość, nie katalog: działająca Grafana ma go zamontowanego.
-            mkdir -p "$monitoring/grafana/$part" || return 1
-            find "$monitoring/grafana/$part" -mindepth 1 -delete || return 1
-            cp -a "$monitoring_backup/$part/." "$monitoring/grafana/$part/" || return 1
-        elif [[ -d $monitoring/grafana/$part ]]; then
-            # Katalogu nie było w kopii, więc przed instalacją go nie było: podmiana plików
-            # utworzyła go z zawartością z repo. Opróżniamy go w miejscu — Grafana montuje
-            # katalog po inode, więc samego katalogu nie usuwamy.
-            find "$monitoring/grafana/$part" -mindepth 1 -delete || return 1
+    # Usługa zastąpiona nowym kontenerem korzysta z nowych plików: przywrócenie
+    # starych podmieniłoby konfigurację działającego kontenera.
+    if ! service_replaced blocky-prometheus; then
+        if [[ -f $monitoring_backup/prometheus.yml ]]; then
+            # Pliki zapisujemy w miejscu: kontener montuje je po inode.
+            cat "$monitoring_backup/prometheus.yml" > "$monitoring/prometheus.yml" || return 1
+            monitoring_prometheus_restored=true
+        elif [[ -f $monitoring/prometheus.yml ]]; then
+            # Pliku nie było w kopii, czyli nie było go przed instalacją: utworzył go
+            # instalator, więc wycofanie musi go usunąć (tak jak katalogi Grafany).
+            rm -f "$monitoring/prometheus.yml" || return 1
         fi
-    done
+    fi
+    if ! service_replaced blocky-grafana; then
+        for part in provisioning dashboards; do
+            if [[ -d $monitoring_backup/$part ]]; then
+                # Usuwamy zawartość, nie katalog: działająca Grafana ma go zamontowanego.
+                mkdir -p "$monitoring/grafana/$part" || return 1
+                find "$monitoring/grafana/$part" -mindepth 1 -delete || return 1
+                cp -a "$monitoring_backup/$part/." "$monitoring/grafana/$part/" || return 1
+                monitoring_grafana_restored=true
+            elif [[ -d $monitoring/grafana/$part ]]; then
+                # Katalogu nie było w kopii, więc przed instalacją go nie było: podmiana plików
+                # utworzyła go z zawartością z repo. Opróżniamy go w miejscu — Grafana montuje
+                # katalog po inode, więc samego katalogu nie usuwamy.
+                find "$monitoring/grafana/$part" -mindepth 1 -delete || return 1
+                monitoring_grafana_restored=true
+            fi
+        done
+    fi
     return 0
 }
 trap 'on_abort 2' INT
@@ -659,7 +706,8 @@ if install -m 0600 "$base/config.yml" "$config_backup_tmp" &&
     config_backup_ready=true
 else
     rm -f "$config_backup_tmp"
-    echo 'Nie udało się w całości skopiować konfiguracji — wycofanie jej nie ruszy.' >&2
+    echo 'Nie udało się w całości skopiować konfiguracji — przerywam instalację: configure.py zmienia aktywną konfigurację, a bez jej kopii wycofanie byłoby niemożliwe.' >&2
+    exit 1
 fi
 
 # Punkt odniesienia dla sondy DNS: stan sprzed zmiany odróżnia regresję od awarii
@@ -718,7 +766,8 @@ if $monitoring_backup_complete; then
     monitoring_backup_ready=true
 else
     rm -rf "$monitoring_backup_tmp"
-    echo 'Kopia plików monitoringu jest niekompletna — wycofanie ich nie ruszy.' >&2
+    echo 'Kopia plików monitoringu jest niekompletna — przerywam instalację: podmiana plików nie miałaby bufora wycofania.' >&2
+    exit 1
 fi
 
 # Cel scrapowania Blocky pochodzi z `ports.http` aktywnej konfiguracji: sztywne
@@ -864,13 +913,21 @@ recover() {
     docker rm -f "$name" >/dev/null 2>&1 || true
 }
 
-# Następca już istnieje, więc przerwany przebieg nie ma czego przywracać dla tej usługi.
-mark_replaced() {
+# Usługa wróciła do starego kontenera (następca nie wstał): wycofanie nie ma już
+# czego odtwarzać, a pliki monitoringu wracają do stanu sprzed instalacji.
+mark_recovered() {
     local rest='' name
     for name in ${pending_recovery-}; do
         [[ $name == "$1" ]] || rest="$rest $name"
     done
     pending_recovery=$rest
+}
+
+# Następca stoi już w miejscu starego kontenera: plików monitoringu dla tej usługi
+# nie przywracamy — nowy kontener korzysta z nowych plików.
+mark_replaced() {
+    mark_recovered "$1"
+    replaced_services="${replaced_services-} $1"
 }
 
 retire blocky-db
@@ -1028,7 +1085,7 @@ if ! $prometheus_ready || ! $grafana_ready; then
     if ! $prometheus_ready; then
         if docker inspect "blocky-prometheus-before-$stamp" >/dev/null 2>&1; then
             recover blocky-prometheus
-            mark_replaced blocky-prometheus
+            mark_recovered blocky-prometheus
             wait_http http://127.0.0.1:9090/-/ready blocky-prometheus ||
                 echo 'Poprzedni kontener blocky-prometheus nie wstał po powrocie; sprawdź docker logs blocky-prometheus.' >&2
         else
@@ -1038,7 +1095,7 @@ if ! $prometheus_ready || ! $grafana_ready; then
     if ! $grafana_ready; then
         if docker inspect "blocky-grafana-before-$stamp" >/dev/null 2>&1; then
             recover blocky-grafana
-            mark_replaced blocky-grafana
+            mark_recovered blocky-grafana
             wait_http http://127.0.0.1:3001/api/health blocky-grafana ||
                 echo "Poprzedni kontener blocky-grafana nie wstał po powrocie; nowy obraz mógł zmigrować wolumen blocky_grafana_data. Zachowany kontener: blocky-grafana-before-$stamp." >&2
         else

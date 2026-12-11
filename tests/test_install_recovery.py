@@ -176,6 +176,11 @@ def function(script, name):
     return script[start:end]
 
 
+def monitoring_functions(script):
+    """Funkcje wycofania monitoringu: stan usługi i przywracanie plików."""
+    return function(script, 'service_replaced') + function(script, 'restore_monitoring')
+
+
 class InstallGuardTests(unittest.TestCase):
     """Nowe zabezpieczenia instalatora: lokalny Docker, wycofanie po sygnale, zatrzymany blocky."""
 
@@ -251,7 +256,7 @@ class InstallGuardTests(unittest.TestCase):
                               function(self.script, 'something_touched'),
                               function(self.script, 'abort_run'), function(self.script, 'recover'),
                               function(self.script, 'restore_config'),
-                              function(self.script, 'restore_monitoring')])
+                              monitoring_functions(self.script)])
         preamble = ('set -euo pipefail\n'
                     'stamp=STAMP\n'
                     f'base={base}\n'
@@ -544,15 +549,14 @@ class InstallRound2Tests(unittest.TestCase):
                     'config_backup_ready=false\n')
         return self.run_bash(body, preamble), base
 
-    def test_config_backup_is_ready_only_after_a_complete_copy(self):
-        # Przerwane `install` zostawia uciętą kopię — taka kopia nie może być
-        # źródłem wycofania.
+    def test_incomplete_config_backup_aborts_the_install(self):
+        # Przerwane `install` zostawia uciętą kopię — bez niej configure.py zmieni
+        # aktywną konfigurację bez bufora, więc instalacja musi się przerwać.
         result, base = self.run_config_backup(INSTALL_PARTIAL)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('false', result.stdout)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('przerywam instalację', result.stderr)
         self.assertFalse((base / 'config.yml.backup-STAMP').exists())
         self.assertFalse((base / '.config.yml.backup.tmp').exists())
-
     def test_complete_config_backup_is_marked_ready(self):
         result, base = self.run_config_backup(INSTALL_FULL)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -601,13 +605,14 @@ class InstallRound2Tests(unittest.TestCase):
                     'monitoring_backup_ready=false\n')
         return self.run_bash(body, preamble), base
 
-    def test_monitoring_backup_is_ready_only_after_a_complete_copy(self):
+    def test_incomplete_monitoring_backup_aborts_the_install(self):
+        # Niekompletna kopia nie może być buforem wycofania: podmiana plików
+        # monitoringu musi dać się cofnąć, więc instalacja przerywa.
         result, base = self.run_monitoring_backup(CP_EMPTY)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('false', result.stdout)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('przerywam instalację', result.stderr)
         self.assertFalse((base / 'monitoring.pre-install-STAMP').exists())
         self.assertFalse((base / '.monitoring.pre-install.tmp').exists())
-
     def test_complete_monitoring_backup_is_marked_ready(self):
         result, base = self.run_monitoring_backup(CP_LOG)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -623,7 +628,7 @@ class InstallRound2Tests(unittest.TestCase):
         backup = self.folder / 'backup'
         (backup / 'provisioning').mkdir(parents=True)
         (backup / 'provisioning' / 'old.yml').write_text('old\n')
-        body = function(self.script, 'restore_monitoring') + '\nrestore_monitoring\n'
+        body = monitoring_functions(self.script) + '\nrestore_monitoring\n'
         preamble = ('set -euo pipefail\n'
                     f'monitoring={monitoring}\n'
                     f'monitoring_backup={backup}\n'
@@ -646,7 +651,7 @@ class InstallRound2Tests(unittest.TestCase):
         (backup / 'prometheus.yml').write_text('old prometheus\n')
         directory_inode = (monitoring / 'grafana' / 'provisioning').stat().st_ino
         file_inode = (monitoring / 'prometheus.yml').stat().st_ino
-        body = function(self.script, 'restore_monitoring') + '\nrestore_monitoring\n'
+        body = monitoring_functions(self.script) + '\nrestore_monitoring\n'
         preamble = ('set -euo pipefail\n'
                     f'monitoring={monitoring}\n'
                     f'monitoring_backup={backup}\n'
@@ -672,7 +677,7 @@ class InstallRound2Tests(unittest.TestCase):
                            function(self.script, 'recover'),
                            function(self.script, 'restore_config'),
                            function(self.script, 'copy_directory_complete'),
-                           function(self.script, 'restore_monitoring')])
+                           monitoring_functions(self.script)])
 
     def abort_preamble(self, pending='', archival='', monitoring_backup='', ready='true'):
         return ('set -euo pipefail\n'
@@ -1121,7 +1126,7 @@ class InstallFixTests(unittest.TestCase):
                           function(self.script, 'something_touched'),
                           function(self.script, 'abort_run'), function(self.script, 'recover'),
                           function(self.script, 'restore_config'),
-                          function(self.script, 'restore_monitoring')])
+                          monitoring_functions(self.script)])
 
     def state_preamble(self, base='/nonexistent'):
         return ('set -euo pipefail\n'
@@ -1609,8 +1614,9 @@ class InstallFixTests(unittest.TestCase):
         monitoring = base / 'monitoring'
         monitoring.mkdir(parents=True)
         (base / 'config.yml').write_text('ports:\n  dns: 53\n  http: 192.168.1.5:4000\n')
-        fragment = region(self.script, 'monitoring_backup="$base/monitoring.pre-install-$stamp"',
-                          'find "$monitoring/grafana" -type f -exec chmod 644 {} +\n')
+        fragment = (function(self.script, 'copy_directory_complete')
+                    + region(self.script, 'monitoring_backup="$base/monitoring.pre-install-$stamp"',
+                          'find "$monitoring/grafana" -type f -exec chmod 644 {} +\n'))
         preamble = ('set -euo pipefail\n'
                     f'base={base}\n'
                     f'monitoring={monitoring}\n'
@@ -1752,7 +1758,7 @@ class InstallVerifierFixTests(unittest.TestCase):
                               function(self.script, 'something_touched'),
                               function(self.script, 'abort_run'), function(self.script, 'recover'),
                               function(self.script, 'restore_config'),
-                              function(self.script, 'restore_monitoring')])
+                              monitoring_functions(self.script)])
         preamble = ('set -euo pipefail\n'
                     'stamp=STAMP\n'
                     'pending_recovery=""\n'
@@ -1795,6 +1801,8 @@ class InstallVerifierFixTests(unittest.TestCase):
 
     # --- D4: katalog spoza kopii wraca do stanu sprzed instalacji -----------
     def test_directories_missing_from_the_backup_are_emptied_in_place(self):
+        # Usługa nie została jeszcze zastąpiona: wycofanie wraca do stanu sprzed
+        # instalacji, więc katalog spoza kopii zostaje opróżniony.
         monitoring = self.folder / 'monitoring'
         (monitoring / 'grafana' / 'provisioning').mkdir(parents=True)
         (monitoring / 'grafana' / 'provisioning' / 'live.yml').write_text('live\n')
@@ -1804,11 +1812,12 @@ class InstallVerifierFixTests(unittest.TestCase):
         (backup / 'provisioning').mkdir(parents=True)
         (backup / 'provisioning' / 'old.yml').write_text('old\n')
         dashboards_inode = (monitoring / 'grafana' / 'dashboards').stat().st_ino
-        body = function(self.script, 'restore_monitoring') + '\nrestore_monitoring\n'
+        body = monitoring_functions(self.script) + '\nrestore_monitoring\n'
         preamble = ('set -euo pipefail\n'
                     f'monitoring={monitoring}\n'
                     f'monitoring_backup={backup}\n'
-                    'monitoring_backup_ready=true\n')
+                    'monitoring_backup_ready=true\n'
+                    "replaced_services=''\n")
         result = self.run_bash(body, preamble)
         self.assertEqual(result.returncode, 0, result.stderr)
         # Katalogu nie było w kopii: podmiana utworzyła go z zawartością z repo.
@@ -1828,7 +1837,7 @@ class InstallVerifierFixTests(unittest.TestCase):
         prometheus_new.write_text('nowy\n')
         fragment = '\n'.join([function(self.script, 'on_abort'), function(self.script, 'abort_run'),
                               function(self.script, 'recover'), function(self.script, 'restore_config'),
-                              function(self.script, 'restore_monitoring')])
+                              monitoring_functions(self.script)])
         preamble = ('set -euo pipefail\n'
                     'stamp=STAMP\n'
                     'pending_recovery=""\n'
@@ -1882,7 +1891,7 @@ exit 0
                               function(self.script, 'something_touched'),
                               function(self.script, 'abort_run'), function(self.script, 'recover'),
                               function(self.script, 'restore_config'),
-                              function(self.script, 'restore_monitoring')])
+                              monitoring_functions(self.script)])
         body = (fragment + "\ntrap 'on_exit' EXIT\n"
                 + region(self.script, 'db_recovery_flag=no-recover-data', '$db_recovery)."\nfi\n'))
         preamble = ('set -euo pipefail\n'
@@ -1912,7 +1921,7 @@ exit 0
                               function(self.script, 'something_touched'),
                               function(self.script, 'abort_run'), function(self.script, 'recover'),
                               function(self.script, 'restore_config'),
-                              function(self.script, 'restore_monitoring')])
+                              monitoring_functions(self.script)])
         preamble = ('set -euo pipefail\n'
                     'stamp=STAMP\n'
                     'pending_recovery=""\n'
@@ -1930,3 +1939,266 @@ exit 0
                                fake_running='true')
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertNotIn('docker start blocky-db-before-20260101T000000Z', self.calls())
+
+
+# --- atrapy dla rundy 3 ----------------------------------------------------
+
+# `cp`, które kopiuje drzewo, ale gubi plik w podkatalogu: dla płytkiej kontroli
+# kopia wygląda kompletnie, a nie jest.
+CP_DROP_NESTED = """#!/bin/sh
+echo "cp $*" >> "$LOG"
+for last; do :; done
+/bin/cp "$@" || exit 1
+rm -f "$last/datasources/nested.yml"
+exit 0
+"""
+
+
+class InstallRound3Tests(unittest.TestCase):
+    """Runda 3: bufor wycofania monitoringu, głęboka kontrola kopii, jeden restart usługi."""
+
+    def setUp(self):
+        self.script = (ROOT / 'install.sh').read_text()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+
+    def fake(self, name, body):
+        path = self.folder / name
+        path.write_text(body)
+        path.chmod(0o755)
+
+    def calls(self):
+        log = self.folder / 'calls.log'
+        return log.read_text().splitlines() if log.exists() else []
+
+    def env(self, **fakes):
+        # python3 z tego samego środowiska co test (z PyYAML dla dashboardów).
+        env = dict(os.environ,
+                   PATH=f'{self.folder}:{Path(sys.executable).parent}:{os.environ["PATH"]}',
+                   LOG=str(self.folder / 'calls.log'), FIXTURES=str(self.folder))
+        env.update({key.upper(): value for key, value in fakes.items()})
+        return env
+
+    def run_bash(self, body, preamble='set -euo pipefail\n', **fakes):
+        return subprocess.run(['bash', '-c', preamble + body],
+                              env=self.env(**fakes), capture_output=True, text=True)
+
+    # --- T6/T11: bufor wycofania monitoringu --------------------------------
+    def monitoring_backup_source(self):
+        return (function(self.script, 'copy_directory_complete') + '\n'
+                + region(self.script, 'monitoring_backup=', '\nprometheus_new='))
+
+    def run_monitoring_backup(self, cp_body):
+        monitoring = self.folder / 'monitoring'
+        (monitoring / 'grafana' / 'provisioning' / 'datasources').mkdir(parents=True)
+        (monitoring / 'grafana' / 'provisioning' / 'datasources' / 'nested.yml').write_text(
+            'live\n')
+        (monitoring / 'grafana' / 'dashboards').mkdir(parents=True)
+        (monitoring / 'prometheus.yml').write_text('live prometheus\n')
+        base = self.folder / 'base'
+        base.mkdir(exist_ok=True)
+        self.fake('cp', cp_body)
+        body = self.monitoring_backup_source()
+        preamble = ('set -euo pipefail\n'
+                    f'base={base}\n'
+                    f'monitoring={monitoring}\n'
+                    'stamp=STAMP\n'
+                    'monitoring_backup_ready=false\n')
+        return self.run_bash(body, preamble), base, monitoring
+
+    def test_incomplete_monitoring_copy_aborts_the_install(self):
+        # Niekompletna kopia nie jest buforem wycofania: instalacja przerywa,
+        # zanim podmieni pliki monitoringu.
+        result, base, _ = self.run_monitoring_backup(CP_EMPTY)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('przerywam instalacj\u0119', result.stderr)
+        self.assertFalse((base / 'monitoring.pre-install-STAMP').exists())
+        self.assertFalse((base / '.monitoring.pre-install.tmp').exists())
+
+    def test_monitoring_copy_missing_a_nested_file_aborts_the_install(self):
+        # Kopia z katalogiem `datasources`, ale bez pliku w jego wnetrzu, wygląda
+        # kompletnie dla płytkiej kontroli - taka kopia nie może być buforem.
+        result, base, _ = self.run_monitoring_backup(CP_DROP_NESTED)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('przerywam instalacj\u0119', result.stderr)
+        self.assertFalse((base / 'monitoring.pre-install-STAMP').exists())
+
+    def test_complete_monitoring_copy_is_accepted(self):
+        result, base, _ = self.run_monitoring_backup(CP_LOG)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup = base / 'monitoring.pre-install-STAMP'
+        self.assertTrue((backup / 'provisioning' / 'datasources' / 'nested.yml').exists())
+        self.assertTrue((backup / 'prometheus.yml').exists())
+
+    def test_incomplete_monitoring_copy_aborts_before_the_file_swap(self):
+        abort = self.script.index('Kopia plik\u00f3w monitoringu jest niekompletna')
+        exit_index = self.script.index('exit 1', abort)
+        swap = self.script.index('install -m 0644 "$prometheus_new" "$monitoring/prometheus.yml"')
+        self.assertLess(exit_index, swap)
+
+    # --- T11: rekurencyjna kontrola kompletności kopii ----------------------
+    def run_copy_check(self, nested='nested\n'):
+        source = self.folder / 'source'
+        (source / 'datasources').mkdir(parents=True)
+        (source / 'ds.yml').write_text('live\n')
+        (source / 'datasources' / 'nested.yml').write_text('nested\n')
+        copy = self.folder / 'copy'
+        (copy / 'datasources').mkdir(parents=True)
+        (copy / 'ds.yml').write_text('live\n')
+        if nested is not None:
+            (copy / 'datasources' / 'nested.yml').write_text(nested)
+        body = (function(self.script, 'copy_directory_complete')
+                + '\ncopy_directory_complete "$source" "$copy"\n')
+        preamble = ('set -euo pipefail\n'
+                    f'source={source}\n'
+                    f'copy={copy}\n')
+        return self.run_bash(body, preamble)
+
+    def test_copy_without_a_nested_file_is_not_complete(self):
+        result = self.run_copy_check(nested=None)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_copy_with_a_changed_nested_file_is_not_complete(self):
+        # Sama lista plików nie wystarczy: tresc tez musi sie zgadzac.
+        result = self.run_copy_check(nested='other\n')
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_identical_copy_is_complete(self):
+        result = self.run_copy_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    # --- T13: nieudana kopia konfiguracji przerywa instalacje --------------
+    def run_config_backup(self, install_body):
+        base = self.folder / 'base'
+        base.mkdir(exist_ok=True)
+        (base / 'config.yml').write_text('stara konfiguracja\n')
+        self.fake('install', install_body)
+        self.fake('sync', SYNC)
+        body = region(self.script, 'config_backup_local=', '\ndns_baseline=')
+        preamble = ('set -euo pipefail\n'
+                    f'base={base}\n'
+                    'stamp=STAMP\n'
+                    'config_backup_ready=false\n')
+        return self.run_bash(body, preamble), base
+
+    def test_failed_config_backup_aborts_the_install(self):
+        # configure.py zmienia aktywną konfigurację bez własnego bufora: bez
+        # kompletnej kopii wycofanie byloby niemożliwe.
+        result, base = self.run_config_backup(INSTALL_PARTIAL)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('przerywam instalacj\u0119', result.stderr)
+        self.assertFalse((base / 'config.yml.backup-STAMP').exists())
+        self.assertFalse((base / '.config.yml.backup.tmp').exists())
+
+    def test_failed_config_backup_aborts_before_configure_py(self):
+        abort = self.script.index('Nie uda\u0142o si\u0119 w ca\u0142o\u015bci skopiowa\u0107 konfiguracji')
+        exit_index = self.script.index('exit 1', abort)
+        configure = self.script.index('backup=$(python3 "$repo/scripts/configure.py"')
+        self.assertLess(exit_index, configure)
+
+    # --- T12/T28: pliki monitoringu tylko dla usług nie zastąpionych ---------
+    def run_restore_monitoring(self, replaced='', with_prometheus=True):
+        monitoring = self.folder / 'monitoring'
+        (monitoring / 'grafana' / 'provisioning').mkdir(parents=True)
+        (monitoring / 'grafana' / 'provisioning' / 'live.yml').write_text('live\n')
+        (monitoring / 'grafana' / 'dashboards').mkdir(parents=True)
+        (monitoring / 'grafana' / 'dashboards' / 'z-repo.json').write_text('{}\n')
+        (monitoring / 'prometheus.yml').write_text('live prometheus\n')
+        backup = self.folder / 'backup'
+        (backup / 'provisioning').mkdir(parents=True)
+        (backup / 'provisioning' / 'old.yml').write_text('old\n')
+        if with_prometheus:
+            (backup / 'prometheus.yml').write_text('old prometheus\n')
+        body = monitoring_functions(self.script) + '\nrestore_monitoring\n'
+        preamble = ('set -euo pipefail\n'
+                    f'monitoring={monitoring}\n'
+                    f'monitoring_backup={backup}\n'
+                    'monitoring_backup_ready=true\n'
+                    f"replaced_services='{replaced}'\n")
+        return self.run_bash(body, preamble), monitoring
+
+    def test_files_of_a_replaced_service_are_not_restored(self):
+        # Usluga zastąpiona nowym kontenerem korzysta z nowych plików: stare pliki
+        # nie wracają, bo podmieniłby konfigurację nowego kontenera.
+        result, monitoring = self.run_restore_monitoring(replaced=' blocky-grafana')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        live = monitoring / 'grafana' / 'provisioning' / 'live.yml'
+        self.assertTrue(live.exists())
+        self.assertEqual(live.read_text(), 'live\n')
+        self.assertFalse((monitoring / 'grafana' / 'provisioning' / 'old.yml').exists())
+        dashboards = monitoring / 'grafana' / 'dashboards' / 'z-repo.json'
+        self.assertTrue(dashboards.exists())
+        self.assertEqual(dashboards.read_text(), '{}\n')
+
+    def test_prometheus_file_of_a_replaced_service_is_not_restored(self):
+        result, monitoring = self.run_restore_monitoring(replaced=' blocky-prometheus')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((monitoring / 'prometheus.yml').read_text(), 'live prometheus\n')
+        # Grafana nie została zastąpiona, więc jej pliki wracają do stanu sprzed.
+        self.assertEqual((monitoring / 'grafana' / 'provisioning' / 'old.yml').read_text(),
+                         'old\n')
+        self.assertFalse((monitoring / 'grafana' / 'provisioning' / 'live.yml').exists())
+
+    def test_prometheus_file_created_by_the_installer_is_removed(self):
+        # Pliku nie bylo w kopii, czyli nie bylo go przed instalacja: wycofanie
+        # musi go usunac (tak jak katalogi Grafany).
+        result, monitoring = self.run_restore_monitoring(with_prometheus=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((monitoring / 'prometheus.yml').exists())
+
+    # --- T27: jeden restart usługi monitoringu na wycofanie ----------------
+    def run_abort(self, pending='', replaced='', **fakes):
+        self.fake('docker', DOCKER_FAKE)
+        base = self.folder / 'base'
+        base.mkdir(exist_ok=True)
+        monitoring = self.folder / 'monitoring'
+        monitoring.mkdir(exist_ok=True)
+        (monitoring / 'prometheus.yml').write_text('live prometheus\n')
+        backup = self.folder / 'backup'
+        backup.mkdir(exist_ok=True)
+        (backup / 'prometheus.yml').write_text('old prometheus\n')
+        (self.folder / 'blocky-prometheus-before-STAMP.exists').write_text('')
+        fragment = '\n'.join([function(self.script, 'on_abort'),
+                               function(self.script, 'something_touched'),
+                               function(self.script, 'abort_run'),
+                               function(self.script, 'restart_policy_of'),
+                               function(self.script, 'policy_for'),
+                               function(self.script, 'recover'),
+                               function(self.script, 'restore_config'),
+                               monitoring_functions(self.script)])
+        preamble = ('set -euo pipefail\n'
+                    'stamp=STAMP\n'
+                    f"pending_recovery='{pending}'\n"
+                    "backup=''\n"
+                    "config_backup_local=''\n"
+                    'config_backup_ready=false\n'
+                    'monitoring_backup_ready=true\n'
+                    f"monitoring_backup='{backup}'\n"
+                    f"replaced_services='{replaced}'\n"
+                    "archival_stopped=''\n"
+                    'config_committed=false\n'
+                    'blocky_touched=false\n'
+                    'abort_handled=false\n'
+                    'completed=false\n'
+                    f'base={base}\n'
+                    f'monitoring={monitoring}\n')
+        return self.run_bash(fragment + '\non_abort 2\n', preamble, **fakes)
+
+    def test_monitor_started_by_recover_is_not_restarted_again(self):
+        # `recover` podnosi kontener juz z przywróconymi plikami monitoringu -
+        # drugi raz go nie restartujemy.
+        result = self.run_abort(pending=' blocky-prometheus', fake_running='true')
+        self.assertEqual(result.returncode, 130, result.stderr)
+        calls = self.calls()
+        self.assertIn('docker start blocky-prometheus', calls)
+        self.assertNotIn('docker restart blocky-prometheus', calls)
+
+    def test_monitor_running_before_the_restore_is_restarted_once(self):
+        # Kontener działał juz przed przywroceniem plików: musi je wczytać przy
+        # starcie, więc restart jest konieczny - i tylko jeden.
+        result = self.run_abort(pending='', fake_running='true')
+        self.assertEqual(result.returncode, 130, result.stderr)
+        restarts = [call for call in self.calls()
+                    if call.startswith('docker restart blocky-prometheus')]
+        self.assertEqual(restarts, ['docker restart blocky-prometheus'])
