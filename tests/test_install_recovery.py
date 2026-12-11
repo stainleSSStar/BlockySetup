@@ -797,9 +797,10 @@ class InstallRound2Tests(unittest.TestCase):
         self.assertIn('Zainstalowano jednostki systemd', result.stdout)
 
     def test_full_install_checks_the_ownership_before_installing_the_units(self):
-        start = self.script.index('if $with_watchdog || $with_update_timer; then')
-        guard = self.script.index('require_root_owned_paths || exit 1', start)
-        units = self.script.index('install_units', start)
+        # Kontrola własności jest teraz przed pierwszą zmianą, więc jest też
+        # przed instalacją jednostek systemd.
+        guard = self.script.index('require_root_owned_paths || exit 1')
+        units = self.script.index('install_units', guard)
         self.assertLess(guard, units)
 
     # --- 5. odzysk kontenera, który nie wstał ------------------------------
@@ -1286,61 +1287,78 @@ class InstallFixTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(stopped.read_text().strip(), 'blocky-db-before-20260101T000000Z')
 
-    # --- 1.5: --require-root tylko bez wolumenu bazy ------------------------
+    # --- 1.5: stan bazy (--db-state) zamiast --require-root ------------------
     def credentials_source(self):
         # Bez samego wywołania configure.py — interesują nas tylko argumenty.
         start = self.script.index('db_volume_exists=false')
         credentials = self.script.index('credentials_args=(credentials', start)
-        end = self.script.index('\nfi\n', credentials) + len('\nfi\n')
+        end = self.script.index('credentials_args+=(--db-state "$db_state")\n', credentials)
+        end += len('credentials_args+=(--db-state "$db_state")\n')
         return self.script[start:end]
 
     def run_credentials(self, volume=True, mountpoint='', container=False, recover_data='false'):
         self.fake('docker', DOCKER_FAKE)
         if container:
             (self.folder / 'blocky-db.exists').write_text('')
-        body = self.credentials_source() + 'printf "%s\\n" "${credentials_args[@]}"\n'
+        body = self.credentials_source() + 'printf "%s\\n" "${credentials_args[*]}"\n'
         return self.run_bash(body, 'set -euo pipefail\nmonitoring=/tmp\n'
                                    f'recover_data={recover_data}\n',
                              fake_volume='' if volume else 'missing',
                              fake_mountpoint=mountpoint)
 
-    def test_require_root_is_requested_without_a_database_volume(self):
+    def test_fresh_volume_requires_the_root_option(self):
+        # Wolumenu nie ma: baza inicjalizuje się od zera i potrzebuje hasła root.
         result = self.run_credentials(volume=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('--require-root', result.stdout)
+        self.assertIn('--db-state fresh', result.stdout)
 
-    def test_require_root_is_not_requested_for_an_initialised_volume(self):
-        # Wolumen z katalogiem mysql jest już zainicjalizowany: baza startuje
-        # na istniejących danych, więc hasło root nie jest potrzebne.
-        mountpoint = self.folder / 'volume'
-        (mountpoint / 'mysql').mkdir(parents=True)
-        result = self.run_credentials(volume=True, mountpoint=str(mountpoint))
+    def test_fresh_volume_with_an_existing_container_requires_the_root_option(self):
+        # Kontener istnieje, ale wolumen jest pusty: o stanie bazy mówi
+        # katalog danych, a nie obecność kontenera.
+        result = self.run_credentials(volume=False, container=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn('--require-root', result.stdout)
+        self.assertIn('--db-state fresh', result.stdout)
 
-    def test_require_root_is_requested_for_an_empty_volume(self):
+    def test_empty_volume_requires_the_root_option(self):
         # Pusty wolumen dopiero się inicjalizuje — bez hasła root MariaDB
         # nie wstanie wcale.
         mountpoint = self.folder / 'volume'
         mountpoint.mkdir()
         result = self.run_credentials(volume=True, mountpoint=str(mountpoint))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('--require-root', result.stdout)
+        self.assertIn('--db-state fresh', result.stdout)
 
-    def test_require_root_is_requested_when_the_volume_cannot_be_read(self):
+    def test_initialised_volume_does_not_require_the_root_option(self):
+        # Wolumen z katalogiem mysql jest już zainicjalizowany: baza startuje
+        # na istniejących danych, więc hasło root nie jest potrzebne.
+        mountpoint = self.folder / 'volume'
+        (mountpoint / 'mysql').mkdir(parents=True)
+        result = self.run_credentials(volume=True, mountpoint=str(mountpoint))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--db-state initialised', result.stdout)
+
+    def test_unreadable_mountpoint_requires_the_root_option(self):
         # Nie znamy punktu montowania: wolumenu nie ruszamy na ślepo.
         result = self.run_credentials(volume=True, mountpoint='')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('--require-root', result.stdout)
+        self.assertIn('--db-state unknown', result.stdout)
 
-    def test_require_root_is_not_requested_for_a_recovered_initialised_volume(self):
-        # Odzysk gotowej bazy (--recover-data) nie inicjalizuje niczego nowego.
+    def test_unreadable_mountpoint_with_recover_data_does_not_require_the_root_option(self):
+        # Operator potwierdza dane flagą --recover-data: stan jest znany.
+        result = self.run_credentials(volume=True, mountpoint='', recover_data='true')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--db-state initialised', result.stdout)
+
+    def test_the_root_option_is_never_requested_automatically(self):
+        # --require-root to jawne żądanie operatora; stan bazy zastępuje
+        # automatyczne dodawanie tej flagi.
         mountpoint = self.folder / 'volume'
         (mountpoint / 'mysql').mkdir(parents=True)
-        result = self.run_credentials(volume=True, mountpoint=str(mountpoint),
-                                      recover_data='true')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn('--require-root', result.stdout)
+        for kwargs in ({'volume': False},
+                       {'volume': True, 'mountpoint': str(mountpoint)},
+                       {'volume': True, 'mountpoint': ''}):
+            result = self.run_credentials(**kwargs)
+            self.assertNotIn('--require-root', result.stdout)
 
     def test_database_state_is_recognised_before_configure_credentials(self):
         self.assertLess(self.script.index('db_volume_exists=false'),
@@ -2202,3 +2220,284 @@ class InstallRound3Tests(unittest.TestCase):
         restarts = [call for call in self.calls()
                     if call.startswith('docker restart blocky-prometheus')]
         self.assertEqual(restarts, ['docker restart blocky-prometheus'])
+
+
+# --- ciag dalszy rundy 3: port 3307, archiwum, dziennik, wlasnosc ----------
+
+
+# Docker, ktory odróżnia `docker container inspect` od `docker inspect`.
+DOCKER_CONTAINER = """#!/bin/sh
+echo "docker $*" >> "$LOG"
+case "$1" in
+  container)
+    [ "$2" = inspect ] || exit 1
+    [ -f "$FIXTURES/$3.exists" ] && exit 0 || exit 1 ;;
+  inspect)
+    last=""
+    for arg in "$@"; do last=$arg; done
+    case "$*" in
+      *'{{.State.Running}}'*) echo "${FAKE_RUNNING-false}" ;;
+    esac
+    exit 0 ;;
+esac
+exit 0
+"""
+
+
+# python3, ktory dopisuje nazwe zatrzymanego kontenera do dziennika
+# (prawdziwy skrypt otwiera plik w trybie "a").
+PYTHON_APPEND_STOP = """#!/bin/sh
+for last; do :; done
+printf '%s ' 'blocky-db-before-20260101T000000Z ' >> "$last"
+exit 1
+"""
+
+
+class InstallRound3FollowupTests(unittest.TestCase):
+    """Runda 3 (ciąg dalszy): port 3307, świeży Blocky, dziennik odzysku, własność."""
+
+    def setUp(self):
+        self.script = (ROOT / 'install.sh').read_text()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+
+    def fake(self, name, body):
+        path = self.folder / name
+        path.write_text(body)
+        path.chmod(0o755)
+
+    def calls(self):
+        log = self.folder / 'calls.log'
+        return log.read_text().splitlines() if log.exists() else []
+
+    def env(self, **fakes):
+        env = dict(os.environ,
+                   PATH=f'{self.folder}:{Path(sys.executable).parent}:{os.environ["PATH"]}',
+                   LOG=str(self.folder / 'calls.log'), FIXTURES=str(self.folder))
+        env.update({key.upper(): value for key, value in fakes.items()})
+        return env
+
+    def run_bash(self, body, preamble='set -euo pipefail\n', **fakes):
+        return subprocess.run(['bash', '-c', preamble + body],
+                              env=self.env(**fakes), capture_output=True, text=True)
+
+    # --- T14: port 3307 i polityka restartu archiwum -----------------------
+    def test_the_database_port_is_checked_after_the_recovery(self):
+        # Archiwalny kontener trzyma 3307 do czasu odzysku: wcześniejsza kontrola
+        # odrzucałaby samą siebie komunikatem o zajętym porcie.
+        recovery = self.script.index('Odtwarzam kontener blocky-db')
+        ports = self.script.index('for item in blocky-db:3307')
+        self.assertLess(recovery, ports)
+
+    def abort_fragment(self):
+        return '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
+                           function(self.script, 'something_touched'),
+                           function(self.script, 'abort_run'), function(self.script, 'recover'),
+                           function(self.script, 'restore_config'),
+                           function(self.script, 'restart_policy_of'),
+                           function(self.script, 'policy_for'),
+                           monitoring_functions(self.script)])
+
+    def abort_preamble(self, base, journal=''):
+        return ('set -euo pipefail\n'
+                'stamp=STAMP\n'
+                'pending_recovery=""\n'
+                'backup=""\n'
+                'config_backup_local=""\n'
+                'config_backup_ready=false\n'
+                'monitoring_backup_ready=false\n'
+                "archival_stopped=''\n"
+                'config_committed=false\n'
+                'blocky_touched=false\n'
+                'abort_handled=false\n'
+                'completed=false\n'
+                f'base={base}\n'
+                'monitoring=/nonexistent\n'
+                f'db_stopped_file={journal}\n')
+
+    def test_the_archival_container_gets_its_restart_policy_back(self):
+        # Archiwalna baza wraca z polityką restartu: z --restart=no nie wstałaby
+        # sama po restarcie hosta.
+        self.fake('docker', DOCKER_FAKE)
+        base = self.folder / 'base'
+        base.mkdir()
+        preamble = self.abort_preamble(base)
+        preamble = preamble.replace("archival_stopped=''\n",
+                                    "archival_stopped='blocky-db-before-20260101T000000Z'\n")
+        result = self.run_bash(self.abort_fragment() + "\ntrap 'on_exit' EXIT\nexit 1\n",
+                               preamble)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('docker start blocky-db-before-20260101T000000Z', self.calls())
+        self.assertIn('docker update --restart=unless-stopped blocky-db-before-20260101T000000Z',
+                      self.calls())
+
+    # --- T15: świeży kontener blocky nie zostaje po nieudanej instalacji ---
+    def run_blocky_step(self, exists=False, was_running='false'):
+        self.fake('docker', DOCKER_BLOCKY)
+        self.fake('sleep', SLEEP)
+        if exists:
+            (self.folder / 'blocky.exists').write_text('')
+        base = self.folder / 'base'
+        base.mkdir(exist_ok=True)
+        (base / 'config.yml').write_text('nowa konfiguracja\n')
+        stub_repo = self.folder / 'stub-repo'
+        (stub_repo / 'scripts').mkdir(parents=True, exist_ok=True)
+        start = self.script.index('if docker inspect blocky >/dev/null 2>&1; then',
+                                  self.script.index('validate --config /app/config.yml'))
+        end = self.script.index('\nretire blocky-prometheus', start)
+        fragment = self.script[start:end]
+        preamble = ('set -euo pipefail\n'
+                    'stamp=STAMP\n'
+                    f'repo={stub_repo}\n'
+                    "dns_baseline=''\n"
+                    'allow_no_dns=false\n'
+                    f'blocky_was_running={was_running}\n'
+                    "backup=''\n"
+                    "pending_recovery=''\n"
+                    "retired_present=''\n"
+                    "retired_policy=''\n"
+                    'blocky_touched=false\n'
+                    'config_committed=false\n'
+                    'abort_handled=false\n'
+                    'completed=false\n'
+                    f'base={base}\n'
+                    'monitoring=/nonexistent\n'
+                    'log_opts=()\n'
+                    'blocky_image=ghcr.io/0xerr0r/blocky:v0.38.0\n')
+        body = (self.abort_fragment() + "\ntrap 'on_exit' EXIT\n" + fragment)
+        return self.run_bash(body, preamble, fake_healthcheck='fail', fake_schema='ok')
+
+    def test_a_failed_fresh_install_removes_the_new_blocky_container(self):
+        # Świeży kontener z --restart unless-stopped podniósłby się po restarcie
+        # hosta i serwował szablon konfiguracji bez DSN.
+        result = self.run_blocky_step()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('rm -f blocky', self.calls())
+
+    def test_an_existing_blocky_container_is_not_removed_by_the_rollback(self):
+        # Kontener, który istniał przed instalacją, zostaje: to jedyna kopia
+        # działającej usługi.
+        result = self.run_blocky_step(exists=True, was_running='true')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn('rm -f blocky', self.calls())
+
+    # --- T24: dziennik odzysku --------------------------------------------
+    def test_abort_reads_the_recovery_journal(self):
+        # Sygnał w trakcie Pythona: lista zatrzymanych kontenerów jest jeszcze
+        # pusta, ale dziennik odzysku już istnieje — wycofanie musi go przeczytać.
+        self.fake('docker', DOCKER_FAKE)
+        base = self.folder / 'base'
+        base.mkdir()
+        journal = base / '.db-recovery-stopped.tmp'
+        journal.write_text('blocky-db-before-20260101T000000Z ')
+        result = self.run_bash(self.abort_fragment() + "\ntrap 'on_exit' EXIT\nexit 1\n",
+                               self.abort_preamble(base, journal))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('docker start blocky-db-before-20260101T000000Z', self.calls())
+        self.assertFalse(journal.exists())
+
+    def test_the_journal_alone_counts_as_a_change(self):
+        # Sam dziennik odzysku oznacza zmianę: bez niego wycofanie nie wiedziałoby,
+        # które kontenery podnieść.
+        base = self.folder / 'base'
+        base.mkdir()
+        journal = base / '.db-recovery-stopped.tmp'
+        journal.write_text('blocky-db-before-20260101T000000Z ')
+        body = (function(self.script, 'something_touched')
+                + '\nif something_touched; then echo "zmiana"; else echo "bez zmian"; fi\n')
+        result = self.run_bash(body, self.abort_preamble(base, journal))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('zmiana', result.stdout)
+
+    def test_an_old_journal_is_read_before_it_is_removed(self):
+        # Dziennik po poprzednim przebiegu zawiera nazwy zatrzymanych kontenerów:
+        # usuwanie go bez czytania gubiłoby informację o ich zatrzymaniu.
+        self.fake('python3', PYTHON_APPEND_STOP)
+        base = self.folder / 'base'
+        base.mkdir()
+        journal = base / '.db-recovery-stopped.tmp'
+        journal.write_text('blocky-db-before-20251231T000000Z ')
+        body = region(self.script, 'db_recovery_flag=no-recover-data', '$db_recovery)."\nfi\n')
+        preamble = ('set -euo pipefail\n'
+                    'recover_data=true\n'
+                    f'base={base}\n'
+                    f'monitoring={self.folder / "monitoring"}\n'
+                    f'repo={self.folder / "repo"}\n'
+                    "archival_stopped=''\n"
+                    "trap 'printf \"ARCHIVAL=[%s]\\n\" \"$archival_stopped\"' EXIT\n")
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('blocky-db-before-20251231T000000Z', result.stdout)
+
+    # --- T26: kontrola własności przed pierwszą zmianą --------------------
+    def test_the_ownership_is_checked_before_the_first_change(self):
+        guard = self.script.index('require_root_owned_paths || exit 1')
+        for change in ('exec 9>/run/blockysetup-update.lock',
+                       'bash "$repo/scripts/time-sync.sh" --ensure-deps',
+                       'install -m 0644 "$prometheus_new" "$monitoring/prometheus.yml"',
+                       '\nretire blocky-db\n'):
+            self.assertLess(guard, self.script.index(change))
+
+    # --- T29: porty 53/4000 tylko przy starcie Blocky ----------------------
+    def run_blocky_ports(self, exists=False, mode='all'):
+        self.fake('docker', DOCKER_CONTAINER)
+        self.fake('ss', SS)
+        if exists:
+            (self.folder / 'blocky.exists').write_text('')
+        body = region(self.script, 'blocky_exists=false', 'db_volume_exists=false')
+        preamble = ('set -euo pipefail\n'
+                    f'mode={mode}\n')
+        return self.run_bash(body, preamble, fake_ss_port='53', fake_running='false')
+
+    def test_the_blocky_ports_are_checked_for_a_fresh_install(self):
+        # Świeża instalacja uruchamia Blocky: obca usługa na 53 blokuje start.
+        result = self.run_blocky_ports()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Port 53 lub 4000 zajęty', result.stdout)
+
+    def test_the_blocky_ports_are_not_checked_when_blocky_stays_stopped(self):
+        # Kontener, który był zatrzymany, zostaje zatrzymany — portu nie zajmie,
+        # więc obca usługa na 53 nie jest przeszkodą.
+        result = self.run_blocky_ports(exists=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('Port 53 lub 4000 zajęty', result.stdout)
+
+    def test_the_blocky_ports_are_not_checked_in_the_monitoring_mode(self):
+        result = self.run_blocky_ports(mode='monitoring')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('Port 53 lub 4000 zajęty', result.stdout)
+
+    # --- T30: właściciel katalogu instalacji i config.yml -------------------
+    def run_owner_check(self):
+        self.fake('stat', STAT_BY_NAME)
+        base = self.folder / 'base'
+        base.mkdir()
+        (base / 'config.yml').write_text('konfiguracja\n')
+        repo = self.folder / 'repo'
+        repo.mkdir()
+        (repo / 'config.yml').write_text('szablon\n')
+        body = (function(self.script, 'require_root_owner')
+                + region(self.script, 'chmod 0700 "$base"',
+                         'require_root_owner "$base/config.yml" || exit 1\n'))
+        preamble = ('set -euo pipefail\n'
+                    f'base={base}\n'
+                    f'repo={repo}\n'
+                    'mode=all\n')
+        return self.run_bash(body, preamble)
+
+    def test_the_installation_directory_must_belong_to_root(self):
+        (self.folder / 'base.owner').write_text('operator\n')
+        result = self.run_owner_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('musi należeć do roota', result.stderr)
+
+    def test_the_configuration_file_must_belong_to_root(self):
+        (self.folder / 'config.yml.owner').write_text('operator\n')
+        result = self.run_owner_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('musi należeć do roota', result.stderr)
+
+    def test_a_root_owned_installation_directory_is_accepted(self):
+        result = self.run_owner_check()
+        self.assertEqual(result.returncode, 0, result.stderr)

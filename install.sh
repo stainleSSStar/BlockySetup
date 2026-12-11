@@ -65,6 +65,21 @@ require_root_owned() {
     return 0
 }
 
+# Właściciel katalogu instalacji i pliku konfiguracji: hasło bazy trafia do
+# plików w /opt/blocky, a inny właściciel podmieniłby je przed startem
+# kontenera. Tryb obu ścieżek normalizujemy zaraz obok, więc tu wystarczy
+# sam właściciel — bez kontroli bitów zapisu.
+require_root_owner() {
+    local path=$1 owner
+    [[ -e $path ]] || return 0
+    owner=$(stat -c '%U' -- "$path") || return 1
+    if [[ $owner != root ]]; then
+        echo "$path należy do $owner, a musi należeć do roota (plik z hasłem bazy)." >&2
+        return 1
+    fi
+    return 0
+}
+
 # Timer odpala update.sh przez `exec`, więc plik musi być wykonywalny: plik
 # należący do roota, ale bez bitu +x, przechodziłby kontrolę własności, a timer
 # by odrzucił samo uruchomienie.
@@ -102,10 +117,15 @@ require_root_owned_paths() {
     return 0
 }
 
+# Własność repozytorium sprawdzamy PRZED pierwszą zmianą: instalator uruchamia
+# skrypty z repozytorium jako root, a timer dodatkowo odpala $repo/update.sh.
+# Kontrola po podmianie plików i kontenerów jest za późna — wycofanie musiałoby
+# cofać zmiany, których nie powinno być.
+require_root_owned_paths || exit 1
+
 if $units_only; then
     # Tylko jednostki systemd: bez odtwarzania kontenerów, bez zmian w konfiguracji i bez
     # kontroli zegara — włączenie watchdoga na działającym serwerze nie może przerywać DNS.
-    require_root_owned_paths || exit 1
     install_units
     $with_watchdog && systemctl enable --now blockysetup-watchdog.timer
     $with_update_timer && systemctl enable --now blockysetup-update-check.timer
@@ -206,6 +226,13 @@ abort_run() {
 # Zatrzymywane archiwalne kontenery bazy wracają do pracy, o ile następca
     # (blocky-db) nie przejął już bazy — dwie MariaDB na jednym datadirze się
     # wykluczają, ale sam kontener musi działać.
+    # Dziennik odzysku czytamy teraz: sygnał mógł dobiec w trakcie Pythona,
+    # gdy lista w skrypcie była jeszcze pusta, a zatrzymane kontenery muszą
+    # wrócić do pracy.
+    if [[ -n ${db_stopped_file-} && -f $db_stopped_file ]]; then
+        archival_stopped="${archival_stopped-} $(cat "$db_stopped_file" 2>/dev/null)"
+        rm -f "$db_stopped_file" || true
+    fi
     for name in ${archival_stopped-}; do
         if docker inspect blocky-db >/dev/null 2>&1 &&
             [[ $(docker inspect --format '{{.State.Running}}' blocky-db 2>/dev/null) == true ]]; then
@@ -217,8 +244,15 @@ abort_run() {
         if [[ $(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
             continue
         fi
-        docker start "$name" >/dev/null 2>&1 ||
+        if docker start "$name" >/dev/null 2>&1; then
+            # Archiwalny kontener wraca z polityką restartu, jaką miał przed
+            # wycofaniem (blokada `retire` ustawia mu --restart=no): bez tego
+            # baza zostałaby zatrzymana do następnego restartu hosta.
+            docker update --restart=unless-stopped "$name" >/dev/null 2>&1 ||
+                echo "Nie udało się przywrócić polityki restartu archiwalnego kontenera bazy $name." >&2
+        else
             echo "Nie udało się podnieść archiwalnego kontenera bazy $name." >&2
+        fi
     done
     # Monitoring czyta pliki przy starcie: kontener podniesiony przez `recover`
     # wstał już z przywróconymi plikami, więc restartuje się tylko ten, który
@@ -267,6 +301,9 @@ something_touched() {
     # Zatrzymany archiwalny kontener bazy to też zmiana: bez tego wpisu wycofanie
     # nie podniosłoby go z powrotem.
     if [[ -n ${archival_stopped-} ]]; then return 0; fi
+    # Dziennik odzysku to też zmiana: sam plik oznacza, że ktoś zatrzymał
+    # archiwalne kontenery, a wycofanie musi je podnieść.
+    if [[ -n ${db_stopped_file-} && -f $db_stopped_file ]]; then return 0; fi
     if ${blocky_touched:-false}; then return 0; fi
     return 1
 }
@@ -415,6 +452,10 @@ fi
 bash "$repo/scripts/time-sync.sh" --ensure-deps
 base=/opt/blocky
 monitoring=$base/monitoring
+# Dziennik odzysku bazy: nazwy archiwalnych kontenerów zatrzymanych przez
+# odzysk. Ścieżka musi być znana od początku, bo wycofanie czyta dziennik
+# także wtedy, gdy przerywamy Pythona w trakcie odzysku.
+db_stopped_file="$base/.db-recovery-stopped.tmp"
 blocky_version=v0.38.0
 blocky_image=ghcr.io/0xerr0r/blocky:$blocky_version
 db_image=mariadb:11.4.14
@@ -455,6 +496,9 @@ mkdir -p "$monitoring"
 # innych lokalnych użytkowników. Kontenery czytają zamontowane pliki po inode — tryb
 # katalogu nadrzędnego ich nie dotyczy.
 chmod 0700 "$base"
+# Właściciel katalogu i konfiguracji musi być root: hasło bazy trafia do plików
+# w /opt/blocky, a inny właściciel podmieniłby je przed startem kontenera.
+require_root_owner "$base" || exit 1
 if [[ ! -f $base/config.yml ]]; then
     [[ $mode == all ]] || { echo 'Brak /opt/blocky/config.yml'; exit 1; }
     install -m 0644 "$repo/config.yml" "$base/config.yml"
@@ -462,6 +506,7 @@ fi
 # Tryb normalizujemy także dla istniejącego pliku: obraz Blocky działa jako UID 100,
 # a config 0600 (naturalne „utwardzenie”) wywala walidację i start.
 chmod 0644 "$base/config.yml"
+require_root_owner "$base/config.yml" || exit 1
 
 # Wersja obrazu, który faktycznie będzie używał konfiguracji: pprof wymaga Blocky >= v0.36.
 running_version=$blocky_version
@@ -487,16 +532,16 @@ if docker container inspect blocky >/dev/null 2>&1; then
 else
     [[ $mode == all ]] || { echo 'Brak kontenera blocky'; exit 1; }
 fi
-# Porty Blocky sprawdzamy także wtedy, gdy kontener istnieje, ale jest
-# zatrzymany: podmiana podniesie go dopiero po instalacji, a konflikt
-# wychodziłby dopiero w połowie przebiegu.
+# Porty Blocky sprawdzamy tylko wtedy, gdy Blocky zostanie uruchomiony.
+# Kontener, który istnieje, ale był zatrzymany, zostaje zatrzymany (patrz
+# niżej), więc portu nie zajmie, a obca usługa na 53 nie jest przeszkodą.
+blocky_exists=false
 blocky_running=false
 if docker container inspect blocky >/dev/null 2>&1; then
+    blocky_exists=true
     [[ $(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null) == true ]] && blocky_running=true
 fi
-# W trybie --monitoring-only zatrzymany Blocky zostaje zatrzymany, więc portu
-# nie zajmie i nie blokujemy instalacji monitoringu.
-if ! $blocky_running && { [[ $mode == all ]] || $blocky_was_running; }; then
+if ! $blocky_running && ! $blocky_exists && [[ $mode == all ]]; then
     # Bez potoku: `ss | grep -q` potrafi zakończyć się kodem 141 (SIGPIPE) przy pipefail.
     if [[ -n $(ss -H -lntup '( sport = :53 or sport = :4000 )') ]]; then
         echo 'Port 53 lub 4000 zajęty. Rozwiąż konflikt przed instalacją.'; exit 1
@@ -539,31 +584,20 @@ if docker inspect blocky-grafana >/dev/null 2>&1; then
 fi
 
 credentials_args=(credentials --directory "$monitoring")
-# Hasło root potrzebne jest wtedy, gdy baza będzie się inicjalizowała: wolumenu
-# nie ma albo jest pusty. Odzysk gotowej bazy (--recover-data) hasła root nie
-# potrzebuje, a wolumen zainicjalizowany ma już własne dane.
-if ! $db_container_exists; then
-    if ! $db_volume_exists || $db_volume_empty; then
-        credentials_args+=(--require-root)
-    elif $db_mountpoint_unknown && ! $recover_data; then
-        # Nie umiemy odczytać punktu montowania: wolumenu nie ruszamy na własną odpowiedzialność.
-        credentials_args+=(--require-root)
-    fi
+# Stan katalogu danych decyduje, czy MariaDB inicjalizuje się od zera (wtedy
+# potrzebne jest hasło root), czy ma już własne dane, czy nie wiemy tego.
+# Istnienie kontenera nie mówi nic o stanie bazy: wolumen może być pusty,
+# a kontener istnieć.
+db_state=initialised
+if ! $db_volume_exists || $db_volume_empty; then
+    db_state=fresh
+elif $db_mountpoint_unknown && ! $recover_data; then
+    # Nie umiemy odczytać punktu montowania: wolumenu nie ruszamy na własną odpowiedzialność.
+    db_state=unknown
 fi
+credentials_args+=(--db-state "$db_state")
 python3 "$repo/scripts/configure.py" "${credentials_args[@]}"
 python3 "$repo/scripts/check-containers.py" "$monitoring"
-for item in blocky-db:3307 blocky-prometheus:9090 blocky-grafana:3001; do
-    name=${item%:*}; port=${item#*:}
-    # Kontener, który istnieje, ale nie działa, portu nie trzyma — mimo togo
-    # sprawdzamy go: podmiana podniesie kontener dopiero po instalacji.
-    if docker inspect "$name" >/dev/null 2>&1 &&
-        [[ $(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
-        continue
-    fi
-    if [[ -n $(ss -H -lntup "( sport = :$port )") ]]; then
-        echo "Port $port zajęty przez inną usługę. Rozwiąż konflikt przed instalacją."; exit 1
-    fi
-done
 
 # Przerwany w połowie poprzedni przebieg zostawia wolumen bez kontenera blocky-db.
 # Odtwarzamy kontener na tym wolumenie tylko wtedy, gdy najnowszy zachowany kontener
@@ -574,7 +608,9 @@ if $db_volume_exists && ! $db_container_exists && ! $db_volume_empty; then
     db_recovery_flag=no-recover-data
     if $recover_data; then db_recovery_flag=recover-data; fi
     db_stopped_file="$base/.db-recovery-stopped.tmp"
-    rm -f "$db_stopped_file"
+    # Starego dziennika nie usuwamy: Python dopisuje do niego nazwy
+    # zatrzymanych kontenerów, a wycofanie czyta cały plik — nazwy z
+    # poprzedniego przebiegu też muszą wrócić do pracy.
     if ! db_recovery=$(python3 - "$monitoring/mariadb.env" "$repo/scripts/retention.py" \
         "$db_recovery_flag" "$db_stopped_file" <<'PY'
 import importlib.util, json, re, subprocess, sys
@@ -667,6 +703,22 @@ PY
     fi
     echo "Odtwarzam kontener blocky-db na istniejącym wolumenie (hasło potwierdzone w $db_recovery)."
 fi
+
+# Porty kontenerów sprawdzamy PO odzysku bazy: archiwalny kontener trzyma 3307
+# (mapowanie 127.0.0.1:3307:3306), a instalator zatrzymuje go dopiero w odzysku.
+# Wcześniejsza kontrola odrzucałaby samą siebie komunikatem o zajętym porcie.
+for item in blocky-db:3307 blocky-prometheus:9090 blocky-grafana:3001; do
+    name=${item%:*}; port=${item#*:}
+    # Kontener, który istnieje, ale nie działa, portu nie trzyma — mimo togo
+    # sprawdzamy go: podmiana podniesie kontener dopiero po instalacji.
+    if docker inspect "$name" >/dev/null 2>&1 &&
+        [[ $(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
+        continue
+    fi
+    if [[ -n $(ss -H -lntup "( sport = :$port )") ]]; then
+        echo "Port $port zajęty przez inną usługę. Rozwiąż konflikt przed instalacją."; exit 1
+    fi
+done
 
 # Retain existing monitoring images; fetch images for new services before replacement.
 if docker inspect blocky-db >/dev/null 2>&1; then
@@ -976,6 +1028,10 @@ else
         --cap-drop ALL --cap-add NET_BIND_SERVICE --pids-limit 512 "${log_opts[@]}" -e TZ=Europe/Warsaw \
         --mount type=bind,src="$base/config.yml",dst=/app/config.yml,readonly \
         --mount type=volume,src=blocky_cache,dst=/app/cache "$blocky_image" || { docker rm -f blocky >/dev/null 2>&1 || true; exit 1; }
+    # Świeży kontener nie zostaje po nieudanej instalacji: wycofanie usuwa
+    # niedokończonego następcę (`recover`), bo z --restart unless-stopped
+    # podniósłby się po restarcie hosta i serwował szablon konfiguracji bez DSN.
+    pending_recovery="${pending_recovery-} blocky"
     blocky_touched=true
     blocky_was_running=true
 fi
@@ -1106,7 +1162,6 @@ if ! $prometheus_ready || ! $grafana_ready; then
 fi
 
 if $with_watchdog || $with_update_timer; then
-    require_root_owned_paths || exit 1
     install_units
     $with_watchdog && systemctl enable --now blockysetup-watchdog.timer
     $with_update_timer && systemctl enable --now blockysetup-update-check.timer
