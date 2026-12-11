@@ -65,6 +65,8 @@ case "$1" in
           exit 0 ;;
         *'.State.Running'*)
           # Stan kontenera trzymamy w pliku: docker stop musi naprawdę zatrzymać Blocky.
+          # `FAKE_STATE_INSPECT=fail` udaje, że inspect zawiódł mimo istniejącego kontenera.
+          [ "$FAKE_STATE_INSPECT" = fail ] && exit 1
           if [ -f "$FAKE_STATE" ]; then cat "$FAKE_STATE"; else printf '%s\n' "${FAKE_BLOCKY_RUNNING-true}"; fi
           exit 0 ;;
       esac
@@ -81,6 +83,13 @@ case "$1" in
       show) printf '%s\n' "${FAKE_CONTEXT-default}" ;;
       inspect) printf '%s\n' "${FAKE_ENDPOINT-unix:///var/run/docker.sock}" ;;
     esac
+    exit 0 ;;
+  container)
+    # `docker container ls -a --filter name=... --format {{.Names}}`: lista kontenerów.
+    # `empty` udaje brak kontenera, `fail` — awarię demona.
+    [ "$FAKE_CONTAINER_LS" = fail ] && exit 1
+    [ "$FAKE_CONTAINER_LS" = empty ] && exit 0
+    printf '%s\n' blocky
     exit 0 ;;
   run)
     case "$*" in
@@ -139,7 +148,6 @@ case "$1" in
     case "$*" in
       *'test -n'*) [ "$FAKE_ROOT_PASSWORD" = yes ] && exit 0 || exit 1 ;;
       *healthcheck*) [ "$FAKE_HEALTHCHECK" = ok ] && exit 0 || exit 1 ;;
-      *'SELECT 1'*) [ "$FAKE_CREDENTIALS" = ok ] && exit 0 || exit 1 ;;
       *mariadb-dump*)
         case "$FAKE_SAFETY_DUMP" in
           ok)
@@ -167,6 +175,15 @@ case "$1" in
             printf '%s\n' "${FAKE_LIVE_LOG_ENTRIES:-0}"
             exit 0 ;;
         esac ;;
+      *'read -r MYSQL_PWD'*'SELECT 1'*)
+        # Hasło z pliku env (podane na standardowym wejściu): kontrola konta przed
+        # importem, gdy hasło z kontenera już nie pasuje. Kontrola hasła w configu
+        # (--user=blocky) zostaje przy haśle z kontenera.
+        case "$*" in
+          *'--user='*) [ "$FAKE_CREDENTIALS" = ok ] && exit 0 || exit 1 ;;
+          *) [ "$FAKE_FILE_CREDENTIALS" = fail ] && exit 1; exit 0 ;;
+        esac ;;
+      *'SELECT 1'*) [ "$FAKE_CREDENTIALS" = ok ] && exit 0 || exit 1 ;;
       *) [ "$FAKE_RESTORE" = ok ] && exit 0 || exit 1 ;;
     esac
     ;;
@@ -317,6 +334,8 @@ class RestoreTests(unittest.TestCase):
                    FAKE_LEFTOVERS='no', FAKE_SWAP_FAIL='none', FAKE_ROLLBACK_FAIL='no',
                    FAKE_CLEANUP_FAIL='no', FAKE_BLOCKY_JSON=BLOCKY_JSON, FAKE_DB_JSON=DB_JSON,
                    FAKE_BLOCKY_RUNNING='true', FAKE_GRAFANA_START='ok', FAKE_VOLUME_DB_SIZE='',
+                   FAKE_STATE_INSPECT='ok', FAKE_CONTAINER_LS='blocky',
+                   FAKE_FILE_CREDENTIALS='ok',
                    FAKE_CONTEXT='default', FAKE_ENDPOINT='unix:///var/run/docker.sock',
                    FAKE_SCHEMA_DROP='ok', FAKE_SCHEMA_CREATE='ok',
                    FAKE_STATE=str(self.folder / 'blocky.state'),
@@ -1368,6 +1387,182 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
         self.assertEqual(list(self.base.glob('config.yml.pre-restore-*')), [])
         self.assertEqual(self.mutations(), [])
+
+    def test_unknown_blocky_state_aborts_before_the_database_is_touched(self):
+        # `docker inspect` zawiódł, a kontener istnieje: nieznany stan to nie "kontener
+        # zatrzymany", więc odtwarzanie nie może ruszyć DROP DATABASE na żywej bazie.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_state_inspect='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie udało się ustalić stanu kontenera blocky', result.stderr)
+        self.assertNotIn('DROP DATABASE', self.log_text())
+        self.assertEqual(self.imports(), [])
+        self.assertEqual(self.mutations(), [])
+
+    def test_absent_blocky_container_lets_the_database_restore_proceed(self):
+        # Kontenera blocky nie ma wcale: nikt nie odpowiada na DNS, więc odtwarzanie bazy
+        # jest bezpieczne i nie ma czego zatrzymywać.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_state_inspect='fail',
+                                  fake_container_ls='empty')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('stop blocky', self.calls())
+        self.assertIn('DROP DATABASE', self.log_text())
+
+    def test_failure_after_stopping_blocky_starts_blocky_again(self):
+        # Katalog bezpieczeństwa nie powstaje, ale baza pozostaje nietknięta: DNS musi wrócić.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        (self.folder / 'blocky-backups').write_text('plik, a nie katalog\n')
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('stop blocky', self.calls())
+        self.assertIn('start blocky', self.calls())
+        self.assertNotIn('DROP DATABASE', self.log_text())
+
+    def test_failed_import_explains_how_to_start_blocky_again(self):
+        # Od rozpoczęcia importu baza może być w połowie: Blocky zostaje zatrzymany, ale
+        # operator musi dostać instrukcję, jak go uruchomić.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_restore='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn('start blocky', self.calls())
+        self.assertIn('docker start blocky', result.stderr)
+
+    def test_safety_root_is_private_even_when_it_already_exists(self):
+        # Katalog bezpieczeństwa trzyma kopie haseł, więc musi być zamknięty także wtedy,
+        # gdy istniał wcześniej.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        root = self.folder / 'blocky-backups'
+        root.mkdir()
+        root.chmod(0o755)
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(oct(root.stat().st_mode & 0o777), '0o700')
+
+    def test_safety_copy_describes_the_live_database_in_all_mode(self):
+        # W trybie --all plik env zostaje podmieniony na hasło z kopii, ale zrzut
+        # bezpieczeństwa opisuje żywą bazę: kopia hasła musi pochodzić ze stanu sprzed
+        # odtworzenia.
+        self.write_config_backup(env='MARIADB_PASSWORD=z-kopii\n')
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--all', '--yes',
+                                  fixtures=('blocky', 'blocky-db', 'blocky-grafana'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        safety = sorted((self.folder / 'blocky-backups').glob('pre-restore-*'))
+        self.assertEqual(len(safety), 1)
+        self.assertEqual((safety[0] / 'mariadb.env').read_text(), 'MARIADB_PASSWORD=obecne\n')
+        self.assertEqual(oct((safety[0] / 'mariadb.env').stat().st_mode & 0o777), '0o600')
+
+    def test_password_from_the_env_file_is_used_when_the_container_password_is_stale(self):
+        # Po odtworzeniu wszystkich baz hasło z kontenera przestaje pasować (tabele
+        # uprawnień wróciły do stanu z kopii): skrypt loguje się wtedy hasłem z pliku env,
+        # który opisuje żywą bazę.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        (self.base / 'monitoring' / 'mariadb.env').write_text(
+            'MARIADB_PASSWORD=obecne\nMARIADB_ROOT_PASSWORD=obecne-root\n')
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_credentials='fail')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Do bazy logujemy się jako root, więc skrypt bierze hasło root z pliku env.
+        self.assertIn('obecne-root', (self.folder / 'stdin.log').read_text())
+
+    def test_database_restore_reads_the_password_next_to_the_dump(self):
+        # Kopia bezpieczeństwa trzyma hasło obok zrzutu: hasło z kopii opisuje bazę zapisaną
+        # w zrzucie, więc kontrolę po odtworzeniu prowadzimy właśnie nim.
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            'CREATE DATABASE /*!32312 IF NOT EXISTS*/ `mysql`;\nUSE `mysql`;\n'))
+        (self.backup / 'mariadb.sql.scope').write_text('all-databases\n')
+        (self.backup / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('obecne', (self.folder / 'stdin.log').read_text())
+        self.assertIn(f'hasło z pliku {self.backup / "mariadb.env"}', result.stdout)
+
+    def test_post_restore_check_uses_the_live_password_when_grants_are_not_restored(self):
+        # Zrzut jednej bazy nie przywraca tabel uprawnień: hasło w bazie zostaje takie jak
+        # przed odtworzeniem, więc kontrolę hasła prowadzimy hasłem żywej bazy.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'hasło z pliku {self.base / "monitoring" / "mariadb.env"}', result.stdout)
+
+    def test_failed_import_in_all_rolls_back_the_configuration_pair(self):
+        # Import bazy zawiódł: /opt/blocky ma trzymać parę opisującą bazę sprzed
+        # odtworzenia (zrzut bezpieczeństwa), a nie parę z kopii.
+        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+                                 env='MARIADB_PASSWORD=z-kopii\n')
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--all', '--yes',
+                                  fixtures=('blocky', 'blocky-db', 'blocky-grafana'),
+                                  fake_restore='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual((self.base / 'monitoring' / 'mariadb.env').read_text(),
+                         'MARIADB_PASSWORD=obecne\n')
+
+    def test_safety_scope_describes_the_safety_dump(self):
+        # Kopia właściciela (bez procedur) odtwarzana przez root: zrzut bezpieczeństwa ma
+        # procedury, więc plik .scope nie może mówić, że ich nie ma.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO log_entries VALUES (1);\n'))
+        (self.backup / 'mariadb.sql.scope').write_text('blocky-only-no-routines\n')
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        scopes = sorted((self.folder / 'blocky-backups').glob('pre-restore-*/mariadb.sql.scope'))
+        self.assertEqual([item.read_text() for item in scopes], ['blocky-only\n'])
+
+    def test_safety_scope_of_an_owner_dump_has_no_routines(self):
+        # Zrzut właściciela nie ma procedur ani wyzwalaczy: plik .scope musi to odzwierciedlać.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO log_entries VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_root_password='no')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        scopes = sorted((self.folder / 'blocky-backups').glob('pre-restore-*/mariadb.sql.scope'))
+        self.assertEqual([item.read_text() for item in scopes], ['blocky-only-no-routines\n'])
+
+    def test_grant_hint_is_printed_only_when_the_dump_restores_the_grants(self):
+        # Zrzut jednej bazy nie przywraca tabel uprawnień: komunikat o hasłach wracających
+        # do stanu z kopii byłby wtedy fałszywy.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_verify='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn('Pełny zrzut przywraca też tabele uprawnień', result.stderr)
+        self.assertIn('tabele uprawnień zostały bez zmian', result.stderr)
+
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            'CREATE DATABASE /*!32312 IF NOT EXISTS*/ `mysql`;\nUSE `mysql`;\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_verify='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Pełny zrzut przywraca też tabele uprawnień', result.stderr)
+
+    def test_blocky_is_not_left_running_with_a_dsn_that_does_not_match_the_database(self):
+        # Zrzut jednej bazy nie przywraca tabel uprawnień, a hasło zmieniło się od chwili
+        # kopii: DSN z kopii nie pasuje do żywej bazy, więc Blocky nie zostaje uruchomiony.
+        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+                                 env='MARIADB_PASSWORD=z-kopii\n')
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--all', '--yes',
+                                  fixtures=('blocky', 'blocky-db', 'blocky-grafana'))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Hasło w DSN (queryLog) nie pasuje do odtworzonej bazy', result.stderr)
+        self.assertNotIn('start blocky', self.calls())
+        self.assertIn('restart blocky', self.calls())
 
     def test_truncated_password_snapshot_is_refused_before_any_change(self):
         self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',

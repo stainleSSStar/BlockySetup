@@ -67,6 +67,12 @@ base=/opt/blocky
 # więc retention.py nie usunie go razem ze starymi kopiami. Sam jest poprawnym katalogiem
 # `--backup` dla --database.
 safety_root=/opt/blocky-backups
+# Plik env opisujący żywą bazę: /opt/blocky/monitoring/mariadb.env albo jego kopia sprzed
+# odtworzenia (gdy skrypt podmienił hasło na hasło z odtwarzanej kopii). Zrzut bezpieczeństwa
+# musi opisywać bazę, którą zapisujemy, a nie bazę z odtwarzanej kopii.
+db_live_env_file=$base/monitoring/mariadb.env
+db_live_env_known=false
+if [[ -f $db_live_env_file ]]; then db_live_env_known=true; fi
 
 wait_blocky() {
     for ((attempt=0; attempt<60; attempt++)); do
@@ -85,9 +91,33 @@ wait_grafana() {
     return 1
 }
 
-# $1: nazwa zmiennej z hasłem wewnątrz kontenera, $2: użytkownik, $3: dodatkowe argumenty.
-restore_as() {
-    docker exec -i blocky-db sh -c "MYSQL_PWD=\"\$$1\" exec mariadb -u $2 $3" < "$dump"
+# MariaDB w kontenerze bazy. Hasło bierzemy z kontenera (z nim baza startowała), a gdy ono
+# nie zadziała — z pliku env, który opisuje żywą bazę: po odtworzeniu wszystkich baz tabele
+# uprawnień wracają do stanu z kopii i hasło z kontenera przestaje pasować. Hasło z pliku
+# podajemy na standardowym wejściu, żeby nie trafiło do listy procesów na hoście.
+# $1: program (mariadb / mariadb-dump), $2: argumenty, $3: plik ze standardowym wejściem.
+db_mariadb() {
+    local program=$1 arguments=$2 input=${3:-}
+    if [[ -n $db_connect_password ]]; then
+        if [[ -n $input ]]; then
+            { printf '%s\n' "$db_connect_password"; cat "$input"; } |
+                docker exec -i blocky-db sh -c "read -r MYSQL_PWD && export MYSQL_PWD && exec $program $arguments"
+        else
+            printf '%s\n' "$db_connect_password" |
+                docker exec -i blocky-db sh -c "read -r MYSQL_PWD && export MYSQL_PWD && exec $program $arguments"
+        fi
+    elif [[ -n $input ]]; then
+        docker exec -i blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec $program $arguments" < "$input"
+    else
+        docker exec blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec $program $arguments"
+    fi
+}
+
+# Hasło z pliku env: $1 - plik, $2 - nazwa zmiennej (MARIADB_PASSWORD / MARIADB_ROOT_PASSWORD).
+# Wartość bierzemy dosłownie z pliku, bez rozbierania cudzysłowów.
+env_password() {
+    [[ -r $1 ]] || return 0
+    sed -n "s/^$2=//p" "$1" | head -n 1
 }
 
 # Katalog roboczy z kopiami baz Grafany sprzątamy zawsze: trzyma dane, których nie ma
@@ -296,17 +326,37 @@ if $do_database; then
         db_extra=blocky
         db_dump_args='--single-transaction --quick blocky'
     fi
+    # Plik env towarzyszący zrzutowi, który odtwarzamy: kopia bezpieczeństwa trzyma go obok
+    # zrzutu, a zwykła kopia w katalogu config/monitoring. Hasło z tego pliku opisuje bazę
+    # zapisaną w zrzucie, więc to ono wraca razem z tabelą uprawnień.
+    db_dump_env_file=''
+    if [[ -f $backup/mariadb.env ]]; then
+        db_dump_env_file=$backup/mariadb.env
+    elif [[ -f $backup/config/monitoring/mariadb.env ]]; then
+        db_dump_env_file=$backup/config/monitoring/mariadb.env
+    fi
+    # Tabele uprawnień wracają tylko ze zrzutem wszystkich baz: zrzut jednej bazy ich nie rusza.
+    db_grants_restored=false
+    if [[ $db_scope == all-databases ]]; then db_grants_restored=true; fi
     # Konto, którym zaimportujemy zrzut, sprawdzamy z góry: błędne hasło w mariadb.env ma
     # wyjść przed zatrzymaniem Blocky, a nie w połowie importu.
-    if ! docker exec blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec mariadb -u $db_user -e 'SELECT 1'" >/dev/null 2>&1; then
-        die "Użytkownik $db_user nie loguje się hasłem z mariadb.env; nie odtwarzam."
+    # Najpierw hasło z kontenera (z nim baza startowała), a gdy ono nie pasuje — hasło z pliku
+    # env, który opisuje żywą bazę.
+    db_connect_password=''
+    if ! db_mariadb mariadb "-u $db_user -e 'SELECT 1'" >/dev/null 2>&1; then
+        db_connect_password=$(env_password "$db_live_env_file" "$db_password_var")
+        if [[ -z $db_connect_password ]] ||
+            ! db_mariadb mariadb "-u $db_user -e 'SELECT 1'" >/dev/null 2>&1; then
+            db_connect_password=''
+            die "Użytkownik $db_user nie loguje się hasłem z mariadb.env; nie odtwarzam."
+        fi
     fi
     # Żywa baza ma tabelę log_entries: zrzut musi ją zawierać, inaczej po DROP zniknęłaby
     # cała historia DNS. Sprawdzamy to, zanim cokolwiek zmienimy.
     # Nazwy tabel i schematu podajemy jako literały tekstowe w cudzysłowie pojedynczym:
     # backtick w SQL to cudzysłów identyfikatora, a `blocky` nie jest kolumną
     # information_schema.tables, więc zapytanie z backtickami kończy się błędem.
-    live_log_entries=$(docker exec blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec mariadb -u $db_user -N -B -e \"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'blocky' AND table_name = 'log_entries'\"" 2>&1) ||
+    live_log_entries=$(db_mariadb mariadb "-u $db_user -N -B -e \"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'blocky' AND table_name = 'log_entries'\"" 2>&1) ||
         die 'Nie udało się sprawdzić tabeli log_entries w żywej bazie; nie odtwarzam.' \
             "Baza pozostaje nietknięta. Odpowiedź bazy: $live_log_entries"
     [[ $live_log_entries =~ ^[0-9]+$ ]] ||
@@ -525,6 +575,11 @@ config_restore_pending=''
 env_restore_pending=''
 env_replaced=false
 rollback_done=false
+# T8: Blocky zatrzymany przez ten skrypt wraca do życia, gdy nikt nie zaczął niszczyć bazy
+# (przerwany skrypt, błąd w katalogu bezpieczeństwa). Od rozpoczęcia importu Blocky zostaje
+# zatrzymany, bo baza może być w połowie.
+blocky_stopped_by_script=false
+db_destruction_started=false
 
 # Wspólny powrót pary config.yml + mariadb.env: DSN w config.yml niesie hasło z env,
 # więc oba pliki muszą wrócić razem. Zwraca 1, gdy któraś część nie wróciła.
@@ -572,11 +627,34 @@ rollback_if_pending() {
     return 0
 }
 
+# Blocky zatrzymany przez ten skrypt wraca do życia. Funkcja milczy: komunikat wydaje ten,
+# kto o powrocie decyduje.
+start_blocky_again() {
+    $blocky_stopped_by_script || return 0
+    blocky_stopped_by_script=false
+    docker start blocky >/dev/null 2>&1 || true
+}
+
+# Powrót do DNS po przerwaniu albo błędzie: dopóki nikt nie zaczął niszczyć bazy, Blocky
+# wraca. Po rozpoczęciu importu zostaje zatrzymany, a operator dostaje instrukcję, bo baza
+# może być w połowie.
+recover_blocky() {
+    $blocky_stopped_by_script || return 0
+    if $db_destruction_started; then
+        echo 'Blocky pozostaje zatrzymany: odtwarzanie bazy zaczęło się, więc baza może być w połowie.' >&2
+        echo 'Sprawdź stan bazy, a potem uruchom Blocky ręcznie: docker start blocky' >&2
+        return 0
+    fi
+    start_blocky_again
+    echo 'Blocky uruchomiony ponownie: DNS znów działa.' >&2
+}
+
 on_interrupt() {
     trap - INT TERM EXIT ERR
     echo 'Przerwano.' >&2
     cleanup_grafana_workdir
     rollback_if_pending
+    recover_blocky
     exit 130
 }
 
@@ -584,6 +662,7 @@ on_error() {
     local status=$1
     trap - ERR
     rollback_if_pending
+    recover_blocky
     exit "$status"
 }
 
@@ -593,6 +672,7 @@ on_exit() {
     cleanup_grafana_workdir
     if (( status != 0 )); then
         rollback_if_pending
+        recover_blocky
     fi
     exit "$status"
 }
@@ -629,6 +709,9 @@ if $do_config; then
         # Oznaczamy podmianę przed zapisem: przerwany zapis nie może zostawić pary w połowie.
         env_replaced=true
         install -m 0600 "$env_source" "$base/monitoring/mariadb.env"
+        # Po podmianie plikiem opisującym żywą bazę jest kopia sprzed odtworzenia: zrzut
+        # bezpieczeństwa ma opisywać bazę, którą właśnie zapisujemy, a nie hasło z kopii.
+        if $db_live_env_known; then db_live_env_file=$env_snapshot; fi
     fi
     if ! write_config "$config_source"; then
         if ! try_rollback; then
@@ -678,46 +761,74 @@ if $do_config; then
         fi
     fi
     # Para konfiguracja + hasło jest już spójna i sprawdzona: odtwarzanie konfiguracji domknięte.
-    config_restore_pending=''
-    env_replaced=false
+    # W trybie --all para musi zostać w stanie wycofania do końca odtwarzania bazy: gdy import
+    # zawiedzie, /opt/blocky ma trzymać parę opisującą bazę sprzed odtworzenia (zrzut
+    # bezpieczeństwa), a nie parę z kopii, która do tej bazy nie pasuje.
+    if ! $do_database; then
+        config_restore_pending=''
+        env_replaced=false
+    fi
     echo "Odtworzono konfigurację z $config_source (poprzednia: $base/config.yml.pre-restore-$stamp)."
 fi
 
 if $do_database; then
     # Stan Blocky czytamy tuż przed operacją na bazie: kontener, który działał, musi zostać
     # zatrzymany i potwierdzony — inaczej zrzut i import lecą na żywej bazie.
-    db_blocky_state=$(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null || echo '')
+    # `docker inspect` zawodzi także przy istniejącym kontenerze, a taki wynik nie może
+    # oznaczać "kontener zatrzymany": wtedy DROP DATABASE poszedłby na żywą bazę. Rozróżniamy
+    # cztery stany: działa, zatrzymany, nie ma kontenera i nie wiadomo.
+    db_blocky_state=$(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null) || db_blocky_state=''
+    db_blocky_status=unknown
+    if [[ $db_blocky_state == true ]]; then
+        db_blocky_status=running
+    elif [[ $db_blocky_state == false ]]; then
+        db_blocky_status=stopped
+    else
+        # Brak kontenera odróżniamy od awarii demona: `docker ps` zawodzi, gdy demona nie ma.
+        db_blocky_names=''
+        db_blocky_list_ok=true
+        db_blocky_names=$(docker container ls -a --filter 'name=^/blocky$' --format '{{.Names}}' 2>/dev/null) ||
+            db_blocky_list_ok=false
+        if $db_blocky_list_ok && [[ -z $db_blocky_names ]]; then
+            db_blocky_status=absent
+        fi
+    fi
+    if [[ $db_blocky_status == unknown ]]; then
+        die 'Nie udało się ustalić stanu kontenera blocky; baza pozostaje nietknięta.' \
+            'Nieznany stan to nie "kontener zatrzymany": odtwarzanie musi wiedzieć, czy Blocky jeszcze odpowiada.'
+    fi
     db_blocky_running=false
-    if [[ $db_blocky_state == true ]]; then db_blocky_running=true; fi
-    # Blocky, które przed odtwarzaniem było zatrzymane, ma zostać zatrzymane.
-    start_blocky_if_was_running() {
-        $db_blocky_running || return 0
-        docker start blocky >/dev/null 2>&1 || true
-    }
+    if [[ $db_blocky_status == running ]]; then db_blocky_running=true; fi
     blocky_restart_note='Blocky pozostaje zatrzymany (tak jak przed odtwarzaniem).'
     if $db_blocky_running; then blocky_restart_note='Blocky uruchomiony ponownie.'; fi
     if $db_blocky_running; then
         if ! docker stop blocky >/dev/null 2>&1; then
             die 'Nie udało się zatrzymać kontenera blocky; baza pozostaje nietknięta.'
         fi
+        # Zatrzymanie zapamiętujemy: gdy skrypt przerwie się albo zawiedzie, DNS ma wrócić.
+        blocky_stopped_by_script=true
         if [[ $(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null || echo '') != false ]]; then
             die 'Kontener blocky wciąż działa po docker stop; baza pozostaje nietknięta.'
         fi
     fi
     if [[ ! -d $safety_root ]]; then
         mkdir -p "$safety_root"
-        chmod 0700 "$safety_root"
     fi
+    # Katalog bezpieczeństwa trzyma kopie haseł: prawa 0700 muszą być też wtedy, gdy katalog
+    # już istniał (poprzednie wersje skryptu ustawiały je tylko przy zakładaniu katalogu).
+    chmod 0700 "$safety_root"
     safety_dir=$safety_root/pre-restore-$stamp
     mkdir -p "$safety_dir"
     chmod 0700 "$safety_dir"
     safety_dump=$safety_dir/mariadb.sql
     # Do katalogu bezpieczeństwa dołączamy hasło obowiązujące w chwili zrzutu: powrót
-    # z tego katalogu musi logować się hasłem pasującym do stanu bazy w zrzucie.
+    # z tego katalogu musi logować się hasłem pasującym do stanu bazy w zrzucie. W trybie --all
+    # plik env był już podmieniony na hasło z odtwarzanej kopii, więc bierzemy kopię sprzed
+    # odtworzenia (albo żywy plik, gdy nikt go nie podmieniał).
     safety_env_note=''
     safety_hint="Powrót do poprzedniego stanu: bash restore.sh --backup $safety_dir --database --yes"
-    if [[ -f $base/monitoring/mariadb.env ]]; then
-        install -m 0600 "$base/monitoring/mariadb.env" "$safety_dir/mariadb.env"
+    if $db_live_env_known && [[ -f $db_live_env_file ]]; then
+        install -m 0600 "$db_live_env_file" "$safety_dir/mariadb.env"
         safety_env_note="Hasło do powrotu (kopia z chwili zrzutu): $safety_dir/mariadb.env"
         safety_hint="$safety_hint
 $safety_env_note"
@@ -725,31 +836,44 @@ $safety_env_note"
     # Znacznik zakresu piszemy przed zrzutem: przerwany zrzut zostawi katalog, który sam
     # restore.sh rozpozna jako niekompletną kopię i odmówi użycia go do odtworzenia.
     printf 'incomplete\n' > "$safety_dir/mariadb.sql.scope"
-    if ! docker exec blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec mariadb-dump -u $db_user $db_dump_args" > "$safety_dump"; then
-        start_blocky_if_was_running
+    if ! db_mariadb mariadb-dump "-u $db_user $db_dump_args" > "$safety_dump"; then
+        start_blocky_again
         die 'Zrzut bezpieczeństwa bazy nie powiódł się; nic nie zaimportowano.' \
             "$blocky_restart_note" \
             "Plik: $safety_dump"
     fi
     if ! grep -q '^-- Dump completed on' "$safety_dump"; then
-        start_blocky_if_was_running
+        start_blocky_again
         die "Zrzut bezpieczeństwa $safety_dump jest niekompletny; nic nie zaimportowano." \
             "$blocky_restart_note"
     fi
-    printf '%s\n' "$db_scope" > "$safety_dir/mariadb.sql.scope"
+    # Zakres zrzutu bezpieczeństwa bierzemy z argumentów zrzutu, a nie z zakresu odtwarzanej
+    # kopii: zrzut opisuje żywą bazę, więc plik .scope musi mówić, co jest w zrzucie. Inaczej
+    # powrót ostrzegałby o braku procedur, których w zrzucie pewnie są.
+    safety_scope=blocky-only-no-routines
+    if [[ $db_dump_args == *'--all-databases'* ]]; then
+        safety_scope=all-databases
+    elif [[ $db_dump_args == *'--routines'* ]]; then
+        safety_scope=blocky-only
+    fi
+    printf '%s\n' "$safety_scope" > "$safety_dir/mariadb.sql.scope"
     # Prawdziwe odtworzenie: import na istniejący schemat zostawiłby tabele i wiersze, których
     # nie ma w kopii. Schemat zakłada zrzut (CREATE DATABASE), a gdy go nie zawiera — pusty.
     # Bez własnej obsługi błędu `set -e` zakończyłby skrypt bez komunikatu: Blocky zostaje
     # zatrzymany, a operator nie wie, w jakim stanie jest baza.
-    if ! docker exec blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec mariadb -u $db_user -e 'DROP DATABASE IF EXISTS blocky'" >/dev/null; then
+    # Od tego miejsca baza może być w połowie: Blocky nie wraca automatycznie, bo start na
+    # niepełnej bazie dopisałby wpisy do uszkodzonych tabel.
+    db_destruction_started=true
+    if ! db_mariadb mariadb "-u $db_user -e 'DROP DATABASE IF EXISTS blocky'" >/dev/null; then
         # DROP DATABASE jest atomowy: schemat blocky pozostał taki jak przed odtwarzaniem.
-        start_blocky_if_was_running
+        db_destruction_started=false
+        start_blocky_again
         die 'Usunięcie schematu blocky przed importem nie powiodło się; nic nie zaimportowano.' \
             "$blocky_restart_note" \
             "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir"
     fi
     if ! $has_create; then
-        if ! docker exec blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec mariadb -u $db_user -e 'CREATE DATABASE blocky'" >/dev/null; then
+        if ! db_mariadb mariadb "-u $db_user -e 'CREATE DATABASE blocky'" >/dev/null; then
             # Schemat blocky został już usunięty: start Blocky na pustej bazie tylko utrudniłby
             # diagnostykę, więc zostaje zatrzymany razem ze wskazaniem zrzutu bezpieczeństwa.
             die 'Schemat blocky został usunięty, ale nie udało się utworzyć go ponownie; import nie ruszył.' \
@@ -759,7 +883,7 @@ $safety_env_note"
         fi
     fi
     restore_ok=true
-    restore_as "$db_password_var" "$db_user" "$db_extra" || restore_ok=false
+    db_mariadb mariadb "-u $db_user $db_extra" "$dump" || restore_ok=false
     if ! $restore_ok; then
         # Baza może być częściowo odtworzona, więc Blocky zostaje zatrzymany: start na takiej
         # bazie dopisałby wpisy do niepełnych tabel i utrudnił powrót.
@@ -768,17 +892,19 @@ $safety_env_note"
             "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir" \
             "$safety_hint"
     fi
-    # Po odtworzeniu sprawdzamy, czy hasło nadal działa i czy schemat ma tabele. Hasło bierzemy
-    # z mariadb.env, który obowiązuje po odtworzeniu: zrzut wszystkich baz przywraca tabele
-    # uprawnień, więc hasło z kontenera mogło już przestać pasować.
-    db_env_file=$base/monitoring/mariadb.env
-    restored_db_password=''
+    # Po odtworzeniu sprawdzamy, czy hasło nadal działa i czy schemat ma tabele. Sprawdzamy
+    # hasłem bazy, która jest teraz żywa:
+    #   - zrzut wszystkich baz przywraca tabele uprawnień, więc hasło wraca do stanu z kopii
+    #     (plik env towarzyszący zrzutowi);
+    #   - zrzut jednej bazy nie rusza uprawnień, więc hasło zostało takie jak przed odtworzeniem.
+    db_env_file=$db_live_env_file
+    if $db_grants_restored && [[ -n $db_dump_env_file ]]; then
+        db_env_file=$db_dump_env_file
+    fi
+    restored_db_password=$(env_password "$db_env_file" MARIADB_PASSWORD)
     password_source='kontenera (zmienna MARIADB_PASSWORD)'
-    if [[ -r $db_env_file ]]; then
-        restored_db_password=$(sed -n 's/^MARIADB_PASSWORD=//p' "$db_env_file" | head -n 1)
-        if [[ -n $restored_db_password ]]; then
-            password_source="pliku $db_env_file"
-        fi
+    if [[ -n $restored_db_password ]]; then
+        password_source="pliku $db_env_file"
     fi
     if [[ -n $restored_db_password ]]; then
         tables=$(printf '%s\n' "$restored_db_password" |
@@ -787,23 +913,48 @@ $safety_env_note"
         tables=$(docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky --batch --skip-column-names -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()"') || tables=''
     fi
     if [[ ! $tables =~ ^[0-9]+$ ]]; then
-        start_blocky_if_was_running
-        die 'Po odtworzeniu użytkownik blocky nie loguje się hasłem z mariadb.env.' \
-            "Użyte źródło hasła: hasło z $password_source." \
-            'Pełny zrzut przywraca też tabele uprawnień — hasła wróciły do stanu z kopii.'
+        start_blocky_again
+        if $db_grants_restored; then
+            die 'Po odtworzeniu użytkownik blocky nie loguje się hasłem z mariadb.env.' \
+                "Użyte źródło hasła: hasło z $password_source." \
+                'Pełny zrzut przywraca też tabele uprawnień — hasła wróciły do stanu z kopii.'
+        else
+            die 'Po odtworzeniu użytkownik blocky nie loguje się hasłem z mariadb.env.' \
+                "Użyte źródło hasła: hasło z $password_source." \
+                'Zrzut obejmuje tylko schemat blocky: tabele uprawnień zostały bez zmian, więc hasło w bazie jest takie jak przed odtworzeniem.'
+        fi
     fi
     if [[ $tables == 0 ]]; then
         if $allow_empty_schema; then
             echo "Uwaga: schemat blocky ma $tables tabel po odtworzeniu (dopuszczono flagą --allow-empty-schema)." >&2
         else
-            start_blocky_if_was_running
+            start_blocky_again
             die "Schemat blocky ma $tables tabel po odtworzeniu; odtworzenie uznaję za nieudane." \
                 'Jeśli pusty schemat jest oczekiwany, powtórz odtwarzanie z flagą --allow-empty-schema.' \
                 "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir"
         fi
     fi
     echo "Kontrola hasła po odtworzeniu: hasło z $password_source."
-    start_blocky_if_was_running
+    # DSN w config.yml niesie hasło z mariadb.env: po odtworzeniu para musi wskazywać hasło,
+    # które działa na żywej bazie. Inaczej Blocky działałby z DSN-em, który nic nie zapisuje
+    # (historia DNS), a operator nie ma żadnego ostrzeżenia. Wolimy zatrzymać Blocky i wskazać
+    # naprawę, niż zostawić go z DSN-em, który nie działa.
+    db_dsn_password=$(env_password "$base/monitoring/mariadb.env" MARIADB_PASSWORD)
+    if [[ -n $restored_db_password && -n $db_dsn_password && $db_dsn_password != "$restored_db_password" ]] &&
+        grep -q '^queryLog:' "$base/config.yml"; then
+        # Odtworzona konfiguracja zostaje: naprawę DSN robi operator, a wycofanie całej
+        # konfiguracji po odtworzeniu baza zrobiłoby więcej szkody.
+        config_restore_pending=''
+        env_replaced=false
+        die 'Hasło w DSN (queryLog) nie pasuje do odtworzonej bazy.' \
+            'Zrzut nie przywrócił tabel uprawnień, a hasło zmieniło się od chwili kopii.' \
+            "Blocky pozostaje zatrzymany. Ustaw hasło z $db_env_file w $base/monitoring/mariadb.env i popraw DSN w $base/config.yml, potem uruchom: docker start blocky"
+    fi
+    # Baza odtworzona, a para z kopii opisuje już żywą bazę: wycofywanie konfiguracji nie ma
+    # już sensu i psułoby DSN.
+    config_restore_pending=''
+    env_replaced=false
+    start_blocky_again
     if $db_blocky_running; then wait_blocky; fi
     echo "Odtworzono bazę z $dump (zakres: $db_scope)."
     echo "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir (usuń, gdy potwierdzisz dane)."
