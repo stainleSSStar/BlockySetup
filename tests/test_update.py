@@ -1249,6 +1249,32 @@ class UpdateTests(unittest.TestCase):
         # zmienia hosta, a przy obcym właścicielu aktualizacji nie będzie.
         self.assertEqual(order, ['owner', 'clock', 'update'])
 
+    def test_failed_clock_check_leaves_only_the_local_context_reads(self):
+        calls = []
+
+        def fake_docker(*args, **kwargs):
+            calls.append(args)
+            if args[:2] == ('context', 'show'):
+                return types.SimpleNamespace(stdout='default')
+            if args[:2] == ('context', 'inspect'):
+                return types.SimpleNamespace(stdout='unix:///var/run/docker.sock')
+            return types.SimpleNamespace(stdout='')
+
+        with patch.object(u.os, 'geteuid', return_value=0), \
+                patch.object(u, 'check_clock', side_effect=ValueError('zegar niezsynchronizowany')), \
+                patch.object(u, 'check_base_ownership'), \
+                patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u, 'run_update') as run, \
+                patch.object(u, 'open', mock_open()), \
+                patch.object(u.fcntl, 'flock'), \
+                patch.object(u.sys, 'argv', ['update.py']):
+            with self.assertRaises(ValueError):
+                u.main()
+        # Niezsynchronizowany zegar przerywa przed pierwszą operacją na kontenerach: jedyne
+        # wywołania Dockera to lokalne odczyty kontekstu, które niczego nie zmieniają.
+        self.assertEqual([call[:2] for call in calls], [('context', 'show'), ('context', 'inspect')])
+        run.assert_not_called()
+
     def test_backup_root_is_closed_to_other_users(self):
         self.simulate()
         self.assertEqual(self.backup_root_mode, 0o700)

@@ -1,3 +1,4 @@
+import ast
 import shutil
 from pathlib import Path
 import subprocess
@@ -7,6 +8,21 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / 'scripts' / 'time-sync.sh'
 BASH = shutil.which('bash') or '/bin/bash'
+
+
+def first_in_code(script, needle):
+    """Pierwsze wystąpienie igły w linii kodu; linie komentarzy pomijamy.
+
+    Nazwa programu w opisie pomocnika (`db_mariadb`) ani znacznik sekcji w heredocu
+    (`# blockysetup:swap`) nie są wywołaniami, a to wywołania pilnujemy.
+    """
+    offset = 0
+    for line in script.splitlines(keepends=True):
+        if not line.lstrip().startswith('#') and needle in line:
+            return offset + line.index(needle)
+        offset += len(line)
+    raise AssertionError(f'{needle} nie występuje w kodzie')
+
 
 TIMEDATECTL = """#!/bin/sh
 echo "timedatectl $*" >> "$LOG"
@@ -367,16 +383,38 @@ class TimeSyncTests(unittest.TestCase):
         # Kontrola wstępna tylko czyta stan (inspect, próba hasła, właściciel obrazu, resztki
         # w wolumenie). Pierwsza zmiana — zatrzymanie usług, zrzut bazy, podmiana wolumenu —
         # musi wypaść po kontroli zegara.
-        clock = script.index('bash "$repo/scripts/time-sync.sh" --ensure-deps')
+        clock = first_in_code(script, 'bash "$repo/scripts/time-sync.sh" --ensure-deps')
         for mutation in ('docker stop blocky', 'docker restart blocky', 'mariadb-dump',
-                         'blockysetup:swap', 'stamp=$(date -u'):
-            self.assertLess(clock, script.index(mutation), mutation)
+                         'grafana_volume_run "$grafana_swap_script"', 'stamp=$(date -u'):
+            self.assertLess(clock, first_in_code(script, mutation), mutation)
 
     def test_update_checks_time_before_the_first_docker_call(self):
         source = (ROOT / 'scripts' / 'update.py').read_text()
         self.assertIn('check_clock(read_only=args.check, ensure_deps=not args.check)', source)
-        self.assertLess(source.index('check_clock(read_only=args.check, ensure_deps=not args.check)'),
-                        source.index("context = docker('context'"))
+        main = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == 'main')
+        # Pozycja w źródle (wiersz, kolumna) samego wywołania: check_clock i run_update
+        # leżą w jednej instrukcji `with`, więc porównanie instrukcji nic by nie rozróżniło.
+        calls = [call for statement in main.body
+                 for call in ast.walk(statement) if isinstance(call, ast.Call)]
+
+        def position_of(name):
+            for call in calls:
+                if isinstance(call.func, ast.Name) and call.func.id == name:
+                    return (call.lineno, call.col_offset)
+            raise AssertionError(f'main() nie wywołuje {name}')
+
+        clock = position_of('check_clock')
+        # Przed kontrolą zegara wolno jedynie czytać lokalny kontekst Dockera: `docker context
+        # show/inspect` nie łączy się z demonem ani z rejestrem, więc zły zegar im nie przeszkadza,
+        # a pakietów zegara nie instalujemy na hoście, którego i tak nie zaktualizujemy.
+        for call in calls:
+            if (call.lineno, call.col_offset) < clock \
+                    and isinstance(call.func, ast.Name) and call.func.id == 'docker':
+                self.assertIsInstance(call.args[0], ast.Constant)
+                self.assertEqual(call.args[0].value, 'context')
+        # Pierwsza operacja na kontenerach musi wypaść po kontroli zegara.
+        self.assertLess(clock, position_of('run_update'))
 
     def test_migrate_checks_time_before_reading_state(self):
         source = (ROOT / 'scripts' / 'migrate.py').read_text()
