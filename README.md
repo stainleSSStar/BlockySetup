@@ -39,11 +39,13 @@ Na działającym serwerze watchdog włączysz bez przerywania usług:
 `bash install.sh --units-only --with-watchdog`. Pełny `install.sh --with-watchdog` odtwarza
 przy okazji kontenery monitoringu na ich dotychczasowych wolumenach i obrazach.
 
-Instalator sprawdza własność repozytorium przed zainstalowaniem jednostek systemd — w trybie
-`--units-only` i w pełnym przebiegu z `--with-watchdog` / `--with-update-timer`: katalog
-repozytorium, katalogi `scripts/` i `systemd/`, `update.sh` i wszystkie skrypty wykonywane
-jako root muszą należeć do roota i nie mogą być zapisywalne dla grupy ani innych
+Instalator sprawdza własność repozytorium **w każdym trybie** (`--units-only`,
+`--monitoring-only` i pełna instalacja) i robi to **przed pierwszą zmianą na hoście**:
+katalog repozytorium, katalogi `scripts/` i `systemd/`, `update.sh` i wszystkie skrypty
+wykonywane jako root muszą należeć do roota i nie mogą być zapisywalne dla grupy ani innych
 użytkowników, a `update.sh` musi mieć bit wykonania (timer uruchamia go przez `exec`).
+Kontrola nie zależy od tego, czy dodajesz timery: przy obcym właścicielu instalator kończy
+pracę błędem, zanim cokolwiek zmieni na hoście.
 Świeża instalacja wymaga też działającej sondy DNS po starcie Blocky: bez niej skrypt
 wycofuje konfigurację i kończy się błędem, chyba że podasz `--allow-no-dns`.
 
@@ -285,6 +287,15 @@ zamknięcie katalogu nadrzędnego im nie szkodzi, a inne lokalne konta nie wejd�
 przeczytają hasła bazy z DSN. Sama baza jest wystawiona tylko na `127.0.0.1:3307`. Pliki z hasłami
 (`mariadb.env`, `grafana.env`) mają tryb 0600.
 
+**Właściciel `/opt/blocky` i `config.yml` musi być rootem** — nie tylko tryb pliku, ale i to, kto
+nim posiada. Inny właściciel podmieniłby plik przed startem kontenera albo odczytał DSN z
+hasłem bazy, mimo ciasnego trybu katalogu. Instalator sprawdza to **bezwarunkowo, w każdym
+trybie i przed pierwszą zmianą**: przy obcym właścicielu kończy się błędem
+(`/opt/blocky musi należeć do roota`). `migrate.sh` w takiej sytuacji planuje krok
+**`harden-owner`**, który przekazuje własność `/opt/blocky` i `config.yml` rootowi. Ten sam
+wymóg dotyczy plików z hasłami: `mariadb.env` i `grafana.env` powinny należeć do roota
+i mieć tryb 0600.
+
 **Komentarze w `config.yml` przepadają przy zapisie przez skrypty.** `configure.py` (instalator,
 `migrate.sh`, `restore.sh --config`) oraz wyłączenie `pprof` w `update.sh` przepisują cały plik przez
 `yaml.safe_dump`: zostaje tylko nagłówek ze schematem i ostrzeżeniem. Własne komentarze trzymaj poza
@@ -467,6 +478,14 @@ GitHub Releases. MariaDB dostaje najnowszą poprawkę w **obecnej serii major.mi
 rozpoznanej wersji są odrzucane. Wymaga dostępu do GitHub API, Docker Hub i rejestrów obrazów;
 błąd pobrania metadanych lub obrazu przerywa pracę przed zatrzymaniem usług. Nie aktualizuje
 DietPi, pakietów APT ani Docker Engine.
+
+Aktualizacja **odmawia** startu, gdy katalog `/opt/blocky` albo `config.yml` nie należy do
+roota: `update.sh` kończy się komunikatem „/opt/blocky musi należeć do roota — aktualizacja
+wstrzymana”, a host nie zostaje zmieniony (kontrola właścicieli działa przed doinstalowaniem
+zależności zegara i przed zmianą kontenerów). W trybie `--check` to samo jest tylko
+ostrzeżeniem („Ostrzeżenie: /opt/blocky musi należeć do roota — aktualizacja zostanie
+odmówiona”) i nie blokuje podglądu wersji. Wymóg właściciela opisuje rozdział o uprawnieniach
+`/opt/blocky` powyżej.
 
 | Flaga | Działanie |
 |---|---|
@@ -921,6 +940,11 @@ Liczniki żyją w `/run/blockysetup-watchdog`: `NAZWA` liczy restarty bez popraw
 nieudane sondy. Od trzeciego restartu wpis trafia do journala z priorytetem `user.err`, obserwacja
 zdrowego kontenera zeruje oba liczniki, a restart zeruje licznik sond. `/run` jest tmpfs, więc
 restart hosta zeruje eskalację — po ponownym uruchomieniu watchdog znów zaczyna liczyć od zera.
+Nieudany `docker restart` nie jest sukcesem: watchdog wpisuje błąd do journala, **nie zeruje
+licznika sond** (kolejna próba nie wymaga dwóch nowych nieudanych kontroli) i kończy przebieg
+kodem 1 — jednostka systemd zapisze wtedy porażkę, zamiast udawać, że usługa wróciła.
+Pozostałe usługi dostają swoją próbę mimo tej porażki: pętla nie kończy się na pierwszym
+nieudanym restarcie, a kod 1 pojawia się dopiero po sprawdzeniu wszystkich.
 `--with-update-timer` włącza cotygodniowe `update.sh --check`, które tylko raportuje dostępne wersje
 i nie zmienia hosta (zegar sprawdza w trybie tylko do odczytu).
 Na działającym serwerze jednostki zainstalujesz bez odtwarzania kontenerów:
@@ -957,11 +981,12 @@ Przed instalacją zapisuje wersje pakietów, stan kontenerów i konfigurację Do
 w `/opt/docker-engine-backups/DATA/` (tylko root). To kopia konfiguracji, nie danych wolumenów
 ani plików DEB do automatycznego downgrade. Pakiety mogą zrestartować daemon i kontenery,
 co powoduje krótką przerwę DNS. Skrypt sprawdza działanie silnika, gotowość czterech usług
-BlockySetup i powrót pozostałych wcześniej działających kontenerów. Nie uruchamia kontenerów,
-które były zatrzymane przed aktualizacją. Wspólna blokada zapobiega równoczesnemu uruchomieniu
-aktualizacji silnika i kontenerów. Gdy `apt-get install` się nie powiedzie, skrypt **próbuje
-ponownie uruchomić demona** (nieudany `postinst` mógł go zatrzymać) i kończy się błędem, żeby
-DNS nie został wyłączony.
+BlockySetup i powrót wcześniej działających **usług BlockySetup** (tej samej czwórki). Nie
+uruchamia kontenerów, które były zatrzymane przed aktualizacją. Wspólna blokada zapobiega
+równoczesnemu uruchomieniu aktualizacji silnika i kontenerów. Gdy `apt-get install` się nie powiedzie, skrypt **próbuje
+ponownie uruchomić demona** (nieudany `postinst` mógł go zatrzymać) i, o ile demon odpowiada,
+**przywraca wcześniej działające usługi BlockySetup**; bez odpowiedzi demona kończy się
+błędem z czytelnym komunikatem, żeby DNS nie został wyłączony.
 
 Po udanej aktualizacji skrypt sprząta stare kopie silnika: zostawia najnowsze pięć katalogów
 w `/opt/docker-engine-backups/` (domyślnie), a liczbę zmienia zmienna środowiskowa
@@ -972,8 +997,10 @@ nietknięte.
 `--check` odświeża indeksy APT, lecz nie instaluje pakietów ani nie restartuje usług.
 Skrypt wymaga lokalnego Docker CE, systemd i APT; nie migruje instalacji `docker.io`.
 
-Kontrola „brakujących kontenerów" obejmuje wyłącznie cztery usługi BlockySetup: obce kontenery na
-hoście nie blokują aktualizacji silnika.
+Kontrola „brakujących kontenerów" obejmuje wyłącznie cztery usługi BlockySetup (`blocky-db`,
+`blocky`, `blocky-prometheus`, `blocky-grafana`): obce kontenery na hoście nie blokują
+aktualizacji silnika, a skrypt przywraca wyłącznie te cztery usługi, które działały przed
+aktualizacją.
 
 ## Diagnostyka
 

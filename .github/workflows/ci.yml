@@ -30,11 +30,15 @@ jobs:
           sudo apt-get install -y python3-yaml
       - name: Testy jednostkowe (bez roota)
         run: |
-          # Testy silnika (test_engine_update.py) wymagają roota i są uruchamiane
-          # osobnym krokiem, więc tutaj je pomijamy — nie chcemy zbierać ich dwa razy.
+          # Testy silnika (test_engine_update.py) uruchamiamy osobnym krokiem, więc tutaj
+          # je pomijamy — nie chcemy zbierać ich dwa razy. Roota już nie wymagają:
+          # bramkę EUID pomijamy w kopii skryptu, a resztę programów zastępują atrapy.
           modules=$(cd tests && ls test*.py | sed 's/\.py$//' | grep -v '^test_engine_update$')
           PYTHONPATH=tests python3 -m unittest -v $modules
-      - name: Testy update-docker-engine.sh (wymagają roota)
+      - name: Testy update-docker-engine.sh (osobny krok)
+        # Krok z sudo zostaje: to przebieg znany z poprzednich rund na Linuksie. Bez roota
+        # testy też przechodzą (bramka EUID pomijana w kopii skryptu), ale tego wariantu
+        # na CI nie sprawdziliśmy.
         # Pełne środowisko (-E) nie jest potrzebne: skrypt ustawia sam LC_ALL,
         # a jedyne, czego wymaga spoza zmian, to ścieżka do programów (PATH).
         run: sudo env "PATH=$PATH" python3 -m unittest discover -s tests -p 'test_engine_update.py' -v

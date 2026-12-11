@@ -134,8 +134,11 @@ a kolejne listy celów tego samego zadania dostają puste listy, żeby nie zosta
 Kontrola zgodności (`prometheus_target.py --check` oraz ostrzeżenie `update.sh`) porównuje całą
 listę wdrożonych celów: adres z `ports.http` musi być wśród nich, a komunikat wymienia wszystkie.
 Porównanie pliku z repozytorium maskuje najpierw cele zadania `blocky` — maska idzie przez YAML,
-a gdy PyYAML nie ma, przez tekst, ale tylko taki, który nadal daje poprawny YAML. Komentarz po
-`job_name` nie psuje już renderowania.
+a gdy PyYAML nie ma, przez tekst; **bez PyYAML wynik maski tekstowej nie jest walidowany**
+(sprawdzenie, czy tekst nadal jest poprawnym YAML-em, wymaga PyYAML). Plik z powtórzonym
+kluczem YAML zostaje nietknięty: `safe_load` nadpisuje taki klucz bez ostrzeżenia, więc maska
+zatarłaby ślad po nim, a porównanie plików nie zgłosiłoby dryfu. Komentarz po `job_name` nie
+psuje już renderowania.
 
 Nie włączaj `prometheus.enableClientLabel` na instalacji, której `ports.http` jest dostępny z LAN:
 `{clientID}` z DoH podaje klient i nikt go nie uwierzytelnia, więc każdy host w sieci może tworzyć
