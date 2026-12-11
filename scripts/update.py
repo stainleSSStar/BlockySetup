@@ -109,6 +109,19 @@ def install_signal_handlers():
         signal.signal(number, _interrupt)
 
 
+def container_name(container_id):
+    """Aktualna nazwa kontenera po ID (bez wiodącego '/'); None, gdy kontenera nie ma.
+
+    `docker rename` zmienia nazwę, ale zostawia identyfikator: po ID widać, czy kontener
+    zdążył się już przemianować, nawet gdy przerwanie wpadło dokładnie w tym oknie.
+    """
+    try:
+        name = inspect('container', container_id).get('Name') or ''
+    except ValueError:
+        return None
+    return name.lstrip('/') or None
+
+
 def inspect(kind, name):
     try:
         return json.loads(docker(kind, 'inspect', name, capture_output=True, text=True).stdout)[0]
@@ -322,16 +335,19 @@ def prune_history(args):
         # obejmuje też pliki z hasłem, które zostawia restore.sh (`config.yml.pre-restore-*`,
         # `monitoring/mariadb.env.pre-restore-*`), oraz katalog `monitoring.pre-install-*`
         # z instalatora — dokładnie tak, jak robi to retention.py z linii poleceń.
-        removed_config = retention.prune_named(
-            CONFIG_PATH.parent,
-            (retention.CONFIG_BACKUP, retention.CONFIG_RESTORE_COPY, retention.MONITORING_BACKUP),
-            KEEP_CONFIG_BACKUPS)
+        # Wzorca `MONITORING_BACKUP` nie ma już w retention.py — nie wolno na nim polegać.
+        config_patterns = (retention.CONFIG_BACKUP, retention.CONFIG_RESTORE_COPY)
+        monitoring_backup = getattr(retention, 'MONITORING_BACKUP', None)
+        if monitoring_backup is not None:
+            config_patterns += (monitoring_backup,)
+        removed_config = retention.prune_named(CONFIG_PATH.parent, config_patterns, KEEP_CONFIG_BACKUPS)
         # `mariadb.env` leży w podkatalogu `monitoring` obok pliku z hasłem.
         removed_config += retention.prune_named(CONFIG_PATH.parent / 'monitoring',
                                                 retention.CONFIG_RESTORE_COPY,
                                                 KEEP_CONFIG_BACKUPS)
-        removed_safety = retention.prune_named(
-            BACKUP_ROOT, (retention.SAFETY_DIR, retention.MONITORING_BACKUP), KEEP_SAFETY_DIRS)
+        # Katalogi bezpieczeństwa w BACKUP_ROOT to tylko `pre-restore-*` i `pre-migrate-*`:
+        # `monitoring.pre-install-*` powstaje w /opt/blocky, więc tutaj był martwy.
+        removed_safety = retention.prune_named(BACKUP_ROOT, (retention.SAFETY_DIR,), KEEP_SAFETY_DIRS)
         total = len(removed) + len(removed_config) + len(removed_safety)
         if total or removed_containers:
             print(f'Sprzątanie historii: {total} kopii, '
@@ -526,6 +542,25 @@ def ready(name, timeout=600):
     raise RuntimeError(f'{name}: przekroczono czas startu; sprawdź docker logs {name}')
 
 
+def await_stopped(name, timeout=90, interval=1):
+    """Czeka, aż demon naprawdę zatrzyma kontener.
+
+    Przerwane `docker stop` zabija klienta, nie demona: kontener może jeszcze się
+    zatrzymywać, a `docker start` w trakcie zatrzymywania zostawiłby usługę zatrzymaną.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            state = inspect('container', name).get('State') or {}
+        except ValueError:
+            return True
+        if not state.get('Running'):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
 def try_remove(name):
     """Remove a container that a failed create may have left behind; absence is fine."""
     try:
@@ -553,30 +588,44 @@ def restart_policy(container):
     return name
 
 
-def rollback_blocky(previous, created, name, policy='unless-stopped'):
-    """Blocky keeps no migrated state, so returning to the previous container is safe."""
+def rollback_blocky(previous, created, name, policy='unless-stopped', container_id=None):
+    """Blocky keeps no migrated state, so returning to the previous container is safe.
+
+    Nazwa `name` może nadal należeć do nowego kontenera (albo do innego), więc przed
+    powrotem zwalniamy ją. Poprzedni kontener przemianowujemy wg jego ID, a nie wg nazwy
+    archiwalnej, o której zakładamy, że nikt jej nie zmienił.
+    """
     try:
         docker('rm', '-f', created)
     except subprocess.CalledProcessError:
         pass
-    docker('rename', previous, name)
+    current = container_name(container_id) if container_id else None
+    source = current or previous
+    if source != name:
+        try_remove(name)
+        docker('rename', source, name)
     docker('update', f'--restart={policy}', name)
     docker('start', name)
     ready(name)
 
 
-def restore_previous(name, previous, policy, renamed):
+def restore_previous(name, previous, policy, container_id):
     """Wracamy do poprzedniego kontenera po błędzie przed uruchomieniem nowego.
 
     Nowy kontener nie powstał albo nie zapisał do wolumenu, więc powrót jest bezpieczny także
-    dla bazy i Grafany. `renamed` mówi, czy nazwa `name` została już zwolniona: kontenera,
-    który nadal nazywa się `name`, nie wolno usunąć — to on jest poprzednim kontenerem.
+    dla bazy i Grafany. Nazwę poprzedniego kontenera czytamy z jego ID, a nie z kolejności
+    poleceń: przerwanie może wpaść między `docker rename` a następnym krokiem, więc nazwa
+    na dysku nie musi zgadzać się z tą, którą zakładaliśmy. Kontenera, który nadal nazywa
+    się `name`, nie wolno usunąć — to on jest poprzednim kontenerem.
     """
     try:
-        if renamed:
+        current = container_name(container_id)
+        if current is None:
+            raise RuntimeError(f'{name}: poprzedni kontener {previous} zniknął z demona')
+        if current != name:
             # A partially created container can still hold the name; clear it first.
             try_remove(name)
-            docker('rename', previous, name)
+            docker('rename', current, name)
         docker('update', f'--restart={policy}', name)
         docker('start', name)
     except BaseException as error:
@@ -656,6 +705,42 @@ def normalize_config_modes(config_path=CONFIG_PATH, directory=None):
                          'innych użytkowników hosta.') from error
 
 
+def base_permission_problems(base=None, config_path=None, expected_uid=None):
+    """Problemy z właścicielem katalogu konfiguracji i pliku (pusta lista = wszystko w porządku)."""
+    base = Path(base) if base is not None else CONFIG_PATH.parent
+    config_path = Path(config_path) if config_path is not None else CONFIG_PATH
+    expected_uid = EXPECTED_OWNER_UID if expected_uid is None else expected_uid
+    if not base.exists():
+        return []
+    problems = []
+    if base.stat().st_uid != expected_uid:
+        problems.append(f'{base} musi należeć do roota')
+    if config_path.exists() and config_path.stat().st_uid != expected_uid:
+        problems.append(f'{config_path} musi należeć do roota')
+    return problems
+
+
+def check_base_ownership(base=None, config_path=None, expected_uid=None):
+    """Odmawia aktualizacji, gdy katalog konfiguracji nie należy do roota.
+
+    Sprawdzamy to przed `--ensure-deps`: instalacja pakietów zegara zmienia hosta, a przy
+    obcym właścicielu aktualizacji i tak nie będzie.
+    """
+    problems = base_permission_problems(base, config_path, expected_uid)
+    if problems:
+        raise ValueError('; '.join(problems) + ' — aktualizacja wstrzymana')
+    return problems
+
+
+def report_base_ownership(base=None, config_path=None, expected_uid=None):
+    """W trybie `--check` zgłasza właściciela katalogu: aktualizacja byłaby odmówiona."""
+    problems = base_permission_problems(base, config_path, expected_uid)
+    for problem in problems:
+        print(f'Ostrzeżenie: {problem} — aktualizacja zostanie odmówiona.',
+              file=sys.stderr, flush=True)
+    return problems
+
+
 def enforce_base_permissions(base=None, config_path=None, expected_uid=None):
     """Katalog konfiguracji ma należeć do roota i mieć tryb 0700, a config.yml 0644.
 
@@ -665,16 +750,9 @@ def enforce_base_permissions(base=None, config_path=None, expected_uid=None):
     """
     base = Path(base) if base is not None else CONFIG_PATH.parent
     config_path = Path(config_path) if config_path is not None else CONFIG_PATH
-    expected_uid = EXPECTED_OWNER_UID if expected_uid is None else expected_uid
     if not base.exists():
         return
-    problems = []
-    if base.stat().st_uid != expected_uid:
-        problems.append(f'{base} musi należeć do roota')
-    if config_path.exists() and config_path.stat().st_uid != expected_uid:
-        problems.append(f'{config_path} musi należeć do roota')
-    if problems:
-        raise ValueError('; '.join(problems) + ' — nic nie zmieniono')
+    check_base_ownership(base, config_path, expected_uid)
     normalize_config_modes(config_path, base)
 
 # Cel zadania `blocky` w prometheus.yml pochodzi z `ports.http`, a nie z repo: instalator
@@ -814,21 +892,35 @@ def monitoring_drift(repo_root=None, target=MONITORING_PATH):
     return drift
 
 
+def blocky_targets(text):
+    """Wszystkie cele zadania `blocky` z pliku Prometheusa (lista, także gdy API zwraca jeden cel)."""
+    getter = getattr(prometheus_target, 'blocky_targets', None)
+    value = getter(text) if getter is not None else prometheus_target.blocky_target(text)
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return list(value)
+
+
 def warn_prometheus_target(target=MONITORING_PATH, config_path=CONFIG_PATH):
     """Ostrzeżenie: wdrożony cel Prometheusa nie pasuje do ports.http aktywnej konfiguracji."""
     deployed_path = Path(target) / 'prometheus.yml'
     if prometheus_target is None or not deployed_path.is_file() or not Path(config_path).is_file():
         return
     try:
-        deployed = prometheus_target.blocky_target(deployed_path.read_text())
+        deployed = blocky_targets(deployed_path.read_text())
         endpoint = prometheus_target.endpoint_from_config(config_path)
     except (OSError, ValueError) as error:
         print(f'Nie porównano celu Prometheusa z ports.http ({type(error).__name__}).',
               file=sys.stderr, flush=True)
         return
-    if deployed == endpoint:
+    # Porównujemy całą listę celów: `ports.http` musi być wśród wdrożonych adresów,
+    # a ostrzeżenie wymienia wszystkie z nich, nie tylko pierwszy.
+    if endpoint in deployed:
         return
-    print(f'Ostrzeżenie: Prometheus zbiera metryki Blocky z {deployed or "brak"}, a ports.http w '
+    listed = ', '.join(deployed) if deployed else 'brak'
+    print(f'Ostrzeżenie: Prometheus zbiera metryki Blocky z {listed}, a ports.http w '
           f'{config_path} to {endpoint}. Metryki i statystyki znikną, dopóki nie uruchomisz: '
           'bash install.sh --monitoring-only', file=sys.stderr, flush=True)
 
@@ -873,12 +965,8 @@ def main():
             raise ValueError('Inna operacja BlockySetup już działa '
                              '(blokada /run/blockysetup-update.lock). Poczekaj na jej koniec '
                              'albo sprawdź: ps -ef | grep -E "update.py|migrate.py|restore.sh"') from None
-        # Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany; kontrola przed pierwszym
-        # wywołaniem dockera. Tryb --check niczego nie zmienia, więc zegar tylko raportuje; tryb
-        # zapisu doinstalowuje też pakiety zegara (dbus, systemd-timesyncd), których minimalna
-        # instalacja Debiana nie ma. Blokadę bierzemy wcześniej: `--ensure-deps` potrafi
-        # zainstalować pakiety, a hosta nie wolno zmieniać, gdy inna operacja już działa.
-        check_clock(read_only=args.check, ensure_deps=not args.check)
+        # Kontekst Dockera sprawdzamy przed `--ensure-deps`: instalacja pakietów zegara
+        # zmienia hosta, a zdalnym Dockerem i tak nie zaktualizujemy.
         if os.environ.get('DOCKER_HOST') or os.environ.get('DOCKER_CONTEXT'):
             raise ValueError('Aktualizator obsługuje tylko lokalny Docker')
         context = docker('context', 'show', capture_output=True, text=True).stdout.strip()
@@ -886,6 +974,16 @@ def main():
                           capture_output=True, text=True).stdout.strip()
         if endpoint != 'unix:///var/run/docker.sock':
             raise ValueError('Aktualizator wymaga lokalnego /var/run/docker.sock')
+        # Właściciel katalogu konfiguracji pilnujemy przed `--ensure-deps` i przed zmianą
+        # zegara: przy obcym właścicielu aktualizacji nie będzie, więc hosta nie ruszamy.
+        if not args.check:
+            check_base_ownership()
+        # Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany; kontrola przed pierwszą
+        # operacją na kontenerach. Tryb --check niczego nie zmienia, więc zegar tylko raportuje; tryb
+        # zapisu doinstalowuje też pakiety zegara (dbus, systemd-timesyncd), których minimalna
+        # instalacja Debiana nie ma. Blokadę bierzemy wcześniej: `--ensure-deps` potrafi
+        # zainstalować pakiety, a hosta nie wolno zmieniać, gdy inna operacja już działa.
+        check_clock(read_only=args.check, ensure_deps=not args.check)
         if not args.check:
             # SIGTERM i SIGHUP muszą wejść w ścieżkę wycofania: przerwanie w trakcie
             # `docker stop` zostawiłoby zatrzymany kontener i utwardzoną konfigurację,
@@ -941,6 +1039,8 @@ def run_update(args):
             raise ValueError(f'{name}: odmowa obniżenia wersji')
         print(f'{name}: {target}', flush=True)
     if args.check:
+        # Tryb tylko do odczytu: zgłaszamy właściciela katalogu, bo aktualizacja byłaby odmówiona.
+        report_base_ownership()
         return
     # Uprawnienia katalogu konfiguracji pilnujemy niezależnie od tego, czy obraz się zmienia:
     # stara instalacja z katalogiem 0755 wystawia hasło z DSN każdemu lokalnemu użytkownikowi.
@@ -977,6 +1077,10 @@ def run_update(args):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     backup = Path(BACKUP_ROOT) / stamp
     backup.mkdir(parents=True, mode=0o700)
+    # `mkdir(mode=...)` działa tylko dla świeżo utworzonych katalogów: istniejący
+    # /opt/blocky-backups mógł mieć 0755, a trzyma kopie config.yml z hasłem.
+    os.chmod(Path(BACKUP_ROOT), 0o700)
+    os.chmod(backup, 0o700)
     # Kopia powstaje przed utwardzeniem pprof: ma zawierać konfigurację operatora, nie naszą zmianę.
     shutil.copytree('/opt/blocky', backup / 'config')
     for i, mount in enumerate(containers['blocky']['Mounts']):
@@ -1020,11 +1124,14 @@ def run_update(args):
         policy = restart_policy(containers[name])
         print(f'Aktualizacja {name}...', flush=True)
         TOUCHED_SERVICES = True
+        stop_requested = False
         try:
             # Zatrzymanie należy do tej samej osłony co kopiowanie danych: przerwanie w
             # trakcie `docker stop` (albo błąd demona) zostawiłoby zatrzymany kontener i
             # utwardzoną konfigurację, której stary Blocky jeszcze nie zna.
+            stop_requested = True
             docker('stop', '--timeout', '60', name)
+            stop_requested = False
             # These copies are made while the writers are stopped; safe for migration rollback.
             if name in ('blocky-db', 'blocky-grafana'):
                 size = data_sizes.get(name)
@@ -1038,26 +1145,29 @@ def run_update(args):
                 # jest własnością roota i odtworzony wolumen nie wstaje pod użytkownikiem obrazu.
                 docker('cp', '-a', f'{name}:{SERVICES[name][1]}', str(backup / (name + '-data')))
                 marker.write_text('complete\n')
-        except BaseException:
+        except BaseException as error:
             # Nieudana kopia nie może zostawić pełnego dysku ani półproduktu w katalogu kopii.
             shutil.rmtree(backup / (name + '-data'), ignore_errors=True)
             revert_hardening()
+            # Przerwane `docker stop` zabija klienta, nie demona: kontener może jeszcze się
+            # zatrzymywać, a `docker start` w trakcie zatrzymywania zostawiłby go zatrzymanym.
+            if stop_requested and isinstance(error, UpdateInterrupted):
+                await_stopped(name)
             # Zatrzymany kontener wraca do pracy: inaczej usługa leży do ręcznego startu.
             restart_stopped(name)
             raise
         # Całe okno od zmiany nazwy do utworzenia kontenera musi mieć powrót: błąd w połowie
         # zostawiłby usługę zatrzymaną pod nazwą archiwalną, bez kontenera o nazwie `name`.
-        renamed = False
+        container_id = containers[name]['Id']
         try:
             docker('rename', name, previous)
-            renamed = True
             # Archiwalny kontener nie może wstać razem z nowym po restarcie hosta.
             docker('update', '--restart=no', previous)
             created = create_container(name, payloads[name], api)
         except BaseException:
             # Nowy kontener nie zapisał do wolumenu: powrót do poprzedniego jest bezpieczny.
             revert_hardening()
-            restore_previous(name, previous, policy, renamed)
+            restore_previous(name, previous, policy, container_id)
             raise
         stage = 'kontroli gotowości'
         try:
@@ -1071,7 +1181,7 @@ def run_update(args):
             revert_hardening()
             if name == 'blocky':
                 try:
-                    rollback_blocky(previous, created, name, policy)
+                    rollback_blocky(previous, created, name, policy, container_id)
                 except BaseException:
                     print(f'Blocky nie przeszedł {stage}, a powrót do {previous} też się '
                           f'nie powiódł. Kopia: {backup}', file=sys.stderr)

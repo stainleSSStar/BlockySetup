@@ -26,13 +26,15 @@ REAL_DUMP = (b'-- MariaDB dump 11.4.13-MariaDB\n'
 
 def container(name):
     repo, target, volume = u.SERVICES[name]
+    # Każda usługa ma własny identyfikator: `docker rename` go nie zmienia.
+    identifier = (name.encode().hex() + '0' * 64)[:64]
     mounts = [{'Type': 'volume', 'Name': volume, 'Source': '/docker/' + volume,
                'Destination': target, 'RW': True}]
     if name == 'blocky':
         mounts += [{'Type': 'bind', 'Source': '/opt/blocky/config.yml', 'Destination': '/app/config.yml', 'RW': False},
                    {'Type': 'bind', 'Source': '/root/blocky', 'Destination': '/app/lists', 'RW': False}]
-    return {'Id': 'a' * 64, 'Image': 'sha256:old-' + name,
-            'Config': {'Image': repo + ':1.2.3', 'Hostname': 'a' * 12,
+    return {'Id': identifier, 'Image': 'sha256:old-' + name,
+            'Config': {'Image': repo + ':1.2.3', 'Hostname': identifier[:12],
                        'Env': ['SECRET=keep-me', 'TZ=Europe/Warsaw'], 'Cmd': ['--custom'],
                        'Entrypoint': ['/old'], 'Labels': {}},
             'HostConfig': {'NetworkMode': 'bridge' if name == 'blocky-db' else 'host',
@@ -389,7 +391,7 @@ class UpdateTests(unittest.TestCase):
                  dns=(True, 'example.com: 1 rekord(ów) w odpowiedzi'), dns_after=None, pprof_backup=None,
                  create_failure_for=None, dump_content=None, restore_config_failure=False,
                  cp_failure_for=None, return_markers=False, stop_failure=False,
-                 stop_interrupt=False):
+                 stop_interrupt=False, rename_interrupt=False):
         calls = []
         containers = {name: container(name) for name in u.SERVICES}
         failed = set()
@@ -397,6 +399,17 @@ class UpdateTests(unittest.TestCase):
         self.restored = []
         events = []
         self.events = events
+        self.violations = []
+        self.state_reads = 0
+        self.backup_root_mode = None
+        # `docker rename` zmienia nazwę, ale identyfikator zostaje: po ID widać, gdzie
+        # kontener jest naprawdę, nawet po przerwaniu w trakcie zmiany nazwy.
+        ids = {name: containers[name]['Id'] for name in u.SERVICES}
+        service_by_id = {ids[name]: name for name in u.SERVICES}
+        current_name = {identifier: name for name, identifier in ids.items()}
+        name_to_id = dict(ids)
+        # Usługa, którą demon właśnie zatrzymuje: pierwszy odczyt stanu widzi jeszcze "running".
+        finishing = {}
         # Pierwsze wywołanie to stan przed wymianą, drugie po niej, kolejne po ewentualnym powrocie.
         dns_results = [dns, dns_after or dns]
 
@@ -415,17 +428,54 @@ class UpdateTests(unittest.TestCase):
 
         def fake_inspect(kind, name):
             if kind == 'container':
-                return containers[name]
+                identifier = name_to_id.get(name)
+                if identifier is None and name in current_name:
+                    identifier = name
+                if identifier is None:
+                    raise ValueError(f'Nie znaleziono container: {name}')
+                service = service_by_id[identifier]
+                data = containers[service]
+                state = dict(data['State'])
+                if service in finishing:
+                    self.state_reads += 1
+                    if finishing[service] > 0:
+                        finishing[service] -= 1
+                    else:
+                        del finishing[service]
+                        state['Running'] = False
+                return dict(data, Id=identifier, Name='/' + current_name[identifier], State=state)
             is_old = name.startswith('sha256:old-')
             return {'Id': name if is_old else ('sha256:old-' + next(n for n, (repo, _, _) in u.SERVICES.items() if name.startswith(repo + ':'))) if unchanged else 'sha256:new', 'Config': {}}
 
         def fake_docker(*args, **kwargs):
             calls.append(args)
-            if args[0] == 'stop' and stop_failure:
-                raise subprocess.CalledProcessError(1, args)
-            if args[0] == 'stop' and stop_interrupt:
-                # Sygnał w trakcie zatrzymywania: skrypt ma wejść w ścieżkę wycofania.
-                u.signal.getsignal(u.signal.SIGTERM)(u.signal.SIGTERM, None)
+            if args[0] == 'rename':
+                old, new = args[1], args[2]
+                if rename_failure and new.startswith(old + '-before-'):
+                    raise subprocess.CalledProcessError(1, args)
+                if rollback_failure and old.startswith(new + '-before-'):
+                    raise subprocess.CalledProcessError(1, args)
+                identifier = name_to_id.pop(old, None)
+                if identifier is not None:
+                    name_to_id[new] = identifier
+                    current_name[identifier] = new
+                    if rename_interrupt and new.startswith(old + '-before-'):
+                        # Sygnał tuż po zmianie nazwy: nazwa kontenera już się zmieniła.
+                        u.signal.getsignal(u.signal.SIGTERM)(u.signal.SIGTERM, None)
+            if args[0] == 'rm':
+                identifier = name_to_id.pop(args[-1], None)
+                if identifier is not None:
+                    current_name.pop(identifier, None)
+            if args[0] == 'stop':
+                if stop_failure:
+                    raise subprocess.CalledProcessError(1, args)
+                if stop_interrupt:
+                    # Sygnał w trakcie zatrzymywania: skrypt ma wejść w ścieżkę wycofania.
+                    finishing[args[-1]] = 1
+                    u.signal.getsignal(u.signal.SIGTERM)(u.signal.SIGTERM, None)
+            if args[0] == 'start' and args[1] in finishing:
+                # Start w trakcie zatrzymywania: usługa zostałaby zatrzymana.
+                self.violations.append(args[1])
             if args[:3] == ('exec', 'blocky-db', 'mariadbd'):
                 return types.SimpleNamespace(stdout='mariadbd Ver 11.4.13-MariaDB')
             if args[0] == 'run' and validate_failure:
@@ -438,12 +488,7 @@ class UpdateTests(unittest.TestCase):
                 kwargs['stdout'].write(REAL_DUMP if dump_content is None else dump_content)
             if cp_failure_for and args[0] == 'cp' and args[2].startswith(cp_failure_for + ':'):
                 raise subprocess.CalledProcessError(1, args)
-            # Zmiana nazwy w przód (`name` -> `name-before-STAMP`) i powrót (`name-before-STAMP` -> `name`).
-            if rename_failure and args[0] == 'rename' and args[2].startswith(args[1] + '-before-'):
-                raise subprocess.CalledProcessError(1, args)
             if policy_failure and args[:2] == ('update', '--restart=no'):
-                raise subprocess.CalledProcessError(1, args)
-            if rollback_failure and args[0] == 'rename' and args[1].startswith(args[2] + '-before-'):
                 raise subprocess.CalledProcessError(1, args)
             return types.SimpleNamespace(stdout='1.51')
 
@@ -464,6 +509,8 @@ class UpdateTests(unittest.TestCase):
             return pprof_backup
 
         with tempfile.TemporaryDirectory() as directory:
+            # Katalog kopii z poprzedniej instalacji bywa 0755 — aktualizator ma go zamknąć.
+            os.chmod(directory, 0o755)
             real_path = Path
 
             def fake_path(path):
@@ -478,12 +525,14 @@ class UpdateTests(unittest.TestCase):
                  patch.object(u, 'ready', side_effect=fake_ready), \
                  patch.object(u, 'dns_status', side_effect=fake_dns_status), \
                  patch.object(u, 'harden_pprof', side_effect=fake_harden_pprof), \
-                 patch.object(u, 'restore_config', side_effect=fake_restore_config):
+                 patch.object(u, 'restore_config', side_effect=fake_restore_config), \
+                 patch.object(u.time, 'sleep'):
                 args = types.SimpleNamespace(check=False, allow_major=allow_major)
                 if (backup_failure or validate_failure or create_failure or create_failure_for
                         or ready_failure or ready_failure_for or expect_failure or rename_failure
                         or policy_failure or rollback_failure or cp_failure_for
-                        or restore_config_failure or stop_failure or stop_interrupt):
+                        or restore_config_failure or stop_failure or stop_interrupt
+                        or rename_interrupt):
                     with self.assertRaises((subprocess.CalledProcessError, RuntimeError, ValueError,
                                            u.UpdateInterrupted)) as caught:
                         u.run_update(args)
@@ -496,6 +545,7 @@ class UpdateTests(unittest.TestCase):
             if backup_path is not None:
                 markers = {item.name: item.read_text().strip() for item in backup_path.glob('*.scope')}
             scope_value = markers.get('mariadb.sql.scope')
+            self.backup_root_mode = os.stat(directory).st_mode & 0o777
         if return_markers:
             return calls, markers
         return (calls, scope_value) if return_scope else calls
@@ -688,9 +738,12 @@ class UpdateTests(unittest.TestCase):
                 patch.object(u, 'get_json', side_effect=fake_json), \
                 patch.object(u, 'open', mock_open()), \
                 patch.object(u.fcntl, 'flock'), \
+                patch.object(u, 'report_base_ownership') as report, \
                 patch.object(u.sys, 'argv', ['update.py', '--check']):
             u.main()
         clock.assert_called_once_with(read_only=True, ensure_deps=False)
+        # Tryb --check zgłasza właściciela katalogu konfiguracji.
+        report.assert_called_once()
         self.assertFalse(any(call[0] in ('pull', 'stop', 'rename', 'start', 'run', 'cp')
                              for call in calls))
 
@@ -958,7 +1011,7 @@ class UpdateTests(unittest.TestCase):
             ('named', Path('/opt/blocky'),
              ('config-pattern', 'restore-copy-pattern', 'monitoring-pattern'), 5),
             ('named', Path('/opt/blocky/monitoring'), 'restore-copy-pattern', 5),
-            ('named', '/opt/blocky-backups', ('safety-pattern', 'monitoring-pattern'), 3)])
+            ('named', '/opt/blocky-backups', ('safety-pattern',), 3)])
 
     def test_prune_history_removes_restore_copies_and_the_monitoring_backup(self):
         sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
@@ -1100,6 +1153,159 @@ class UpdateTests(unittest.TestCase):
                 u.enforce_base_permissions(base=base, config_path=base / 'config.yml',
                                           expected_uid=os.geteuid() + 1)
             self.assertIn('root', str(caught.exception))
+
+
+    def test_interrupted_rename_is_recovered_by_container_id(self):
+        previous_handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        self.addCleanup(signal.signal, signal.SIGTERM, previous_handlers[0])
+        self.addCleanup(signal.signal, signal.SIGHUP, previous_handlers[1])
+        u.install_signal_handlers()
+        calls = self.simulate(rename_interrupt=True)
+        renames = [call for call in calls if call[0] == 'rename']
+        # Sygnał wpadł tuż po `docker rename`: powrót musi odnaleźć kontener po ID,
+        # bo nazwa archiwalna to jedyne, co o nim wtedy wiemy.
+        self.assertTrue(any(call[1].startswith('blocky-db-before-') and call[2] == 'blocky-db'
+                            for call in renames))
+        self.assertIn(('start', 'blocky-db'), calls)
+
+    def test_interrupted_stop_waits_until_the_container_really_stops(self):
+        marker = Path('/tmp/config.yml.backup-test')
+        previous_handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        self.addCleanup(signal.signal, signal.SIGTERM, previous_handlers[0])
+        self.addCleanup(signal.signal, signal.SIGHUP, previous_handlers[1])
+        u.install_signal_handlers()
+        calls = self.simulate(stop_interrupt=True, pprof_backup=marker)
+        self.assertEqual(self.restored, [marker])
+        self.assertIn(('start', 'blocky-db'), calls)
+        # Start w trakcie zatrzymywania zostawiłby usługę zatrzymaną.
+        self.assertEqual(self.violations, [])
+        self.assertGreater(self.state_reads, 0)
+
+    def test_owner_mismatch_is_reported_in_check_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / 'blocky'
+            base.mkdir()
+            (base / 'config.yml').write_text('ports: {dns: 53, http: 4000}\n')
+            with patch.object(u, 'CONFIG_PATH', base / 'config.yml'), \
+                    patch.object(u, 'EXPECTED_OWNER_UID', os.geteuid() + 1), \
+                    patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+                problems = u.report_base_ownership()
+            self.assertEqual(len(problems), 2)
+            self.assertIn('musi należeć do roota', stderr.getvalue())
+            self.assertIn('odmówiona', stderr.getvalue())
+
+    def test_owner_mismatch_does_not_claim_that_nothing_changed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / 'blocky'
+            base.mkdir()
+            (base / 'config.yml').write_text('ports: {dns: 53, http: 4000}\n')
+            with self.assertRaises(ValueError) as caught:
+                u.enforce_base_permissions(base=base, config_path=base / 'config.yml',
+                                          expected_uid=os.geteuid() + 1)
+        # `check_clock --ensure-deps` mógł zainstalować pakiety: komunikat nie może
+        # twierdzić, że hosta nie ruszyliśmy.
+        self.assertNotIn('nic nie zmieniono', str(caught.exception))
+        self.assertIn('wstrzymana', str(caught.exception))
+
+    def test_remote_docker_context_is_refused_before_packages_are_installed(self):
+        def fake_docker(*args, **kwargs):
+            if args[:2] == ('context', 'show'):
+                return types.SimpleNamespace(stdout='default')
+            if args[:2] == ('context', 'inspect'):
+                return types.SimpleNamespace(stdout='tcp://192.168.1.5:2375')
+            return types.SimpleNamespace(stdout='')
+
+        with patch.object(u.os, 'geteuid', return_value=0), \
+                patch.object(u, 'check_clock') as clock, \
+                patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u, 'open', mock_open()), \
+                patch.object(u.fcntl, 'flock'), \
+                patch.object(u.sys, 'argv', ['update.py']):
+            with self.assertRaises(ValueError) as caught:
+                u.main()
+        self.assertIn('lokalnego /var/run/docker.sock', str(caught.exception))
+        clock.assert_not_called()
+
+    def test_owner_is_checked_before_the_clock_installs_packages(self):
+        order = []
+
+        def fake_docker(*args, **kwargs):
+            if args[:2] == ('context', 'show'):
+                return types.SimpleNamespace(stdout='default')
+            if args[:2] == ('context', 'inspect'):
+                return types.SimpleNamespace(stdout='unix:///var/run/docker.sock')
+            return types.SimpleNamespace(stdout='')
+
+        with patch.object(u.os, 'geteuid', return_value=0), \
+                patch.object(u, 'check_clock', side_effect=lambda **kwargs: order.append('clock')), \
+                patch.object(u, 'check_base_ownership', side_effect=lambda **kwargs: order.append('owner')), \
+                patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u, 'run_update', side_effect=lambda args: order.append('update')), \
+                patch.object(u, 'open', mock_open()), \
+                patch.object(u.fcntl, 'flock'), \
+                patch.object(u.sys, 'argv', ['update.py']):
+            u.main()
+        # Właściciela katalogu pilnujemy przed `--ensure-deps`: instalacja pakietów zegara
+        # zmienia hosta, a przy obcym właścicielu aktualizacji nie będzie.
+        self.assertEqual(order, ['owner', 'clock', 'update'])
+
+    def test_backup_root_is_closed_to_other_users(self):
+        self.simulate()
+        self.assertEqual(self.backup_root_mode, 0o700)
+
+    def test_prometheus_warning_compares_the_whole_target_list(self):
+        template = ("scrape_configs:\n  - job_name: blocky\n    static_configs:\n"
+                    "      - targets: ['127.0.0.1:4000', '192.168.1.5:4000']\n")
+        with tempfile.TemporaryDirectory() as directory:
+            live = Path(directory) / 'prometheus.yml'
+            live.write_text(template)
+            config = Path(directory) / 'config.yml'
+            config.write_text('ports:\n  dns: 53\n  http: 192.168.1.5:4000\n')
+            # Endpoint jest drugim celem na liście: sama pierwsza pozycja nie może
+            # powodować ostrzeżenia.
+            with patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+                u.warn_prometheus_target(target=Path(directory), config_path=config)
+            self.assertEqual(stderr.getvalue(), '')
+            # Endpoint zniknął z listy: ostrzeżenie wymienia wszystkie wdrożone cele.
+            live.write_text(template.replace(", '192.168.1.5:4000'", ''))
+            with patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+                u.warn_prometheus_target(target=Path(directory), config_path=config)
+            self.assertIn('127.0.0.1:4000', stderr.getvalue())
+            self.assertIn('192.168.1.5:4000', stderr.getvalue())
+
+    def test_rollback_frees_the_name_before_returning_to_the_previous_container(self):
+        calls = []
+
+        def fake_docker(*args, **kwargs):
+            calls.append(args)
+            return types.SimpleNamespace(stdout='')
+
+        previous = 'blocky-before-20260101T000000Z'
+        with patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u, 'container_name', return_value=previous), \
+                patch.object(u, 'ready'):
+            u.rollback_blocky(previous, 'new-id', 'blocky', 'unless-stopped', 'a' * 64)
+        removals = [index for index, call in enumerate(calls) if call[0] == 'rm']
+        renames = [index for index, call in enumerate(calls) if call[0] == 'rename']
+        self.assertTrue(removals and renames)
+        # Nazwa `blocky` musi być wolna, zanim poprzedni kontener ją przejmie.
+        self.assertLess(removals[-1], renames[-1])
+        self.assertEqual(calls[renames[-1]], ('rename', previous, 'blocky'))
+
+    def test_rollback_does_not_rename_the_container_onto_itself(self):
+        calls = []
+
+        def fake_docker(*args, **kwargs):
+            calls.append(args)
+            return types.SimpleNamespace(stdout='')
+
+        with patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u, 'container_name', return_value='blocky'), \
+                patch.object(u, 'ready'):
+            u.rollback_blocky('blocky-before-20260101T000000Z', 'new-id', 'blocky',
+                              'unless-stopped', 'a' * 64)
+        self.assertFalse(any(call[0] == 'rename' for call in calls))
+        self.assertIn(('start', 'blocky'), calls)
 
 
 if __name__ == '__main__':
