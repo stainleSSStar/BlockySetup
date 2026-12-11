@@ -367,6 +367,11 @@ abort_run() {
         if docker inspect blocky-db >/dev/null 2>&1 &&
             [[ $(docker inspect --format '{{.State.Running}}' blocky-db 2>/dev/null) == true ]]; then
             echo "Baza działa na kontenerze blocky-db; archiwalny $name zostaje zatrzymany." >&2
+            # Nazwa zostaje w dzienniku odzysku: następny przebieg ma dokończyć
+            # odzysku. Bez tego wpisu plik dziennika znikał (pusta lista `journal_left`),
+            # a kolejny przebieg pomija ścieżkę odzysku, bo `blocky-db` już istnieje —
+            # archiwum zostawało zatrzymane na zawsze.
+            journal_left="$journal_left $name"
             continue
         fi
         # Nazwa trafia na listę przed `docker stop`, więc kontener może wciąż działać
@@ -379,6 +384,10 @@ abort_run() {
             # kontener naprawdę działa, zostawiamy go w spokoju.
             if ! wait_container_stopped "$name"; then
                 echo "Kontener $name wciąż działa — zostawiam go w spokoju." >&2
+                # Nazwa zostaje w dzienniku odzysku: stanu kontenera nie
+                # potwierdziliśmy do końca, więc następny przebieg musi go jeszcze
+                # sprawdzić. Bez tego wpisu dziennik znikał i droga odzysku ginęła.
+                journal_left="$journal_left $name"
                 continue
             fi
         fi
@@ -738,7 +747,15 @@ if docker container inspect blocky >/dev/null 2>&1; then
 fi
 if ! $blocky_running && ! $blocky_exists && [[ $mode == all ]]; then
     # Bez potoku: `ss | grep -q` potrafi zakończyć się kodem 141 (SIGPIPE) przy pipefail.
-    if [[ -n $(ss -H -lntup '( sport = :53 or sport = :4000 )') ]]; then
+    # Kod wyjścia `ss` sprawdzamy osobno: błąd narzędzia z pustym wynikiem to nie
+    # „port wolny", tylko stan nieznany — wtedy odmawiamy, zamiast zakładać,
+    # że port 53 albo 4000 jest wolny.
+    if ! ss_list=$(ss -H -lntup '( sport = :53 or sport = :4000 )'); then
+        echo 'Nie udało się sprawdzić portów 53 i 4000 (błąd programu ss). '\
+             'Sprawdź, czy iproute2 działa, i spróbuj ponownie.' >&2
+        exit 1
+    fi
+    if [[ -n $ss_list ]]; then
         echo 'Port 53 lub 4000 zajęty. Rozwiąż konflikt przed instalacją.'; exit 1
     fi
 fi
@@ -767,16 +784,30 @@ fi
 # hasło nigdy jej nie zastąpi, a instalator twierdziłby, że stare zachowano. Bez pliku
 # z hasłem odmawiamy — tak jak migrate.py.
 grafana_existed=false
-if docker inspect blocky-grafana >/dev/null 2>&1; then
-    grafana_existed=true
+grafana_volume_exists=false
+# Kontener i wolumen sprawdzamy osobno: kontener można usunąć, a dane (wraz z
+# hasłem administratora w bazie Grafany) zostają w wolumenie blocky_grafana_data.
+# Sam kontener zniknął — hasło administratora wciąż tam jest.
+grafana_check() {
+    if docker inspect blocky-grafana >/dev/null 2>&1; then
+        grafana_existed=true
+    fi
+    if docker volume inspect blocky_grafana_data >/dev/null 2>&1; then
+        grafana_volume_exists=true
+    fi
+    if ! $grafana_existed && ! $grafana_volume_exists; then
+        return 0
+    fi
     if [[ ! -f $monitoring/grafana.env ]] ||
         ! grep -qE '^GF_SECURITY_ADMIN_PASSWORD=.+$' "$monitoring/grafana.env"; then
-        echo 'Grafana już istnieje, a /opt/blocky/monitoring/grafana.env nie zawiera hasła '\
-             'administratora: hasła w bazie Grafany nie da się odzyskać, a nowe niczego '\
-             'w niej nie zmieni.' >&2
+        echo 'Grafana już istnieje (zachowany wolumen blocky_grafana_data), a '\
+             '/opt/blocky/monitoring/grafana.env nie zawiera hasła administratora: hasła '\
+             'w bazie Grafany nie da się odzyskać, a nowe niczego w niej nie zmieni. '\
+             'Usuń wolumen blocky_grafana_data, jeśli chcesz zacząć od nowa.' >&2
         exit 1
     fi
-fi
+}
+grafana_check
 
 credentials_args=(credentials --directory "$monitoring")
 # Stan katalogu danych decyduje, czy MariaDB inicjalizuje się od zera (wtedy
@@ -829,8 +860,23 @@ try:
     spec = importlib.util.spec_from_file_location('retention', sys.argv[2])
     retention = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(retention)
-    env = dict(line.split("=", 1) for line in Path(sys.argv[1]).read_text().splitlines()
-               if line and not line.startswith("#"))
+    # Plik env czytamy sami: `dict(...)` brałby ostatni wpis przy duplikacie, a dwa
+    # różne hasła w jednym pliku to stan nieznany — hasło bazy musi być
+    # jednoznaczne. Duplikat klucza hasła odrzucamy PRZED pierwszą komendą
+    # mutującą (`docker stop`), więc odmowa nie zostawia zatrzymanych kontenerów.
+    env = {}
+    password_keys = ("MARIADB_PASSWORD", "MARIADB_ROOT_PASSWORD")
+    for number, line in enumerate(Path(sys.argv[1]).read_text().splitlines(), start=1):
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            sys.exit(f"Plik {sys.argv[1]} ma w linii {number} wpis bez '=' — "
+                     "nie umiem odczytać hasła bazy.")
+        key, value = line.split("=", 1)
+        if key in password_keys and key in env:
+            sys.exit(f"Plik {sys.argv[1]} zawiera dwa przypisania {key} — hasło bazy "
+                     "musi być jednoznaczne. Usuń duplikat i spróbuj ponownie.")
+        env[key] = value
     names = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"],
                            capture_output=True, text=True, check=True).stdout.split()
     pattern = re.compile(r"^blocky-db-before-(\d{8}T\d{6,18})Z$")
@@ -868,7 +914,11 @@ try:
         if not any(mount.get("Type") == "volume" and mount.get("Name") == "blocky_db_data"
                    and mount.get("Destination") == "/var/lib/mysql" for mount in mounts):
             continue
-        matched.append((name, bool((info.get("State") or {}).get("Running"))))
+        # Polityka restartu archiwum: `always` (ustawiona ręcznie) kazałaby mu
+        # wstać po restarcie demona obok nowej bazy na tym samym wolumenie.
+        # Brak odczytanej polityki to też „nie `no`" — wtedy autostart wyłączamy.
+        policy = ((info.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name") or ""
+        matched.append((name, bool((info.get("State") or {}).get("Running")), policy))
     if not matched:
         sys.exit("Żaden zachowany kontener bazy nie ma hasła z mariadb.env i wolumenu "
                  "blocky_db_data w /var/lib/mysql. Nie odtwarzam bazy automatycznie.")
@@ -876,7 +926,7 @@ try:
     # nowy MariaDB nie dostał tego samego datadiru.
     # Nazwy zatrzymywanych kontenerów zapisujemy: przy wycofaniu trzeba je podnieść,
     # bo następca mógł jeszcze nie powstać.
-    for name, running in matched:
+    for name, running, policy in matched:
         if running:
             # Nazwę zapisujemy PRZED zatrzymaniem: `docker stop` może zwrócić błąd po
             # faktycznym zatrzymaniu kontenera (przerwane połączenie z demonem, sygnał),
@@ -888,17 +938,18 @@ try:
                     stream.flush()
                     os.fsync(stream.fileno())
             subprocess.run(["docker", "stop", "--timeout", "60", name], check=True)
-            # Zatrzymane archiwum nie może wstać samo po restarcie demona: z polityką
-            # `always` (ustawioną ręcznie) wstałoby obok nowej bazy na tym samym
-            # wolumenie. Wyłączamy autostart; wycofanie przywraca `unless-stopped`
-            # po podniesieniu. Niepowodzenie = odmowa: nazwa jest już w dzienniku,
-            # więc wycofanie podniesie archiwum z powrotem.
+        # Archiwum nie może wstać samo po restarcie demona: z polityką `always`
+        # (ustawioną ręcznie) wstałoby obok nowej bazy na tym samym wolumenie.
+        # Dotyczy to KAŻDEGO dopasowanego archiwum — także tego, które już stało:
+        # `docker stop` niczego w nim nie zmienia, a autostart zostawiony w stanie
+        # `always` podniósłby je po restarcie demona. Wyłączamy autostart; wycofanie
+        # przywraca `unless-stopped` po podniesieniu. Niepowodzenie = odmowa.
+        if policy != "no":
             try:
                 subprocess.run(["docker", "update", "--restart=no", name], check=True)
             except subprocess.CalledProcessError:
-                sys.exit(f"Nie udało się wyłączyć autostartu archiwalnego kontenera bazy {name} "
-                         f"(kontener został zatrzymany). Wyłącz go ręcznie: "
-                         f"docker update --restart=no {name}")
+                sys.exit(f"Nie udało się wyłączyć autostartu archiwalnego kontenera bazy {name}. "
+                         f"Wyłącz go ręcznie: docker update --restart=no {name}")
     print(matched[0][0])
 except Exception as error:
     sys.exit(f"Nie udało się sprawdzić zachowanych kontenerów bazy ({type(error).__name__}).")
@@ -932,7 +983,13 @@ for item in blocky-db:3307 blocky-prometheus:9090 blocky-grafana:3001; do
         [[ $(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
         continue
     fi
-    if [[ -n $(ss -H -lntup "( sport = :$port )") ]]; then
+    if ! ss_list=$(ss -H -lntup "( sport = :$port )"); then
+        # Błąd `ss` to stan nieznany, nie wolny port: bez potwierdzenia
+        # nie wolno zakładać, że port jest wolny.
+        echo "Nie udało się sprawdzić portu $port (błąd programu ss). Sprawdź, czy iproute2 działa, i spróbuj ponownie." >&2
+        exit 1
+    fi
+    if [[ -n $ss_list ]]; then
         # Port 3307 może trzymać nasz własny kontener bazy (np. archiwalny podniesiony
         # przy wycofaniu): to nie obca usługa, tylko BlockySetup.
         running_names=$(docker ps --format '{{.Names}}' 2>/dev/null || true)
@@ -1560,6 +1617,10 @@ fi
 echo 'Gotowe. Grafana: http://IP_RPI:3001 — login admin.'
 if $grafana_existed; then
     echo 'Istniejąca Grafana: zachowano dotychczasowe hasło i dane.'
+elif $grafana_volume_exists; then
+    echo 'Grafana: zachowany wolumen blocky_grafana_data (kontenera nie było) — hasło '\
+         'administratora zostało w bazie Grafany, a hasło z /opt/blocky/monitoring/grafana.env '\
+         'może do niej nie pasować.'
 else
     echo 'Nowa instalacja: hasło w /opt/blocky/monitoring/grafana.env (GF_SECURITY_ADMIN_PASSWORD).'
 fi

@@ -1123,6 +1123,7 @@ case "$1" in
     [ "$FAKE_VOLUME" = missing ] && exit 1
     case "$*" in
       *'{{.Mountpoint}}'*) echo "${FAKE_MOUNTPOINT-}" ;;
+      *blocky_grafana_data*) [ "$FAKE_GRAFANA_VOLUME" = present ] || exit 1 ;;
     esac
     exit 0 ;;
 esac
@@ -1636,8 +1637,8 @@ class InstallFixTests(unittest.TestCase):
     def test_missing_grafana_password_with_existing_grafana_is_refused(self):
         self.fake('docker', DOCKER_FAKE)
         (self.folder / 'blocky-grafana.exists').write_text('')
-        fragment = region(self.script, 'grafana_existed=false',
-                          '        exit 1\n    fi\nfi\n')
+        fragment = (function(self.script, 'grafana_check')
+                    + '\ngrafana_existed=false\ngrafana_volume_exists=false\ngrafana_check\n')
         monitoring = self.folder / 'monitoring'
         monitoring.mkdir(exist_ok=True)
         result = self.run_bash(fragment,
@@ -1802,20 +1803,23 @@ class InstallVerifierFixTests(unittest.TestCase):
         return subprocess.run(['bash', '-c', preamble + body],
                               env=self.env(**fakes), capture_output=True, text=True)
 
-    def container_json(self, running=False):
+    def container_json(self, running=False, policy='always'):
         return {'Config': {'Env': ['MARIADB_PASSWORD=secret', 'MARIADB_USER=blocky',
                                    'MARIADB_DATABASE=blocky']},
+                'HostConfig': {'RestartPolicy': {'Name': policy}},
                 'Mounts': [{'Type': 'volume', 'Name': 'blocky_db_data',
                             'Destination': '/var/lib/mysql'}],
                 'State': {'Running': running}}
 
-    def run_db_recovery(self, names, stopped_file, docker_body):
+    def run_db_recovery(self, names, stopped_file, docker_body, running=True, policy='always',
+                        env_content='MARIADB_PASSWORD=secret\n'):
         self.fake('docker', docker_body)
         (self.folder / 'names').write_text('\n'.join(names) + '\n')
         for name in names:
-            (self.folder / f'{name}.json').write_text(json.dumps([self.container_json(running=True)]))
+            (self.folder / f'{name}.json').write_text(
+                json.dumps([self.container_json(running=running, policy=policy)]))
         env_file = self.folder / 'mariadb.env'
-        env_file.write_text('MARIADB_PASSWORD=secret\n')
+        env_file.write_text(env_content)
         return subprocess.run(
             [sys.executable, '-', str(env_file), str(ROOT / 'scripts' / 'retention.py'),
              'recover-data', str(stopped_file)],
@@ -1861,6 +1865,57 @@ class InstallVerifierFixTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('Nie udało się wyłączyć autostartu archiwalnego kontenera bazy', result.stderr)
         self.assertIn(name, stopped.read_text())
+
+    def test_a_stopped_archive_with_autostart_loses_it(self):
+        # Archiwum, które już stało, też musi stracić autostart: `docker stop` niczego
+        # w nim nie zmienia, a z polityką `always` wstałoby po restarcie demona obok
+        # nowej bazy na tym samym wolumenie.
+        stopped = self.folder / 'stopped.txt'
+        name = 'blocky-db-before-20260101T000000Z'
+        result = self.run_db_recovery([name], stopped, DOCKER_FAKE,
+                                      running=False, policy='always')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertIn(f'docker update --restart=no {name}', calls)
+        # Kontener już stał: zatrzymywać go nie było po co.
+        self.assertNotIn(f'docker stop --timeout 60 {name}', calls)
+        # Dziennik dotyczy tylko faktycznie zatrzymanych kontenerów.
+        self.assertFalse(stopped.exists() and stopped.read_text().strip())
+
+    def test_an_archive_without_autostart_is_left_alone(self):
+        # Polityka `no` to już wyłączony autostart: `docker update` nie jest potrzebne.
+        stopped = self.folder / 'stopped.txt'
+        name = 'blocky-db-before-20260101T000000Z'
+        result = self.run_db_recovery([name], stopped, DOCKER_FAKE,
+                                      running=False, policy='no')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(f'docker update --restart=no {name}', self.calls())
+        self.assertNotIn(f'docker stop --timeout 60 {name}', self.calls())
+
+    def test_a_single_password_key_is_accepted(self):
+        # Pojedynczy klucz hasła to stan jednoznaczny: odzysk rusza normalnie.
+        stopped = self.folder / 'stopped.txt'
+        name = 'blocky-db-before-20260101T000000Z'
+        result = self.run_db_recovery([name], stopped, DOCKER_FAKE,
+                                      env_content='MARIADB_PASSWORD=secret\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), name)
+
+    def test_a_duplicate_password_key_is_refused(self):
+        # Dwa przypisania tego samego klucza hasła to stan nieznany: `dict(...)` brałoby
+        # ostatni wpis po cichu, a odzysk bazy zależy od tego, które hasło jest właściwe.
+        # Odmowa następuje przed pierwszą komendą mutującą, więc nic nie zostaje
+        # zatrzymane.
+        stopped = self.folder / 'stopped.txt'
+        name = 'blocky-db-before-20260101T000000Z'
+        for key in ('MARIADB_PASSWORD', 'MARIADB_ROOT_PASSWORD'):
+            with self.subTest(key=key):
+                result = self.run_db_recovery(
+                    [name], stopped, DOCKER_FAKE,
+                    env_content=f'{key}=secret\n{key}=other\n')
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f'dwa przypisania {key}', result.stderr)
+                self.assertNotIn(f'docker stop --timeout 60 {name}', self.calls())
 
     def test_failed_recovery_leaves_the_journal_for_the_rollback(self):
         self.fake('python3', PYTHON_PARTIAL_STOP)
@@ -3474,3 +3529,216 @@ class InstallRound5Tests(unittest.TestCase):
         result = self.run_bash(body, preamble)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(journal.exists(), 'dziennik odzysku został po udanej instalacji')
+
+
+# --- atrapy rundy 6 --------------------------------------------------------
+
+# Następca (blocky-db) stoi, a archiwum wciąż działa: `docker stop` nie zdążył
+# zatrzymać kontenera, więc wycofanie zostawia go w spokoju — nazwa musi jednak
+# zostać w dzienniku odzysku.
+DOCKER_ARCHIVE_STILL_RUNNING = """#!/bin/sh
+echo "docker $*" >> "$LOG"
+case "$1" in
+  ps) [ -f "$FIXTURES/names" ] && cat "$FIXTURES/names"; exit 0 ;;
+  inspect)
+    last=""
+    for arg in "$@"; do last=$arg; done
+    case "$*" in
+      *'{{.State.Running}}'*)
+        case "$last" in
+          blocky-db) echo false ;;
+          *) echo true ;;
+        esac ;;
+    esac
+    exit 0 ;;
+esac
+exit 0
+"""
+
+# `ss`, które zawodzi: pusty wynik przy kodzie wyjścia 1 to stan nieznany,
+# a nie „port wolny".
+SS_FAILS = """#!/bin/sh
+echo "ss $*" >> "$LOG"
+exit 1
+"""
+
+
+class InstallRound6Tests(unittest.TestCase):
+    """Runda 6: dziennik odzysku, zachowany wolumen Grafany i kontrola portów."""
+
+    def setUp(self):
+        self.script = (ROOT / 'install.sh').read_text()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+
+    def fake(self, name, body):
+        path = self.folder / name
+        path.write_text(body)
+        path.chmod(0o755)
+
+    def calls(self):
+        log = self.folder / 'calls.log'
+        return log.read_text().splitlines() if log.exists() else []
+
+    def env(self, **fakes):
+        env = dict(os.environ,
+                   PATH=f'{self.folder}:{Path(sys.executable).parent}:{os.environ["PATH"]}',
+                   LOG=str(self.folder / 'calls.log'), FIXTURES=str(self.folder))
+        env.update({key.upper(): value for key, value in fakes.items()})
+        return env
+
+    def run_bash(self, body, preamble='set -euo pipefail\n', **fakes):
+        return subprocess.run(['bash', '-c', preamble + body],
+                              env=self.env(**fakes), capture_output=True, text=True)
+
+    def abort_fragment(self):
+        return '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
+                          function(self.script, 'something_touched'),
+                          function(self.script, 'abort_run'), journal_reader(self.script),
+                          container_helpers(self.script),
+                          function(self.script, 'recover'),
+                          function(self.script, 'restart_policy_of'),
+                          function(self.script, 'policy_for'),
+                          function(self.script, 'restore_config'),
+                          monitoring_functions(self.script)])
+
+    def state_preamble(self, base='/nonexistent', archival='', journal='/nonexistent'):
+        return ('set -euo pipefail\n'
+                'stamp=STAMP\n'
+                "pending_recovery=''\n"
+                "backup=''\n"
+                "config_backup_local=''\n"
+                'config_backup_ready=false\n'
+                'monitoring_backup_ready=false\n'
+                f"archival_stopped='{archival}'\n"
+                "replaced_services=''\n"
+                "fresh_services=''\n"
+                "retired_present=''\n"
+                "retired_policy=''\n"
+                'config_committed=false\n'
+                'blocky_touched=false\n'
+                'abort_handled=false\n'
+                'completed=false\n'
+                f'base={base}\n'
+                'monitoring=/nonexistent\n'
+                f'db_stopped_file={journal}\n'
+                'log_opts=()\n')
+
+    # --- AI3-N02: nazwa archiwum nie ginie z dziennikiem odzysku -------------
+    def test_the_journal_keeps_the_archive_left_stopped_by_the_successor(self):
+        # Nowa baza przejęła już wolumen: archiwum zostaje zatrzymane, ale jego nazwa
+        # musi zostać w dzienniku. Bez niego plik dziennika znikał (pusta lista
+        # `journal_left`), a następny przebieg — `blocky-db` już istnieje, więc
+        # ścieżka odzysku jest pomijana — nie mógł dokończyć odzysku.
+        self.fake('docker', DOCKER_FAKE)
+        (self.folder / 'blocky-db.exists').write_text('')
+        (self.folder / 'blocky-db-before-20260101T000000Z.exists').write_text('')
+        base = self.folder / 'base'
+        base.mkdir()
+        journal = base / '.db-recovery-stopped.tmp'
+        journal.write_text('blocky-db-before-20260101T000000Z ')
+        preamble = self.state_preamble(base, archival='blocky-db-before-20260101T000000Z',
+                                       journal=journal)
+        body = self.abort_fragment() + "\ntrap 'on_exit' EXIT\nexit 1\n"
+        result = self.run_bash(body, preamble, fake_running='true')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('Baza działa na kontenerze blocky-db', result.stderr)
+        self.assertTrue(journal.exists(), 'dziennik odzysku zniknął')
+        self.assertIn('blocky-db-before-20260101T000000Z', journal.read_text())
+
+    def test_the_journal_keeps_the_archive_that_is_still_running(self):
+        # Kontener wciąż działa (okno zatrzymywania, które się nie kończy):
+        # wycofanie zostawia go w spokoju, ale nazwa musi zostać w dzienniku —
+        # inaczej droga odzysku ginie razem z plikiem.
+        self.fake('docker', DOCKER_ARCHIVE_STILL_RUNNING)
+        self.fake('sleep', SLEEP)
+        (self.folder / 'names').write_text('blocky-db-before-20260101T000000Z\n')
+        (self.folder / 'blocky-db-before-20260101T000000Z.exists').write_text('')
+        base = self.folder / 'base'
+        base.mkdir()
+        journal = base / '.db-recovery-stopped.tmp'
+        journal.write_text('blocky-db-before-20260101T000000Z ')
+        preamble = self.state_preamble(base, archival='blocky-db-before-20260101T000000Z',
+                                       journal=journal)
+        preamble += 'stop_wait_attempts=1\n'
+        body = self.abort_fragment() + "\ntrap 'on_exit' EXIT\nexit 1\n"
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('wciąż działa', result.stderr)
+        self.assertTrue(journal.exists(), 'dziennik odzysku zniknął')
+        self.assertIn('blocky-db-before-20260101T000000Z', journal.read_text())
+
+    # --- AI1-N04: zachowany wolumen Grafany to nie nowa instalacja ---------
+    def test_a_preserved_grafana_volume_without_a_password_is_refused(self):
+        # Kontener Grafany zniknął, ale wolumen z danymi (i hasłem administratora
+        # w bazie Grafany) został: to nie jest nowa instalacja. Bez pliku z hasłem
+        # odmawiamy — nowe hasło nigdy nie zastąpi starego.
+        self.fake('docker', DOCKER_FAKE)
+        monitoring = self.folder / 'monitoring'
+        monitoring.mkdir()
+        fragment = (function(self.script, 'grafana_check')
+                    + '\ngrafana_existed=false\ngrafana_volume_exists=false\ngrafana_check\n')
+        result = self.run_bash(fragment,
+                               'set -euo pipefail\n'
+                               f'monitoring={monitoring}\n',
+                               fake_grafana_volume='present')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('zachowany wolumen blocky_grafana_data', result.stderr)
+
+    def test_a_preserved_grafana_volume_is_not_reported_as_a_fresh_installation(self):
+        # Wolumen przetrwał, kontener nie: instalator nie może twierdzić, że to nowa
+        # instalacja — hasło administratora zostało w bazie Grafany.
+        self.fake('docker', DOCKER_FAKE)
+        monitoring = self.folder / 'monitoring'
+        monitoring.mkdir()
+        (monitoring / 'grafana.env').write_text('GF_SECURITY_ADMIN_PASSWORD=secret\n')
+        fragment = (function(self.script, 'grafana_check')
+                    + '\ngrafana_existed=false\ngrafana_volume_exists=false\ngrafana_check\n')
+        fragment += region(self.script, 'if $grafana_existed; then', '\nfi\n')
+        result = self.run_bash(fragment,
+                               'set -euo pipefail\n'
+                               f'monitoring={monitoring}\n',
+                               fake_grafana_volume='present')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('Nowa instalacja', result.stdout)
+        self.assertIn('zachowany wolumen blocky_grafana_data', result.stdout)
+
+    def test_a_fresh_installation_is_still_reported_as_new(self):
+        # Bez kontenera i bez wolumenu to jest nowa instalacja — komunikat zostaje.
+        self.fake('docker', DOCKER_FAKE)
+        monitoring = self.folder / 'monitoring'
+        monitoring.mkdir()
+        fragment = (function(self.script, 'grafana_check')
+                    + '\ngrafana_existed=false\ngrafana_volume_exists=false\ngrafana_check\n')
+        fragment += region(self.script, 'if $grafana_existed; then', '\nfi\n')
+        result = self.run_bash(fragment,
+                               'set -euo pipefail\n'
+                               f'monitoring={monitoring}\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Nowa instalacja', result.stdout)
+
+    # --- AI1-N08: błąd `ss` to stan nieznany, nie wolny port ----------------
+    def test_a_broken_ss_is_not_a_free_dns_port(self):
+        # `ss` z kodem 1 i pustym stdout oznacza stan nieznany: bez potwierdzenia
+        # nie wolno zakładać, że port 53 albo 4000 jest wolny.
+        self.fake('docker', DOCKER_FAKE)
+        self.fake('ss', SS_FAILS)
+        body = region(self.script, 'if ! $blocky_running && ! $blocky_exists',
+                      'db_volume_exists=false')
+        preamble = ('set -euo pipefail\n'
+                    'blocky_exists=false\n'
+                    'blocky_running=false\n'
+                    'mode=all\n')
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie udało się sprawdzić portów 53 i 4000', result.stderr)
+
+    def test_a_broken_ss_is_not_a_free_service_port(self):
+        # Ta sama zasada przy kontenerach: błąd `ss` to odmowa, nie „port wolny".
+        self.fake('docker', DOCKER_FAKE)
+        self.fake('ss', SS_FAILS)
+        body = region(self.script, 'for item in blocky-db:3307', '\ndone\n')
+        result = self.run_bash(body)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie udało się sprawdzić portu 3307', result.stderr)

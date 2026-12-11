@@ -58,7 +58,18 @@ elif name == 'docker':
     elif args[0] == 'version': print('test-version')
     elif args[:2] == ['container', 'inspect']:
         # Stan kontenera dla `update.ready`: usluga dziala.
-        print('[{"State": {"Running": true}}]')
+        if os.environ.get('ENGINE_TEST_CONTAINER_STOPPED'):
+            print('[{"State": {"Running": false}}]')
+        else:
+            print('[{"State": {"Running": true}}]')
+    elif args[:2] == ['container', 'ls']:
+        # Niezależne źródło stanu: `docker container ls` nie korzysta z `inspect`,
+        # więc daje odpowiedź wtedy, gdy `inspect` zawodzi.
+        for pair in os.environ.get('ENGINE_TEST_CONTAINER_LS', '').split(','):
+            if not pair:
+                continue
+            container, state = pair.split('=', 1)
+            print(f'{container} {state}')
     elif args[0] == 'inspect':
         if '--format' in args:
             fmt = args[args.index('--format') + 1]
@@ -131,7 +142,8 @@ class EngineUpdateTests(unittest.TestCase):
 
     def run_script(self, mode='', check=True, codename='trixie', arch='arm64',
                    repo_codename='trixie', repo_arch='arm64', seed_backups=(),
-                   keep_engine_backups=None, running='', inspect_fail='', drop=''):
+                   keep_engine_backups=None, running='', inspect_fail='', drop='',
+                   container_ls='', container_stopped=False):
         with tempfile.TemporaryDirectory() as directory:
             task = Path(directory)
             binary = task / 'bin'
@@ -177,7 +189,9 @@ class EngineUpdateTests(unittest.TestCase):
                        ENGINE_TEST_REPO_ARCH=repo_arch, ENGINE_TEST_DOWN=str(task / 'daemon-down'),
                        ENGINE_TEST_STATE=str(task / 'ps-counter'),
                        ENGINE_TEST_RUNNING=running, ENGINE_TEST_INSPECT_FAIL=inspect_fail,
-                       ENGINE_TEST_DROP=drop)
+                       ENGINE_TEST_DROP=drop, ENGINE_TEST_CONTAINER_LS=container_ls)
+            if container_stopped:
+                env['ENGINE_TEST_CONTAINER_STOPPED'] = '1'
             env.pop('DOCKER_HOST', None)
             env.pop('DOCKER_CONTEXT', None)
             if keep_engine_backups is not None:
@@ -358,6 +372,59 @@ class EngineUpdateTests(unittest.TestCase):
         self.assertNotIn('20260105T000000-5', result.stdout)
         # Katalog o nazwie niezgodnej ze wzorcem skryptu nigdy nie może zniknąć.
         self.assertNotIn('not-a-backup', result.stdout)
+
+    # --- niezależne potwierdzenie stanu usługi ------------------------------
+    def test_the_state_is_taken_from_an_independent_check_when_inspect_fails(self):
+        # `docker inspect` zawodzi dla jednej usługi, ale demon potwierdza inaczej,
+        # że usługa działa: stan nie może pozostać nieznany bez powodu, a usługi nie
+        # wolno startować drugi raz.
+        result, calls, _ = self.run_script(
+            check=False, running='blocky-db', inspect_fail='blocky-db',
+            container_ls='blocky-db=running')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(['docker', 'start', 'blocky-db'], calls)
+        # Stan potwierdzony: skrypt nie ogłasza, że stanu nie udało się ustalić.
+        self.assertNotIn('Nie udało się potwierdzić stanu usługi blocky-db', result.stderr)
+
+    def test_a_stopped_service_confirmed_by_an_independent_check_is_started(self):
+        # Ta sama niezależna odpowiedź, ale usługa nie działa: skrypt musi ją podnieść,
+        # zamiast zostawić wyłączoną na zawsze.
+        result, calls, _ = self.run_script(
+            check=False, running='blocky-db', inspect_fail='blocky-db',
+            container_ls='blocky-db=exited')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(['docker', 'start', 'blocky-db'], calls)
+
+    def test_an_unknown_state_is_still_not_a_success(self):
+        # Gdy nie potwierdzi stanu żadnym kanałem, usługa o nieznanym stanie nie może
+        # zostać uznana za przywróconą — to ta sama zasada co w install.sh.
+        result, calls, _ = self.run_script(
+            check=False, running='blocky-db', inspect_fail='blocky-db')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie udało się potwierdzić stanu usługi blocky-db', result.stderr)
+        self.assertNotIn(['docker', 'start', 'blocky-db'], calls)
+
+    def test_the_readiness_message_appears_only_when_the_probe_runs(self):
+        # W gałęzi nieudanego APT nie ma sondy gotowości (demon dopiero co wrócił),
+        # więc komunikat o jej uruchomieniu byłby kłamstwem.
+        result, calls, _ = self.run_script(
+            'apt-fail', check=False, running='blocky-db', inspect_fail='blocky-db')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('sprawdzam jej gotowość', result.stderr)
+        # Komunikat musi mówić prawdę: stan usługi pozostaje nieznany.
+        self.assertIn('jej stan pozostaje nieznany', result.stderr)
+        # Sondy nie było: nie ma ani `docker exec`, ani inspekcji kontenera.
+        self.assertFalse(any(call[:3] == ['docker', 'exec', 'blocky-db'] for call in calls),
+                         calls)
+        self.assertFalse(any(call[1:3] == ['container', 'inspect'] for call in calls), calls)
+
+    def test_a_failed_readiness_probe_is_reported_with_the_service_name(self):
+        # Sonda gotowości odpowiada komunikatem o usługi, a nie surowym śladem
+        # stosu — operator musi wiedzieć, której usługi dotyczy brak.
+        result, calls, _ = self.run_script(
+            check=False, running='blocky-db', container_stopped=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Usługa blocky-db nie przeszła kontroli gotowości.', result.stderr)
 
 
 if __name__ == '__main__':

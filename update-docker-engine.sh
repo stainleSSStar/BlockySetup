@@ -170,13 +170,56 @@ blocky_services=(blocky-db blocky blocky-prometheus blocky-grafana)
 # Osobna funkcja, bo potrzebujemy jej także dla usługi, której stanu nie udało się
 # potwierdzić przez `docker inspect`.
 probe_service_ready() {
-    local name=$1
-    python3 - "$name" "$repo/scripts" <<'PY'
+    local name=$1 output
+    # Wyjście sondy łapiemy razem z jej komunikatem: gotowości nie dało się
+    # potwierdzić, a operator musi wiedzieć której usługi to dotyczy.
+    if ! output=$(python3 - "$name" "$repo/scripts" 2>&1 <<'PY'
 import sys
 sys.path.insert(0, sys.argv[2])
 from update import ready
 ready(sys.argv[1])
 PY
+    ); then
+        echo "Usługa $name nie przeszła kontroli gotowości." >&2
+        if [[ -n $output ]]; then printf '%s\n' "$output" >&2; fi
+        return 1
+    fi
+    return 0
+}
+
+# Stan usługi bez `docker inspect`: `docker container ls` pyta demona inną drogą,
+# więc daje odpowiedź wtedy, gdy `inspect` zawodzi. Kod wyjścia 0 — stan odczytany,
+# 1 — stanu nie dało się ustalić (kontenera nie ma, demo nie odpowiada albo
+# wynik jest niejednoznaczny).
+service_state_by_name() {
+    local name=$1 rows candidate state found=''
+    rows=$(docker container ls -a --filter "name=^/$name$" --format '{{.Names}} {{.State}}' 2>/dev/null) || return 1
+    # Filtr `name` jest wyrażeniem regularnym, więc bierzemy tylko dokładne
+    # dopasowanie nazwy; przy dwóch trafieniach stanu nie potwierdzamy.
+    while read -r candidate state; do
+        [[ $candidate == "$name" ]] || continue
+        [[ -z $found ]] || return 1
+        found=$state
+    done <<< "$rows"
+    [[ -n $found ]] || return 1
+    printf '%s' "$found"
+}
+
+# Stan usługi: `running`, `stopped` albo stan nieznany. `docker inspect` jest
+# pierwszym źródłem; gdy zawodzi, pytamy demona niezależną komendą, żeby stan
+# nie pozostał nieznany bez powodu.
+service_state() {
+    local name=$1 state
+    if state=$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null); then
+        if [[ $state == true ]]; then printf 'running'; else printf 'stopped'; fi
+        return 0
+    fi
+    state=$(service_state_by_name "$name") || return 1
+    case $state in
+        running|paused|restarting) printf 'running' ;;
+        exited|created|dead) printf 'stopped' ;;
+        *) return 1 ;;
+    esac
 }
 
 # Przywraca wcześniej działające usługi BlockySetup. Argument `wait_ready` mówi,
@@ -184,28 +227,29 @@ PY
 # a długie czekanie odraczałoby tylko czytelny komunikat o błędzie.
 restore_blocky_services() {
     local wait_ready=${1:-true}
-    local name running failed=false
+    local name state failed=false
     for name in "${blocky_services[@]}"; do
         grep -Fxq "$name" "$backup/running-before.txt" || continue
-        # Błąd `docker inspect` nie może przerwać pętli: pozostałe usługi też
-        # wymagają przywrócenia, a kontrola brakujących kontenerów musi się wykonać.
-        # Stanu, którego nie da się potwierdzić, nie wolno jednak uznać za dobry:
+        # Stanu, którego nie da się potwierdzić, nie wolno uznać za dobry:
         # bez potwierdzenia skrypt nie zgłosi sukcesu, więc sprawdzamy gotowość
         # usługi i zaznaczamy, że jej stan jest niespotwierdzony.
-        if ! running=$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null); then
-            echo "Nie udało się potwierdzić stanu usługi $name — sprawdzam jej gotowość." >&2
-            failed=true
-            if $wait_ready; then
-                probe_service_ready "$name" || failed=true
-            fi
-            continue
-        fi
-        if [[ $running != true ]]; then
+        state=$(service_state "$name") || state=unknown
+        if [[ $state == stopped ]]; then
             if ! docker start "$name" >/dev/null 2>&1; then
                 echo "Nie udało się uruchomić usługi: $name" >&2
                 failed=true
                 continue
             fi
+        elif [[ $state == unknown ]]; then
+            failed=true
+            if $wait_ready; then
+                echo "Nie udało się potwierdzić stanu usługi $name — sprawdzam jej gotowość." >&2
+                probe_service_ready "$name" || failed=true
+            else
+                # W tej gałęzi sondy gotowości nie ma: komunikat musi o tym mówić.
+                echo "Nie udało się potwierdzić stanu usługi $name — jej stan pozostaje nieznany." >&2
+            fi
+            continue
         fi
         if $wait_ready; then
             probe_service_ready "$name" || failed=true
