@@ -47,7 +47,12 @@ def build_query(name, ident=None, qtype=1, qclass=1):
 
 
 def _read_name(data, offset):
-    """(nazwa z kropkami, offset za nazwą) albo ValueError dla urwanej nazwy."""
+    """(nazwa z kropkami, offset za nazwą) albo ValueError dla urwanej nazwy.
+
+    Nazwa może składać się z etykiet i wskaźnika kompresji (`\x03cdn` + wskaźnik
+    to jedno imię). Wskaźnik musi wskazywać wcześniejszego wystąpienia nazwy,
+    więc nigdy nie zapętlimy parsowania.
+    """
     labels = []
     while True:
         if offset >= len(data):
@@ -56,8 +61,24 @@ def _read_name(data, offset):
         offset += 1
         if length == 0:
             break
+        if length & 0xC0 == 0xC0:
+            # Wskaźnik kompresji kończy nazwę; dalej jest nazwa, na którą wskazuje.
+            if offset + 1 > len(data):
+                raise ValueError('wskaźnik urwany')
+            target = ((length & 0x3F) << 8) | data[offset]
+            if target >= len(data):
+                raise ValueError('wskaźnik kompresji poza pakietem')
+            if target >= offset - 1:
+                # Wskaźnik musi wskazywać wcześniejszego wystąpienia nazwy,
+                # inaczej parsowanie zapętliłoby się na siebie.
+                raise ValueError('wskaźnik kompresji wskazuje do przodu')
+            pointed, _ = _read_name(data, target)
+            if pointed:
+                labels.append(pointed)
+            offset += 1  # za drugi bajt wskaźnika
+            break
         if length & 0xC0:
-            raise ValueError('nazwa używa kompresji')
+            raise ValueError('etykieta nieznanego typu')
         if length > 63 or offset + length > len(data):
             raise ValueError('etykieta urwana')
         labels.append(data[offset:offset + length].decode('ascii', errors='replace'))
@@ -66,23 +87,39 @@ def _read_name(data, offset):
 
 
 def _skip_name(data, offset):
-    """Offset za nazwą właściciela rekordu (zwykłą albo spiętą wskaźnikiem)."""
+    """Offset za nazwą właścielemu rekordu (zwykłą albo spiętą wskaźnikiem).
+
+    Nazwa może składać się z etykiet i wskaźnika kompresji: `\x03cdn` + wskaźnik
+    to jedno imię, a nie dwa różne nazwy. Przeskakujemy etykiety aż do
+    wskaźnika; treść wskaźnika nas nie interesuje, więc go nie rozwijamy.
+    """
     if offset >= len(data):
         raise ValueError('nazwa urwana')
-    if data[offset] & 0xC0:
-        # Wskaźnik kompresji zajmuje dwa bajty i nie trzeba go rozwijać.
-        if offset + 2 > len(data):
-            raise ValueError('wskaźnik urwany')
-        return offset + 2
-    _, offset = _read_name(data, offset)
-    return offset
+    while True:
+        if offset >= len(data):
+            raise ValueError('nazwa urwana')
+        length = data[offset]
+        if length & 0xC0 == 0xC0:
+            # Wskaznik kompresji zajmuje dwa bajty i nie trzeba go rozwijać.
+            if offset + 2 > len(data):
+                raise ValueError('wskaźnik urwany')
+            return offset + 2
+        if length & 0xC0:
+            # Zarezerwowany typ etykiety (0x40/0x80) nie ma tu odpowiednika.
+            raise ValueError('etykieta nieznanego typu')
+        if length == 0:
+            return offset + 1
+        if length > 63 or offset + 1 + length > len(data):
+            raise ValueError('etykieta urwana')
+        offset += 1 + length
 
 
 def parse_response(data, ident, name=None, qtype=1, qclass=1):
     """Zwraca (rcode, liczba kompletnych rekordów odpowiedzi) albo rzuca ValueError dla obcej odpowiedzi.
 
-    Nagłówek z ANCOUNT>0 sam w sobie nie jest odpowiedzią: sprawdzamy, że pytanie w sekcji
-    pytania odpowiada naszemu zapytaniu oraz że w sekcji odpowiedzi leży kompletny rekord.
+    Nagłówek z ANCOUNT>0 sam w sobie nie jest odpowiedzią: sprawdzamy, że sekcja pytania
+    odpowiada naszemu zapytaniu oraz że w sekcji odpowiedzi leży kompletny rekord typu
+    zapytania. Sama CNAME nie potwierdza rozwiązania nazwy na adres.
     """
     if len(data) < 12:
         raise ValueError('odpowiedź krótsza niż nagłówek DNS')
@@ -91,23 +128,27 @@ def parse_response(data, ident, name=None, qtype=1, qclass=1):
         raise ValueError('odpowiedź ma inny identyfikator niż zapytanie')
     if not flags & 0x8000:
         raise ValueError('pakiet nie jest odpowiedzią (brak bitu QR)')
+    if qdcount != 1:
+        # Jedno pytanie, jedna odpowiedź: brak sekcji pytania albo ich nadmiar oznacza
+        # odpowiedź, której nie da się powiązać z naszym zapytaniem.
+        raise ValueError(f'odpowiedź deklaruje {qdcount} pytań zamiast jednego')
     offset = 12
-    if qdcount:
-        try:
-            question, offset = _read_name(data, offset)
-        except ValueError as error:
-            raise ValueError(f'odpowiedź ma uszkodzoną sekcję pytania ({error})')
-        if len(data) < offset + 4:
-            raise ValueError('odpowiedź ma niepełną sekcję pytania')
-        found_type, found_class = struct.unpack('!HH', data[offset:offset + 4])
-        offset += 4
-        if name is not None and question != name.strip('.').lower():
-            raise ValueError(f'odpowiedź dotyczy innego pytania ({question})')
-        if found_type != qtype:
-            raise ValueError(f'odpowiedź ma inny typ zapytania ({found_type})')
-        if found_class != qclass:
-            raise ValueError(f'odpowiedź ma inną klasę zapytania ({found_class})')
+    try:
+        question, offset = _read_name(data, offset)
+    except ValueError as error:
+        raise ValueError(f'odpowiedź ma uszkodzoną sekcję pytania ({error})')
+    if len(data) < offset + 4:
+        raise ValueError('odpowiedź ma niepełną sekcję pytania')
+    found_type, found_class = struct.unpack('!HH', data[offset:offset + 4])
+    offset += 4
+    if name is not None and question != name.strip('.').lower():
+        raise ValueError(f'odpowiedź dotyczy innego pytania ({question})')
+    if found_type != qtype:
+        raise ValueError(f'odpowiedź ma inny typ zapytania ({found_type})')
+    if found_class != qclass:
+        raise ValueError(f'odpowiedź ma inną klasę zapytania ({found_class})')
     answers = 0
+    complete = 0
     for _ in range(ancount):
         try:
             offset = _skip_name(data, offset)
@@ -115,14 +156,21 @@ def parse_response(data, ident, name=None, qtype=1, qclass=1):
             break
         if len(data) < offset + 10:
             break
-        _, _, _, rdlength = struct.unpack('!HHIH', data[offset:offset + 10])
+        rtype, _, _, rdlength = struct.unpack('!HHIH', data[offset:offset + 10])
         offset += 10
         if len(data) < offset + rdlength:
             break
         offset += rdlength
-        answers += 1
-    if ancount and not answers:
+        complete += 1
+        # Liczymy tylko rekordy typu zapytania: sama CNAME nie potwierdza,
+        # że nazwa została rozwiązana na adres.
+        if rtype == qtype:
+            answers += 1
+    if ancount and not complete:
         raise ValueError('odpowiedź deklaruje rekordy, ale nie zawiera kompletnego rekordu odpowiedzi')
+    if complete and not answers:
+        raise ValueError(f'odpowiedź nie zawiera rekordu typu {qtype} '
+                         f'(tylko rekordy innych typów)')
     return flags & 0x000F, answers
 
 

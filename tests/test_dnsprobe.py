@@ -1,5 +1,8 @@
-import importlib.util
+#!/usr/bin/env python3
+"""Testy sondy DNS: kompresja nazw (T22) i wymagania co do sekcji pytania i odpowiedzi (T23)."""
 from pathlib import Path
+
+import importlib.util
 import socket
 import struct
 import tempfile
@@ -14,6 +17,31 @@ spec.loader.exec_module(dnsprobe)
 # Kompletny rekord odpowiedzi: nazwa właściciela to wskaźnik do pytania, typ A, TTL i cztery
 # bajty adresu. Sam nagłówek z ANCOUNT>1 nie jest odpowiedzią — rekord musi być w całości.
 ANSWER = b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 60, 4) + b'\x5d\xb8\xd7\x22'
+
+# Stałe identyfikatory i nazwa używane w ręcznie budowanych pakietach.
+IDENT = 0x1234
+NAME = 'www.example.com'
+
+
+def question(name=NAME):
+    """Sekcja pytania: etykiety nazwy, zero i typ+klasa."""
+    labels = b''.join(bytes([len(part)]) + part.encode() for part in name.split('.'))
+    return labels + b'\x00' + struct.pack('!HH', 1, 1)
+
+
+def header(qdcount=1, ancount=0, ident=IDENT, flags=0x8180):
+    """Nagłówek odpowiedzi DNS."""
+    return struct.pack('!HHHHHH', ident, flags, qdcount, ancount, 0, 0)
+
+
+def pointer(offset):
+    """Wskaźnik kompresji na wcześniejsze wystąpienie nazwy."""
+    return struct.pack('!H', 0xC000 | offset)
+
+
+def record(owner, rtype, rdata):
+    """Rekord: nazwa właściciela, typ, klasa, TTL i dane."""
+    return owner + struct.pack('!HHIH', rtype, 1, 60, len(rdata)) + rdata
 
 
 class FakeResolver:
@@ -50,11 +78,11 @@ class FakeResolver:
                 'no-answer': (0x8180, 1),
                 'foreign-question': (0x8180, 1),
             }.get(self.mode, (0x8180, 1))
-            header = struct.pack('!HHHHHH', ident, flags, 1, ancount, 0, 0)
-            question = data[12:]
+            header_bytes = struct.pack('!HHHHHH', ident, flags, 1, ancount, 0, 0)
+            question_bytes = data[12:]
             if self.mode == 'foreign-question':
-                question = b'\x03www\x07example\x03com\x00' + struct.pack('!HH', 1, 1)
-            packet = header + question
+                question_bytes = b'\x03www\x07example\x03com\x00' + struct.pack('!HH', 1, 1)
+            packet = header_bytes + question_bytes
             if self.mode != 'no-answer':
                 packet += ANSWER
             if self.mode == 'foreign-sender':
@@ -162,6 +190,108 @@ class DnsProbeTests(unittest.TestCase):
 
     def test_usage_error(self):
         self.assertEqual(dnsprobe.main(['a', 'b']), 2)
+
+
+class CompressionTests(unittest.TestCase):
+    """T22: nazwa właściciela może składać się z etykiet i wskaźnika kompresji."""
+
+    def parse(self, data, name=NAME):
+        return dnsprobe.parse_response(data, IDENT, name)
+
+    def test_partial_compression_is_parsed(self):
+        # Właściciel rekordu: etykieta „cdn" plus wskaźnik na nazwę z pytania.
+        owner = b'\x03cdn' + pointer(12)
+        packet = header(1, 1) + question() + record(owner, 1, bytes([1, 2, 3, 4]))
+        self.assertEqual(self.parse(packet), (0, 1))
+
+    def test_partial_compression_with_several_records_is_counted(self):
+        # Przy dwóch rekordach parser zaniżał licznik: pierwszy rekord (CNAME) wskazywał
+        # na nazwę z pytania, drugi miał właściciela z częściową kompresją.
+        target = b'\x03cdn\x07example\x03net\x00'
+        cname = record(pointer(12), 5, target)
+        owner = b'\x03cdn' + pointer(12 + len(question()) + len(cname))
+        packet = header(1, 2) + question() + cname + record(owner, 1, bytes([1, 2, 3, 4]))
+        self.assertEqual(self.parse(packet), (0, 1))
+
+    def test_compression_pointer_alone_is_parsed(self):
+        packet = header(1, 1) + question() + record(pointer(12), 1, bytes([1, 2, 3, 4]))
+        self.assertEqual(self.parse(packet), (0, 1))
+
+    def test_name_with_a_pointer_resolves_to_the_full_name(self):
+        # Nazwa złożona z etykiety i wskaźnika rozwija się do pełnej nazwy.
+        data = b'\x03www\x07example\x03com\x00' + b'\xc0\x00'
+        name, offset = dnsprobe._read_name(data, 17)
+        self.assertEqual(name, 'www.example.com')
+        self.assertEqual(offset, 19)
+
+    def test_truncated_compression_pointer_is_rejected(self):
+        # Wskaźnik ucięty w połowie — pakiet jest niekompletny.
+        owner = b'\x03cdn\xc0'
+        packet = header(1, 1) + question() + owner
+        with self.assertRaises(ValueError):
+            self.parse(packet)
+
+    def test_compression_pointer_outside_the_packet_is_rejected(self):
+        owner = b'\x03cdn' + struct.pack('!H', 0xC000 | 4096)
+        packet = header(1, 1) + question() + owner
+        with self.assertRaises(ValueError):
+            self.parse(packet)
+
+    def test_forward_compression_pointer_is_rejected(self):
+        # Wskaźnik do przodu jest nielegalny i zapętlałby parsowanie.
+        owner = b'\x03cdn' + pointer(len(header(1, 1)) + len(question()) + 40)
+        packet = header(1, 1) + question() + owner
+        with self.assertRaises(ValueError):
+            self.parse(packet)
+
+    def test_truncated_label_is_rejected(self):
+        # Etykieta deklaruje więcej bajtów, niż zostało w pakiecie.
+        packet = header(1, 1) + question() + b'\x10abc'
+        with self.assertRaises(ValueError):
+            self.parse(packet)
+
+
+class ResponseShapeTests(unittest.TestCase):
+    """T23: odpowiedź musi mieć jedno pytanie i rekord typu zapytania."""
+
+    def parse(self, data, name=NAME):
+        return dnsprobe.parse_response(data, IDENT, name)
+
+    def test_answer_record_of_the_query_type_is_accepted(self):
+        packet = header(1, 1) + question() + record(pointer(12), 1, bytes([1, 2, 3, 4]))
+        self.assertEqual(self.parse(packet), (0, 1))
+
+    def test_cname_only_answer_is_rejected(self):
+        # Sama CNAME nie potwierdza, że nazwa została rozwiązana na adres.
+        target = b'\x03cdn\x07example\x03net\x00'
+        packet = header(1, 1) + question() + record(pointer(12), 5, target)
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('nie zawiera rekordu typu', str(caught.exception))
+
+    def test_cname_with_an_address_record_is_accepted(self):
+        target = b'\x03cdn\x07example\x03net\x00'
+        cname = record(pointer(12), 5, target)
+        packet = header(1, 2) + question() + cname + record(pointer(12), 1, bytes([1, 2, 3, 4]))
+        self.assertEqual(self.parse(packet), (0, 1))
+
+    def test_zero_questions_are_rejected(self):
+        packet = header(0, 1) + question() + record(pointer(12), 1, bytes([1, 2, 3, 4]))
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('zamiast jednego', str(caught.exception))
+
+    def test_two_questions_are_rejected(self):
+        packet = header(2, 1) + question() + record(pointer(12), 1, bytes([1, 2, 3, 4]))
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('zamiast jednego', str(caught.exception))
+
+    def test_answer_without_a_record_of_the_query_type_fails_the_probe(self):
+        # Pełna ścieżka sondy: odpowiedź z samą CNAME nie może przejść jako sukces.
+        ok, detail = dnsprobe.resolve(server='127.0.0.1', port=1, timeout=0.2, name='a..b')
+        self.assertFalse(ok)
+        self.assertIn('nie nadaje się', detail)
 
 
 class ListenerTests(unittest.TestCase):
