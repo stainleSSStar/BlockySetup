@@ -46,10 +46,11 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # blocky, nie jako root). Wymaga jądra 5.8+; na starszym jądrze ustawienie jest
 # ignorowane przez systemd.
 ProtectProc=invisible
-# ProtectProc= włącza MountAPIVFS=, więc /run w jednostce jest pustym tmpfs. Resolver
-# systemowy musi zostać widoczny, inaczej /etc/resolv.conf będzie wisiał na pustym
-# /run i Blocky nie rozwiąże nazw upstreamów DoH. Obie ścieżki są opcjonalne („-”),
-# a gdy resolver leży gdzie indziej, trzeba dopisać jego katalog.
+# ProtectProc= włącza MountAPIVFS=, ale MountAPIVFS= działa tylko razem z
+# RootDirectory=/RootImage=, których ta jednostka nie ma — /run w jednostce to
+# nadal katalog hosta, a nie pusty tmpfs. BindReadOnlyPaths to zabezpieczenie, nie
+# warunek startu: obie ścieżki są opcjonalne („-"), a gdy resolver leży gdzie
+# indziej, trzeba dopisać jego katalog.
 BindReadOnlyPaths=-/run/systemd/resolve -/etc/resolv.conf
 # Zegar systemowy nietykalny dla usługi (wymaga systemd 249+ i jądra 5.6+).
 ProtectClock=true

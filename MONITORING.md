@@ -129,6 +129,14 @@ Cel jest renderowany także dla adresu IPv6 (w nawiasach, np. `[fd00::5]:4000`) 
 hosta, a parser obsługuje zarówno listę inline, jak i blokową oraz kilka celów w zadaniu —
 podmienia wyłącznie cele zadania `blocky`, zostawiając pozostałe zadania i komentarze.
 
+Przy renderowaniu cała lista celów zadania `blocky` jest zastępowana jednym adresem z `ports.http`,
+a kolejne listy celów tego samego zadania dostają puste listy, żeby nie został żaden stary adres.
+Kontrola zgodności (`prometheus_target.py --check` oraz ostrzeżenie `update.sh`) porównuje całą
+listę wdrożonych celów: adres z `ports.http` musi być wśród nich, a komunikat wymienia wszystkie.
+Porównanie pliku z repozytorium maskuje najpierw cele zadania `blocky` — maska idzie przez YAML,
+a gdy PyYAML nie ma, przez tekst, ale tylko taki, który nadal daje poprawny YAML. Komentarz po
+`job_name` nie psuje już renderowania.
+
 Nie włączaj `prometheus.enableClientLabel` na instalacji, której `ports.http` jest dostępny z LAN:
 `{clientID}` z DoH podaje klient i nikt go nie uwierzytelnia, więc każdy host w sieci może tworzyć
 nowe serie metryk aż do wyczerpania pamięci i dysku Prometheusa. Na instalacji z API związanym
