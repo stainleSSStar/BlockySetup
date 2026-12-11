@@ -11,7 +11,14 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCKER = """#!/bin/sh
 echo "$*" >> "$LOG"
 case "$1" in
-  inspect) [ -f "$FIXTURES/$2.exists" ] && exit 0 || exit 1 ;;
+  inspect)
+    last=""
+    for arg in "$@"; do last=$arg; done
+    case "$*" in
+      *'{{.State.Running}}'*) echo "${FAKE_RUNNING-false}" ;;
+      *'io.blockysetup.managed'*) [ -f "$FIXTURES/$last.foreign" ] && echo '' || echo true ;;
+    esac
+    [ -f "$FIXTURES/$last.exists" ] && exit 0 || exit 1 ;;
   start) [ "$FAKE_START" = fail ] && exit 1; exit 0 ;;
 esac
 exit 0
@@ -35,6 +42,9 @@ exit 0
 
 DOCKER_LOG = """#!/bin/sh
 echo "docker $*" >> "$LOG"
+case "$*" in
+  *'io.blockysetup.managed'*) echo true ;;
+esac
 exit 0
 """
 
@@ -48,6 +58,7 @@ class InstallRecoveryTests(unittest.TestCase):
         end = script.index('\nretire blocky-db', start)
         # retire() czyta polityke restartu, recover() z niej korzysta.
         fragment = (function(script, 'restart_policy_of') + function(script, 'policy_for')
+                    + container_helpers(script)
                     + script[start:end] + '\n')
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -84,7 +95,9 @@ class InstallRecoveryTests(unittest.TestCase):
 
     def test_recover_restores_previous_container(self):
         self.command = 'recover blocky-db'
-        result, calls = self.run_fragment([], retired_exists=True)
+        # Kontener o nazwie blocky-db to nasz niedokończony następca: wycofanie
+        # kasuje go, ale tylko po potwierdzeniu, że należy do tej instalacji.
+        result, calls = self.run_fragment(['blocky-db'], retired_exists=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('rm -f blocky-db', calls)
         self.assertIn('rename blocky-db-before-STAMP blocky-db', calls)
@@ -93,7 +106,7 @@ class InstallRecoveryTests(unittest.TestCase):
 
     def test_recover_without_previous_container_only_removes_the_new_one(self):
         self.command = 'recover blocky-db'
-        result, calls = self.run_fragment([])
+        result, calls = self.run_fragment(['blocky-db'])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('rm -f blocky-db', calls)
         self.assertFalse(any(call.startswith('rename ') for call in calls))
@@ -152,8 +165,28 @@ exit 0
 DOCKER_BLOCKY = """#!/bin/sh
 echo "$*" >> "$LOG"
 case "$1" in
-  inspect) [ -f "$FIXTURES/$2.exists" ] && exit 0 || exit 1 ;;
-  run) [ "$FAKE_RUN" = fail ] && exit 1 ;;
+  inspect)
+    last=""
+    for arg in "$@"; do last=$arg; done
+    case "$*" in
+      *'{{.State.Running}}'*) echo "${FAKE_RUNNING-false}" ;;
+      *'io.blockysetup.managed'*) [ -f "$FIXTURES/$last.foreign" ] && echo '' || echo true ;;
+    esac
+    [ -f "$FIXTURES/$last.exists" ] && exit 0 || exit 1 ;;
+  run)
+    # Demon tworzy kontener, zanim start się powiedzie albo nie: po
+    # nieudanym `docker run` nazwa wciąż może należeć do naszego kontenera.
+    name=""
+    previous=""
+    for arg in "$@"; do
+      [ "$previous" = "--name" ] && name=$arg
+      previous=$arg
+    done
+    [ -n "$name" ] && touch "$FIXTURES/$name.exists"
+    [ "$FAKE_RUN" = fail ] && exit 1
+    exit 0 ;;
+  stop) [ "$FAKE_STOP" = fail ] && exit 1; exit 0 ;;
+  update) [ "$FAKE_UPDATE" = fail ] && exit 1; exit 0 ;;
   exec)
     case "$*" in
       *healthcheck*) [ "$FAKE_HEALTHCHECK" = ok ] && exit 0 || exit 1 ;;
@@ -185,6 +218,14 @@ def monitoring_functions(script):
 def journal_reader(script):
     """Odczyt dziennika odzysku: pomija nazwy kontenerów, które już zniknęły."""
     return function(script, 'read_recovery_journal')
+
+
+def container_helpers(script):
+    """Pomocnicze odczyty stanu kontenera: fail closed, gdy stanu nie da się potwierdzić."""
+    return '\n'.join([function(script, 'container_status'),
+                      function(script, 'container_is_managed'),
+                      function(script, 'wait_container_stopped'),
+                      function(script, 'remove_new_container')])
 
 
 class InstallGuardTests(unittest.TestCase):
@@ -260,7 +301,8 @@ class InstallGuardTests(unittest.TestCase):
         # Wycofanie jest w abort_run; on_abort tylko wywołuje je po sygnale.
         fragment = '\n'.join([function(self.script, 'on_abort'),
                               function(self.script, 'something_touched'),
-                              function(self.script, 'abort_run'), journal_reader(self.script), function(self.script, 'recover'),
+                              function(self.script, 'abort_run'), journal_reader(self.script),
+                           container_helpers(self.script), function(self.script, 'recover'),
                               function(self.script, 'restore_config'),
                               monitoring_functions(self.script)])
         preamble = ('set -euo pipefail\n'
@@ -678,6 +720,7 @@ class InstallRound2Tests(unittest.TestCase):
         return '\n'.join([function(self.script, 'on_abort'),
                            function(self.script, 'something_touched'),
                            function(self.script, 'abort_run'), journal_reader(self.script),
+                           container_helpers(self.script),
                            function(self.script, 'restart_policy_of'),
                            function(self.script, 'policy_for'),
                            function(self.script, 'recover'),
@@ -853,7 +896,7 @@ class InstallRound2Tests(unittest.TestCase):
         start = script.index('retire() {')
         end = script.index('\nretire blocky-db', start)
         fragment = (function(script, 'restart_policy_of') + function(script, 'policy_for')
-                    + script[start:end] + '\n')
+                    + container_helpers(script) + script[start:end] + '\n')
         preamble = ('set -euo pipefail\n'
                     'stamp=STAMP\n'
                     'pending_recovery=""\n'
@@ -927,7 +970,8 @@ class InstallRound2Tests(unittest.TestCase):
                     f'base={base}\n'
                     'log_opts=()\n'
                     'blocky_image=ghcr.io/0xerr0r/blocky:v0.38.0\n')
-        result = self.run_bash(function(self.script, 'restore_config') + '\n' + fragment,
+        result = self.run_bash(function(self.script, 'restore_config') + '\n'
+                               + container_helpers(self.script) + '\n' + fragment,
                                preamble, fake_healthcheck='ok', fake_schema='ok',
                                fake_run='fail' if run_fails else 'ok')
         return result
@@ -1045,7 +1089,18 @@ if __name__ == '__main__':
 DOCKER_FAKE = """#!/bin/sh
 echo "docker $*" >> "$LOG"
 case "$1" in
-  ps) [ -f "$FIXTURES/names" ] && cat "$FIXTURES/names" ;;
+  ps) [ "$FAKE_DAEMON" = down ] && exit 1; [ -f "$FIXTURES/names" ] && cat "$FIXTURES/names" ;;
+  run)
+    # Po `docker run -d` demon utworzył kontener: modelujemy to plikiem-fixture,
+    # żeby wycofanie widziało nazwę dokładnie tak, jak w rzeczywistości.
+    name=""
+    previous=""
+    for arg in "$@"; do
+      [ "$previous" = "--name" ] && name=$arg
+      previous=$arg
+    done
+    [ -n "$name" ] && touch "$FIXTURES/$name.exists"
+    exit 0 ;;
   inspect)
     last=""
     for arg in "$@"; do last=$arg; done
@@ -1054,6 +1109,7 @@ case "$1" in
       *'RestartPolicy.Name'*) echo "${FAKE_POLICY-unless-stopped}" ;;
       *'MaximumRetryCount'*) echo "${FAKE_RETRY-0}" ;;
       *'{{.State.Running}}'*) echo "${FAKE_RUNNING-false}" ;;
+      *'io.blockysetup.managed'*) [ -f "$FIXTURES/$last.foreign" ] && echo '' || echo true ;;
     esac
     [ -f "$FIXTURES/$last.json" ] && { cat "$FIXTURES/$last.json"; exit 0; }
     [ -f "$FIXTURES/$last.exists" ] && exit 0
@@ -1061,6 +1117,7 @@ case "$1" in
   info) [ "$FAKE_DAEMON" = down ] && exit 1; exit 0 ;;
   start) [ "$FAKE_DAEMON" = down ] && exit 1; exit 0 ;;
   stop) [ "$FAKE_STOP" = fail ] && exit 1; exit 0 ;;
+  update) [ "$FAKE_UPDATE" = fail ] && exit 1; exit 0 ;;
   restart) [ "$FAKE_RESTART" = fail ] && exit 1; exit 0 ;;
   volume)
     [ "$FAKE_VOLUME" = missing ] && exit 1
@@ -1133,7 +1190,8 @@ class InstallFixTests(unittest.TestCase):
         """Fragment trapu: on_exit/on_abort + abort_run + wszystko, z czego korzystają."""
         return '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
                           function(self.script, 'something_touched'),
-                          function(self.script, 'abort_run'), journal_reader(self.script), function(self.script, 'recover'),
+                          function(self.script, 'abort_run'), journal_reader(self.script),
+                           container_helpers(self.script), function(self.script, 'recover'),
                           function(self.script, 'restore_config'),
                           monitoring_functions(self.script)])
 
@@ -1179,6 +1237,7 @@ class InstallFixTests(unittest.TestCase):
         (self.folder / 'blocky-db.exists').write_text('')
         fragment = ('\n'.join([function(self.script, 'restart_policy_of'),
                                 function(self.script, 'policy_for'),
+                                container_helpers(self.script),
                                 function(self.script, 'retire')]))
         preamble = ('set -euo pipefail\n'
                     'stamp=STAMP\n'
@@ -1204,6 +1263,7 @@ class InstallFixTests(unittest.TestCase):
         (self.folder / 'blocky-prometheus.exists').write_text('')
         (self.folder / 'blocky-prometheus-before-STAMP.exists').write_text('')
         fragment = '\n'.join([function(self.script, 'retire'), function(self.script, 'recover'),
+                              container_helpers(self.script),
                               function(self.script, 'mark_replaced'),
                               function(self.script, 'restart_policy_of'), function(self.script, 'policy_for'),
                               self.trap_fragment()])
@@ -1411,6 +1471,7 @@ class InstallFixTests(unittest.TestCase):
         (self.folder / 'blocky-db.exists').write_text('')
         (self.folder / 'blocky-db-before-STAMP.exists').write_text('')
         fragment = '\n'.join([function(self.script, 'retire'), function(self.script, 'recover'),
+                              container_helpers(self.script),
                               function(self.script, 'restart_policy_of'),
                               function(self.script, 'policy_for')])
         preamble = ('set -euo pipefail\n'
@@ -1430,6 +1491,7 @@ class InstallFixTests(unittest.TestCase):
         (self.folder / 'blocky-db.exists').write_text('')
         (self.folder / 'blocky-db-before-STAMP.exists').write_text('')
         fragment = '\n'.join([function(self.script, 'retire'), function(self.script, 'recover'),
+                              container_helpers(self.script),
                               function(self.script, 'restart_policy_of'),
                               function(self.script, 'policy_for')])
         preamble = ('set -euo pipefail\n'
@@ -1687,6 +1749,21 @@ esac
 exit 0
 """
 
+# Docker, który zatrzymuje kontener, ale odmawia wyłączenia mu autostartu.
+DOCKER_UPDATE_FAILS = """#!/bin/sh
+echo "docker $*" >> "$LOG"
+case "$1" in
+  ps) cat "$FIXTURES/names" ;;
+  inspect)
+    last=""
+    for arg in "$@"; do last=$arg; done
+    [ -f "$FIXTURES/$last.json" ] && { cat "$FIXTURES/$last.json"; exit 0; }
+    exit 1 ;;
+  update) exit 1 ;;
+esac
+exit 0
+"""
+
 # python3, który zatrzymał jeden kontener bazy i wywrócił się na kolejnym.
 PYTHON_PARTIAL_STOP = """#!/bin/sh
 for last; do :; done
@@ -1761,7 +1838,31 @@ class InstallVerifierFixTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sorted(stopped.read_text().split()), sorted(names))
 
-    def test_failed_recovery_reads_the_partial_stop_list_before_exiting(self):
+    # --- (b): zatrzymane archiwum nie może wstać samo po restarcie demona ----
+    def test_the_autostart_of_a_stopped_archive_is_disabled(self):
+        # Archiwum z polityką `always` wstałoby po restarcie demona obok nowej bazy na
+        # tym samym wolumenie — odzysk wyłącza mu autostart zaraz po zatrzymaniu.
+        stopped = self.folder / 'stopped.txt'
+        name = 'blocky-db-before-20260101T000000Z'
+        result = self.run_db_recovery([name], stopped, DOCKER_FAKE)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertIn(f'docker stop --timeout 60 {name}', calls)
+        self.assertIn(f'docker update --restart=no {name}', calls)
+        self.assertLess(calls.index(f'docker stop --timeout 60 {name}'),
+                        calls.index(f'docker update --restart=no {name}'))
+
+    def test_a_failed_autostart_change_refuses_the_recovery(self):
+        # Nie udało się wyłączyć autostartu: archiwum jest już zatrzymane, więc odzysk
+        # odmawia, a nazwa zostaje w dzienniku dla wycofania.
+        stopped = self.folder / 'stopped.txt'
+        name = 'blocky-db-before-20260101T000000Z'
+        result = self.run_db_recovery([name], stopped, DOCKER_UPDATE_FAILS)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie udało się wyłączyć autostartu archiwalnego kontenera bazy', result.stderr)
+        self.assertIn(name, stopped.read_text())
+
+    def test_failed_recovery_leaves_the_journal_for_the_rollback(self):
         self.fake('python3', PYTHON_PARTIAL_STOP)
         # Dziennik zawiera tylko nazwy kontenerów, które nadal istnieją:
         # wycofanie nie może startować nieistniejącego kontenera.
@@ -1769,8 +1870,9 @@ class InstallVerifierFixTests(unittest.TestCase):
         (self.folder / 'blocky-db-before-20260101T000000Z.exists').write_text('')
         base = self.folder / 'base'
         base.mkdir()
-        body = journal_reader(self.script) + region(self.script, 'db_recovery_flag=no-recover-data',
-                                                    '$db_recovery)."\nfi\n')
+        body = (journal_reader(self.script) + container_helpers(self.script)
+                + region(self.script, 'db_recovery_flag=no-recover-data',
+                          '$db_recovery)."\nfi\n'))
         preamble = ('set -euo pipefail\n'
                     'recover_data=true\n'
                     f'base={base}\n'
@@ -1780,14 +1882,19 @@ class InstallVerifierFixTests(unittest.TestCase):
                     "trap 'printf \"ARCHIVAL=[%s]\\n\" \"$archival_stopped\"' EXIT\n")
         result = self.run_bash(body, preamble)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('ARCHIVAL=[blocky-db-before-20260101T000000Z ]', result.stdout)
-        self.assertFalse((base / '.db-recovery-stopped.tmp').exists())
+        # Ścieżka Pythona nie czyta i nie kasuje dziennika: robi to wycofanie, które
+        # kasuje go dopiero po udanym podniesieniu wszystkich nazw. Wcześniej plik
+        # znikał tutaj, więc nieudane wycofanie gubiło nazwy dla następnego przebiegu.
+        self.assertIn('ARCHIVAL=[]', result.stdout)
+        self.assertEqual((base / '.db-recovery-stopped.tmp').read_text().strip(),
+                         'blocky-db-before-20260101T000000Z')
 
     def test_stopped_archival_container_alone_triggers_the_rollback(self):
         self.fake('docker', DOCKER_FAKE)
         fragment = '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
                               function(self.script, 'something_touched'),
-                              function(self.script, 'abort_run'), journal_reader(self.script), function(self.script, 'recover'),
+                              function(self.script, 'abort_run'), journal_reader(self.script),
+                           container_helpers(self.script), function(self.script, 'recover'),
                               function(self.script, 'restore_config'),
                               monitoring_functions(self.script)])
         preamble = ('set -euo pipefail\n'
@@ -1867,6 +1974,7 @@ class InstallVerifierFixTests(unittest.TestCase):
         prometheus_new = monitoring / 'prometheus.yml.new'
         prometheus_new.write_text('nowy\n')
         fragment = '\n'.join([function(self.script, 'on_abort'), function(self.script, 'abort_run'), journal_reader(self.script),
+                              container_helpers(self.script),
                               function(self.script, 'recover'), function(self.script, 'restore_config'),
                               monitoring_functions(self.script)])
         preamble = ('set -euo pipefail\n'
@@ -1920,7 +2028,8 @@ exit 0
         (monitoring / 'mariadb.env').write_text('MARIADB_PASSWORD=secret\n')
         fragment = '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
                               function(self.script, 'something_touched'),
-                              function(self.script, 'abort_run'), journal_reader(self.script), function(self.script, 'recover'),
+                              function(self.script, 'abort_run'), journal_reader(self.script),
+                           container_helpers(self.script), function(self.script, 'recover'),
                               function(self.script, 'restore_config'),
                               monitoring_functions(self.script)])
         body = (fragment + "\ntrap 'on_exit' EXIT\n"
@@ -1949,9 +2058,12 @@ exit 0
     def test_archival_container_that_still_runs_is_not_started_again(self):
         # `docker stop` zwrócił błąd, a kontener wciąż działa: wycofanie go nie podnosi.
         self.fake('docker', DOCKER_FAKE)
+        self.fake('sleep', SLEEP)
+        (self.folder / 'blocky-db-before-20260101T000000Z.exists').write_text('')
         fragment = '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
                               function(self.script, 'something_touched'),
-                              function(self.script, 'abort_run'), journal_reader(self.script), function(self.script, 'recover'),
+                              function(self.script, 'abort_run'), journal_reader(self.script),
+                           container_helpers(self.script), function(self.script, 'recover'),
                               function(self.script, 'restore_config'),
                               monitoring_functions(self.script)])
         preamble = ('set -euo pipefail\n'
@@ -2194,6 +2306,7 @@ class InstallRound3Tests(unittest.TestCase):
         fragment = '\n'.join([function(self.script, 'on_abort'),
                                function(self.script, 'something_touched'),
                                function(self.script, 'abort_run'), journal_reader(self.script),
+                           container_helpers(self.script),
                                function(self.script, 'restart_policy_of'),
                                function(self.script, 'policy_for'),
                                function(self.script, 'recover'),
@@ -2307,7 +2420,8 @@ class InstallRound3FollowupTests(unittest.TestCase):
     def abort_fragment(self):
         return '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
                            function(self.script, 'something_touched'),
-                           function(self.script, 'abort_run'), journal_reader(self.script), function(self.script, 'recover'),
+                           function(self.script, 'abort_run'), journal_reader(self.script),
+                           container_helpers(self.script), function(self.script, 'recover'),
                            function(self.script, 'restore_config'),
                            function(self.script, 'restart_policy_of'),
                            function(self.script, 'policy_for'),
@@ -2425,9 +2539,10 @@ class InstallRound3FollowupTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('zmiana', result.stdout)
 
-    def test_an_old_journal_is_read_before_it_is_removed(self):
+    def test_an_old_journal_is_kept_for_the_rollback(self):
         # Dziennik po poprzednim przebiegu zawiera nazwy zatrzymanych kontenerów:
-        # usuwanie go bez czytania gubiłoby informację o ich zatrzymaniu.
+        # ścieżka Pythona dopisuje do niego i zostawia go dla wycofania, które czyta
+        # cały plik — nazwy z poprzedniego przebiegu też muszą wrócić do pracy.
         self.fake('python3', PYTHON_APPEND_STOP)
         # Dziennik zawiera tylko nazwy kontenerów, które nadal istnieją.
         self.fake('docker', DOCKER_FAKE)
@@ -2437,8 +2552,9 @@ class InstallRound3FollowupTests(unittest.TestCase):
         base.mkdir()
         journal = base / '.db-recovery-stopped.tmp'
         journal.write_text('blocky-db-before-20251231T000000Z ')
-        body = journal_reader(self.script) + region(self.script, 'db_recovery_flag=no-recover-data',
-                                                    '$db_recovery)."\nfi\n')
+        body = (journal_reader(self.script) + container_helpers(self.script)
+                + region(self.script, 'db_recovery_flag=no-recover-data',
+                          '$db_recovery)."\nfi\n'))
         preamble = ('set -euo pipefail\n'
                     'recover_data=true\n'
                     f'base={base}\n'
@@ -2448,7 +2564,9 @@ class InstallRound3FollowupTests(unittest.TestCase):
                     "trap 'printf \"ARCHIVAL=[%s]\\n\" \"$archival_stopped\"' EXIT\n")
         result = self.run_bash(body, preamble)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('blocky-db-before-20251231T000000Z', result.stdout)
+        self.assertIn('ARCHIVAL=[]', result.stdout)
+        self.assertIn('blocky-db-before-20251231T000000Z', journal.read_text())
+        self.assertIn('blocky-db-before-20260101T000000Z', journal.read_text())
 
     # --- T26: kontrola własności przed pierwszą zmianą --------------------
     def test_the_ownership_is_checked_before_the_first_change(self):
@@ -2564,6 +2682,7 @@ class InstallRound4Tests(unittest.TestCase):
         return '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
                            function(self.script, 'something_touched'),
                            function(self.script, 'abort_run'), journal_reader(self.script),
+                           container_helpers(self.script),
                            function(self.script, 'recover'),
                            function(self.script, 'restart_policy_of'),
                            function(self.script, 'policy_for'),
@@ -2623,7 +2742,13 @@ class InstallRound4Tests(unittest.TestCase):
         inspect)
             last=""
             for arg in "$@"; do last=$arg; done
+            case "$*" in
+                *'io.blockysetup.managed'*) echo true; return 0 ;;
+                *'{{.State.Running}}'*) echo false; return 0 ;;
+            esac
             [ "$last" = "blocky-before-STAMP" ] && return 0
+            # Demon zdążył utworzyć kontener blocky, zanim przyszła komenda `run`.
+            [ "$last" = "blocky" ] && return 0
             return 1 ;;
         run) on_abort 2 ;;
     esac
@@ -2642,6 +2767,12 @@ class InstallRound4Tests(unittest.TestCase):
         docker_function = """docker() {
     echo "docker $*" >> "$LOG"
     case "$1" in
+        inspect)
+            case "$*" in
+                *'io.blockysetup.managed'*) echo true ;;
+                *'{{.State.Running}}'*) echo false ;;
+            esac
+            return 0 ;;
         run) return 1 ;;
     esac
     return 0
@@ -2660,6 +2791,8 @@ class InstallRound4Tests(unittest.TestCase):
         # monitoringu nie ruszamy (prometheus.yml musi zostać dla działającego
         # kontenera, a katalogi Grafany nie mogą zostać opróżnione).
         self.fake('docker', DOCKER_FAKE)
+        (self.folder / 'blocky-prometheus.exists').write_text('')
+        (self.folder / 'blocky-grafana.exists').write_text('')
         monitoring = self.folder / 'monitoring'
         (monitoring / 'grafana' / 'provisioning').mkdir(parents=True)
         (monitoring / 'grafana' / 'provisioning' / 'live.yml').write_text('live\n')
@@ -2691,6 +2824,7 @@ class InstallRound4Tests(unittest.TestCase):
         monitoring = self.folder / 'monitoring'
         monitoring.mkdir()
         body = '\n'.join([function(self.script, 'retire'), function(self.script, 'recover'),
+                          container_helpers(self.script),
                           function(self.script, 'mark_replaced'),
                           function(self.script, 'mark_recovered'),
                           function(self.script, 'remember_pending'),
@@ -2716,9 +2850,12 @@ class InstallRound4Tests(unittest.TestCase):
         base = self.folder / 'base'
         base.mkdir()
         body = '\n'.join([function(self.script, 'retire'), function(self.script, 'recover'),
+                          container_helpers(self.script),
                           function(self.script, 'mark_replaced'),
                           function(self.script, 'mark_recovered'),
+                          function(self.script, 'remember_pending'),
                           function(self.script, 'stop_new_database'),
+                          function(self.script, 'db_guard_note'),
                           function(self.script, 'restart_policy_of'),
                           function(self.script, 'policy_for'),
                           self.abort_fragment()])
@@ -2902,8 +3039,9 @@ class InstallRound4Tests(unittest.TestCase):
         (self.folder / 'blocky-db-before-20260101T000000Z.exists').write_text('')
         base = self.folder / 'base'
         base.mkdir()
-        body = journal_reader(self.script) + region(self.script, 'db_recovery_flag=no-recover-data',
-                                                    '$db_recovery)."\nfi\n')
+        body = (journal_reader(self.script) + container_helpers(self.script)
+                + region(self.script, 'db_recovery_flag=no-recover-data',
+                          '$db_recovery)."\nfi\n'))
         preamble = ('set -euo pipefail\n'
                     'recover_data=true\n'
                     f'base={base}\n'
@@ -2915,3 +3053,424 @@ class InstallRound4Tests(unittest.TestCase):
         self.assertIn('Odmowa dotyczy automatycznego odtworzenia kontenera bazy',
                       result.stderr)
         self.assertIn('archiwalny kontener', result.stderr)
+
+
+# --- atrapy rundy 5 --------------------------------------------------------
+
+# Demon nie odpowiada: `inspect` i `ps` zawodzą, więc stanu kontenera nie da
+# się potwierdzić — wycofanie musi przerwać, a nie zgadywać.
+DOCKER_NO_STATE = """#!/bin/sh
+echo "docker $*" >> "$LOG"
+case "$1" in
+  inspect|ps|info) exit 1 ;;
+esac
+exit 0
+"""
+
+# Kontener, który nigdy nie zatrzymuje się (okno zatrzymywania, które się nie
+# kończy): `State.Running` wciąż wynosi true, więc `docker start` byłby
+# cichym no-op (304, kod 0).
+DOCKER_NEVER_STOPS = """#!/bin/sh
+echo "docker $*" >> "$LOG"
+case "$1" in
+  inspect)
+    last=""
+    for arg in "$@"; do last=$arg; done
+    case "$*" in
+      *'{{.State.Running}}'*) echo true ;;
+      *'io.blockysetup.managed'*) echo true ;;
+    esac
+    [ -f "$FIXTURES/$last.exists" ] && exit 0 || exit 1 ;;
+  ps) exit 0 ;;
+esac
+exit 0
+"""
+
+# Kontener zatrzymuje się dopiero po trzecim odpytaniu: model okna zatrzymywania.
+DOCKER_STOPS_LATE = """#!/bin/sh
+echo "docker $*" >> "$LOG"
+case "$1" in
+  inspect)
+    last=""
+    for arg in "$@"; do last=$arg; done
+    case "$*" in
+      *'{{.State.Running}}'*)
+        count=$(cat "$FIXTURES/$last.count" 2>/dev/null || echo 0)
+        count=$((count + 1))
+        echo "$count" > "$FIXTURES/$last.count"
+        [ "$count" -ge 3 ] && echo false || echo true ;;
+      *'io.blockysetup.managed'*) echo true ;;
+    esac
+    [ -f "$FIXTURES/$last.exists" ] && exit 0 || exit 1 ;;
+  ps) exit 0 ;;
+esac
+exit 0
+"""
+
+# `inspect` zawodzi, ale lista kontenerów odpowiada: stanu nie da się
+# potwierdzić, więc nazwa musi zostać w dzienniku odzysku.
+DOCKER_INSPECT_ERROR = """#!/bin/sh
+echo "docker $*" >> "$LOG"
+case "$1" in
+  inspect) exit 1 ;;
+  ps)
+    [ "$FAKE_DAEMON" = down ] && exit 1
+    echo "blocky-db-before-20260101T000000Z"
+    exit 0 ;;
+  start) [ "$FAKE_DAEMON" = down ] && exit 1; exit 0 ;;
+esac
+exit 0
+"""
+
+
+class InstallRound5Tests(unittest.TestCase):
+    """Runda 5: wycofanie nie usuwa cudzych kontenerów, bramki są fail-closed."""
+
+    def setUp(self):
+        self.script = (ROOT / 'install.sh').read_text()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+
+    def fake(self, name, body):
+        path = self.folder / name
+        path.write_text(body)
+        path.chmod(0o755)
+
+    def calls(self):
+        log = self.folder / 'calls.log'
+        return log.read_text().splitlines() if log.exists() else []
+
+    def env(self, **fakes):
+        env = dict(os.environ,
+                   PATH=f'{self.folder}:{Path(sys.executable).parent}:{os.environ["PATH"]}',
+                   LOG=str(self.folder / 'calls.log'), FIXTURES=str(self.folder))
+        env.update({key.upper(): value for key, value in fakes.items()})
+        return env
+
+    def run_bash(self, body, preamble='set -euo pipefail\n', **fakes):
+        return subprocess.run(['bash', '-c', preamble + body],
+                              env=self.env(**fakes), capture_output=True, text=True)
+
+    def abort_fragment(self):
+        return '\n'.join([function(self.script, 'on_exit'), function(self.script, 'on_abort'),
+                          function(self.script, 'something_touched'),
+                          function(self.script, 'abort_run'), journal_reader(self.script),
+                          container_helpers(self.script),
+                          function(self.script, 'recover'),
+                          function(self.script, 'restart_policy_of'),
+                          function(self.script, 'policy_for'),
+                          function(self.script, 'restore_config'),
+                          monitoring_functions(self.script)])
+
+    def state_preamble(self, base='/nonexistent', pending='', archival='', journal='/nonexistent',
+                       monitoring='/nonexistent', ready='false'):
+        return ('set -euo pipefail\n'
+                'stamp=STAMP\n'
+                f"pending_recovery='{pending}'\n"
+                "backup=''\n"
+                "config_backup_local=''\n"
+                f'config_backup_ready={ready}\n'
+                'monitoring_backup_ready=false\n'
+                f"archival_stopped='{archival}'\n"
+                "replaced_services=''\n"
+                "fresh_services=''\n"
+                "retired_present=''\n"
+                "retired_policy=''\n"
+                'config_committed=false\n'
+                'blocky_touched=false\n'
+                'abort_handled=false\n'
+                'completed=false\n'
+                f'base={base}\n'
+                f'monitoring={monitoring}\n'
+                f'db_stopped_file={journal}\n'
+                'log_opts=()\n'
+                'blocky_image=ghcr.io/0xerr0r/blocky:v0.38.0\n')
+
+    def retire_fragment(self):
+        """Fragment `retire`/`recover` wraz z pomocnikami stanu kontenera."""
+        return '\n'.join([function(self.script, 'restart_policy_of'),
+                          function(self.script, 'policy_for'),
+                          container_helpers(self.script),
+                          function(self.script, 'retire'),
+                          function(self.script, 'recover')])
+
+    def database_step_source(self):
+        """Fragment wymiany kontenera bazy wraz z kontrolą gotowości."""
+        start = self.script.index('retire blocky-db')
+        end = self.script.index('\nif docker inspect blocky >/dev/null 2>&1; then', start)
+        return self.script[start:end]
+
+    def fresh_blocky_source(self):
+        """Gałąź `else` tworzenia świeżego kontenera blocky (bez otaczającego `fi`)."""
+        index = self.script.index('docker run -d --name blocky ')
+        start = self.script.rindex('\nelse\n', 0, index) + len('\nelse\n')
+        end = self.script.index('\nfi\n', index)
+        return self.script[start:end]
+
+    # --- R5-02: wycofanie nie usuwa cudzego kontenera ----------------------
+    def test_retire_stops_when_the_container_state_cannot_be_confirmed(self):
+        # Nie da się potwierdzić, czy kontener istnieje (demon nie odpowiada):
+        # wycofanie musi przerwać, zanim cokolwiek zmutuje. Wcześniej `retire`
+        # wracał sukcesem, a `recover` kasował potem kontener po nazwie.
+        self.fake('docker', DOCKER_NO_STATE)
+        body = self.retire_fragment() + '\nretire blocky-db\n'
+        result = self.run_bash(body, self.state_preamble())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Nie udało się ustalić, czy kontener blocky-db istnieje',
+                      result.stderr)
+        calls = self.calls()
+        self.assertFalse(any(call.startswith(('docker stop', 'docker rename', 'docker rm'))
+                             for call in calls), calls)
+
+    def test_retire_of_every_service_uses_the_same_fail_closed_gate(self):
+        # Ten sam kod obsługuje bazę, Blocky i monitoring: bramka musi obowiązywać
+        # wszystkie trzy usługi, inaczej obcy kontener ginie tylko w jednej z nich.
+        self.fake('docker', DOCKER_NO_STATE)
+        body = self.retire_fragment() + '\nfor name in blocky-db blocky blocky-prometheus; do\n'
+        body += '    retire "$name" || true\ndone\n'
+        result = self.run_bash(body, self.state_preamble())
+        self.assertEqual(result.stderr.count('Nie udało się ustalić, czy kontener'), 3,
+                         result.stderr)
+        calls = self.calls()
+        self.assertFalse(any(call.startswith(('docker stop', 'docker rename', 'docker rm'))
+                             for call in calls), calls)
+
+    def test_recover_does_not_remove_a_foreign_container(self):
+        # Kontener pod naszą nazwą, ale bez naszego znacznika, należy do kogoś
+        # innego: `docker rm -f` po nazwie skasowałby jego dane.
+        self.fake('docker', DOCKER_FAKE)
+        (self.folder / 'blocky-db.exists').write_text('')
+        (self.folder / 'blocky-db.foreign').write_text('')
+        (self.folder / 'blocky-db-before-STAMP.exists').write_text('')
+        body = self.retire_fragment() + '\nrecover blocky-db\n'
+        result = self.run_bash(body, self.state_preamble())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('docker rm -f blocky-db', self.calls())
+        self.assertIn('io.blockysetup.managed', result.stderr)
+
+    def test_the_fresh_blocky_container_is_not_removed_when_a_foreign_container_holds_the_name(self):
+        # Świeży Blocky: nazwa mogła zostać zajęta przez obcy kontener. Wycofanie
+        # nie może go skasować, żeby odzyskać swoją nazwę.
+        docker_function = """docker() {
+    echo "docker $*" >> "$LOG"
+    case "$1" in
+        inspect)
+            case "$*" in
+                *'io.blockysetup.managed'*) echo ''; return 0 ;;
+                *'{{.State.Running}}'*) echo false; return 0 ;;
+            esac
+            return 0 ;;
+        run) return 1 ;;
+    esac
+    return 0
+}
+"""
+        body = (docker_function + self.abort_fragment()
+                + function(self.script, 'remember_pending')
+                + "\ntrap 'on_exit' EXIT\n" + self.fresh_blocky_source() + '\n')
+        result = self.run_bash(body, self.state_preamble())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('docker rm -f blocky', self.calls())
+        self.assertIn('io.blockysetup.managed', result.stderr)
+
+    # --- A2: start dopiero po faktycznym zatrzymaniu -----------------------
+    def test_retire_waits_for_the_container_to_actually_stop(self):
+        # Kontener nie zatrzymuje się: po przekroczeniu budżetu stanu nie
+        # potwierdziliśmy, więc wycofanie przerywa (fail closed) zamiast
+        # zmieniać nazwę kontenera, który wciąż działa.
+        self.fake('docker', DOCKER_NEVER_STOPS)
+        self.fake('sleep', SLEEP)
+        (self.folder / 'blocky-db.exists').write_text('')
+        body = self.retire_fragment() + '\nretire blocky-db\n'
+        result = self.run_bash(body, self.state_preamble())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('nie zatrzymał się w wyznaczonym czasie', result.stderr)
+        self.assertNotIn('docker rename blocky-db blocky-db-before-STAMP', self.calls())
+
+    def test_the_rollback_waits_for_a_container_that_is_still_stopping(self):
+        # Kontener w oknie zatrzymywania: `docker start` byłby cichym no-op
+        # (304, kod 0), więc wycofanie czeka na faktyczne zatrzymanie i dopiero
+        # potem podnosi kontener.
+        self.fake('docker', DOCKER_STOPS_LATE)
+        self.fake('sleep', SLEEP)
+        (self.folder / 'blocky-db-before-20260101T000000Z.exists').write_text('')
+        preamble = self.state_preamble(
+            archival='blocky-db-before-20260101T000000Z')
+        body = self.abort_fragment() + "\ntrap 'on_exit' EXIT\nexit 1\n"
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('docker start blocky-db-before-20260101T000000Z', self.calls())
+        self.assertIn('wrócił do pracy', result.stderr)
+
+    # --- B1: dziennik odzysku nie gubi nazny przy błędzie inspect -----------
+    def test_the_journal_keeps_the_name_when_the_state_cannot_be_confirmed(self):
+        # Chwilowy błąd `inspect` przy żywym demonie nie może zgubić nazwy:
+        # kontener zostałby zatrzymany na zawsze, a następny przebieg nie
+        # wiedziałby, co podnieść.
+        self.fake('docker', DOCKER_INSPECT_ERROR)
+        base = self.folder / 'base'
+        base.mkdir()
+        journal = base / '.db-recovery-stopped.tmp'
+        journal.write_text('blocky-db-before-20260101T000000Z ')
+        preamble = self.state_preamble(base, journal=journal)
+        body = self.abort_fragment() + "\ntrap 'on_exit' EXIT\nexit 1\n"
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('docker start blocky-db-before-20260101T000000Z', self.calls())
+
+    # --- B2: stop_new_database mówi prawdę ---------------------------------
+    def database_step(self, **fakes):
+        self.fake('docker', DOCKER_BLOCKY)
+        self.fake('sleep', SLEEP)
+        base = self.folder / 'base'
+        base.mkdir(exist_ok=True)
+        body = '\n'.join([function(self.script, 'retire'), function(self.script, 'recover'),
+                          container_helpers(self.script),
+                          function(self.script, 'mark_replaced'),
+                          function(self.script, 'mark_recovered'),
+                          function(self.script, 'remember_pending'),
+                          function(self.script, 'stop_new_database'),
+                          function(self.script, 'db_guard_note'),
+                          function(self.script, 'restart_policy_of'),
+                          function(self.script, 'policy_for'),
+                          self.abort_fragment()])
+        body += "\ntrap 'on_exit' EXIT\n" + self.database_step_source() + '\n'
+        preamble = self.state_preamble(base, ready='true')
+        preamble += 'db_image=mariadb:11.4.14\n'
+        return self.run_bash(body, preamble, fake_healthcheck='fail', fake_run='ok', **fakes)
+
+    def test_stop_new_database_does_not_claim_a_stop_that_failed(self):
+        # Nie udało się zatrzymać kontenera: komunikat nie może twierdzić, że
+        # został zatrzymany, i musi wskazać ręczne działanie.
+        result = self.database_step(fake_stop='fail')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn('został zatrzymany z wyłączonym autostartem', result.stderr)
+        self.assertIn('nie udało się zatrzymać nowego kontenera blocky-db', result.stderr)
+        self.assertIn('docker stop blocky-db', result.stderr)
+
+    def test_stop_new_database_does_not_claim_a_disabled_autostart(self):
+        # Nie udało się wyłączyć autostartu: komunikat musi o tym powiedzieć,
+        # bo inaczej operator myśli, że kontener nie wstanie po restarcie hosta.
+        result = self.database_step(fake_update='fail')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn('został zatrzymany z wyłączonym autostartem', result.stderr)
+        self.assertIn('nie udało się wyłączyć mu autostartu', result.stderr)
+
+    # --- B3: komunikat nie odsyła do logów usuniętego kontenera -------------
+    def test_the_messages_do_not_point_at_the_logs_of_a_removed_container(self):
+        # Wycofanie usuwa nowy kontener, więc odsyłanie operatora do
+        # `docker logs` tego kontenera kazałoby mu szukać logów nieistniejącego
+        # kontenera. Logi nowego kontenera wypisuje `wait_http` przed wycofaniem.
+        for name in ('blocky-prometheus', 'blocky-grafana'):
+            message = region(self.script, f'Brak zachowanego kontenera {name};', '\n')
+            self.assertIn('logi wypisano powyżej', message)
+            self.assertNotIn('docker logs', message)
+
+    # --- #8: nieudane wyłączenie autostartu blokuje podniesienie archiwum ---
+    def test_the_rollback_does_not_start_the_archive_when_the_autostart_cannot_be_disabled(self):
+        # Nowy blocky-db i archiwum nie mogą wstać obok siebie na tym samym
+        # wolumenie (dwie MariaDB na jednym datadirze). Bez potwierdzonego
+        # wyłączenia autostartu wycofanie nie podnosi archiwum.
+        self.fake('docker', DOCKER_FAKE)
+        base = self.folder / 'base'
+        base.mkdir()
+        (self.folder / 'blocky-db.exists').write_text('')
+        preamble = self.state_preamble(base, archival='blocky-db-before-20260101T000000Z')
+        body = self.abort_fragment() + "\ntrap 'on_exit' EXIT\nexit 1\n"
+        result = self.run_bash(body, preamble, fake_update='fail')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn('docker start blocky-db-before-20260101T000000Z', self.calls())
+        self.assertIn('Nie udało się wyłączyć autostartu kontenera blocky-db',
+                      result.stderr)
+        self.assertNotIn('nowy blocky-db pozostaje zatrzymany z wyłączonym autostartem',
+                         result.stderr)
+
+    # --- #10: sygnał przy tworzeniu świeżej bazy ---------------------------
+    def test_a_signal_during_the_creation_of_a_fresh_database_removes_the_container(self):
+        # Sygnał w oknie między utworzeniem kontenera przez demona a
+        # rejestracją nazwy zostawiłoby świeży kontener z --restart
+        # unless-stopped: po restarcie hosta wstałby na wolumenie bazy.
+        docker_function = """docker() {
+    echo "docker $*" >> "$LOG"
+    case "$1" in
+        inspect)
+            last=""
+            for arg in "$@"; do last=$arg; done
+            case "$*" in
+                *'io.blockysetup.managed'*) echo true ;;
+                *'{{.State.Running}}'*) echo false ;;
+            esac
+            [ -f "$FIXTURES/$last.exists" ] && return 0
+            return 1 ;;
+        run) touch "$FIXTURES/blocky-db.exists"; on_abort 2 ;;
+    esac
+    return 0
+}
+"""
+        body = (docker_function + self.abort_fragment()
+                + function(self.script, 'retire')
+                + function(self.script, 'remember_pending')
+                + function(self.script, 'mark_replaced')
+                + function(self.script, 'mark_recovered')
+                + "\ntrap 'on_exit' EXIT\n" + self.database_step_source() + '\n')
+        preamble = self.state_preamble()
+        preamble += 'db_image=mariadb:11.4.14\n'
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertIn('docker rm -f blocky-db', self.calls())
+
+    def test_the_database_name_is_registered_before_the_container_is_created(self):
+        # Sama kolejność w skrypcie: nazwa trafia do kolejki wycofania przed
+        # `docker run`, a `mark_replaced` zdejmuje ją po udanym starcie.
+        step = self.database_step_source()
+        self.assertLess(step.index('remember_pending blocky-db'),
+                        step.index('docker run -d --name blocky-db'))
+        self.assertLess(step.index('docker run -d --name blocky-db'),
+                        step.index('mark_replaced blocky-db'))
+
+    # --- #11: dziennik przeżywa nieudane wycofanie -------------------------
+    def test_the_journal_survives_a_failed_rollback(self):
+        # Nieudany start archiwum (np. padły demon) nie może kasować dziennika:
+        # bez niego następny przebieg nie dokończy odzysku.
+        self.fake('docker', DOCKER_FAKE)
+        base = self.folder / 'base'
+        base.mkdir()
+        journal = base / '.db-recovery-stopped.tmp'
+        journal.write_text('blocky-db-before-20260101T000000Z ')
+        preamble = self.state_preamble(base, journal=journal)
+        body = self.abort_fragment() + "\ntrap 'on_exit' EXIT\nexit 1\n"
+        result = self.run_bash(body, preamble, fake_daemon='down')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('Nie udało się podnieść archiwalnego kontenera bazy', result.stderr)
+        self.assertTrue(journal.exists(), 'dziennik odzysku zniknął po nieudanym wycofaniu')
+        self.assertIn('blocky-db-before-20260101T000000Z', journal.read_text())
+
+    def test_the_journal_is_removed_after_the_archive_is_back(self):
+        # Po udanym podniesieniu archiwum dziennik jest zbędny i znika.
+        self.fake('docker', DOCKER_FAKE)
+        base = self.folder / 'base'
+        base.mkdir()
+        (self.folder / 'blocky-db-before-20260101T000000Z.exists').write_text('')
+        journal = base / '.db-recovery-stopped.tmp'
+        journal.write_text('blocky-db-before-20260101T000000Z ')
+        preamble = self.state_preamble(base, journal=journal)
+        body = self.abort_fragment() + "\ntrap 'on_exit' EXIT\nexit 1\n"
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('docker start blocky-db-before-20260101T000000Z', self.calls())
+        self.assertFalse(journal.exists(), 'dziennik odzysku został po udanym wycofaniu')
+
+    def test_the_journal_is_removed_when_the_install_is_completed(self):
+        # Ścieżka Pythona zostawia dziennik dla wycofania, więc po udanym przebiegu
+        # musi go sprzątnąć koniec instalacji — inaczej trafiłby do następnego
+        # wycofania razem z nazwami archiwów, które celowo zostają zatrzymane.
+        base = self.folder / 'base'
+        base.mkdir()
+        journal = base / '.db-recovery-stopped.tmp'
+        journal.write_text('blocky-db-before-20260101T000000Z ')
+        preamble = self.state_preamble(base, journal=journal)
+        body = region(self.script, 'completed=true', 'exec 9>&-') + '\n'
+        result = self.run_bash(body, preamble)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(journal.exists(), 'dziennik odzysku został po udanej instalacji')

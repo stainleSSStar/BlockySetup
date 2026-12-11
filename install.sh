@@ -179,13 +179,98 @@ retired_policy=''
 # Usługi monitoringu bez poprzednika: ich nowy kontener wycofanie usuwa, więc
 # plików monitoringu dla nich nie przywracamy (pozostają te z repo).
 fresh_services=''
+# Budżet oczekiwania na faktyczne zatrzymanie kontenera. W oknie zatrzymywania
+# `State.Running` wciąż wynosi true, a `docker start` jest wtedy cichym no-op
+# (HTTP 304, kod 0) — skrypt wziąłby bezczynny start za sukces. Po przekroczeniu
+# budżetu stanu nie potwierdziliśmy, więc przerywamy (fail closed).
+stop_wait_attempts=30
+# Stan zabezpieczenia nowego kontenera bazy po nieudanym starcie: 'secured' —
+# zatrzymany i z wyłączonym autostartem, 'stopped-only' — zatrzymany, ale
+# autostart włączony, 'running-only' — nie udało się go zatrzymać, autostart
+# włączony, 'running-autostart-off' — nie udało się go zatrzymać, autostart
+# wyłączony. Komunikaty muszą mówić prawdę, więc czytają ten stan, a nie
+# domyślają się sukcesu.
+db_guard_state=''
+
+# Stan kontenera o podanej nazwie: 'running' — działa, 'stopped' — zatrzymany,
+# 'absent' — nie ma go, 'unknown' — nie dało się potwierdzić (demon nie
+# odpowiada albo `inspect` zawiódł). Rozróżnienie 'absent' i 'unknown' jest
+# istotne: wycofanie woli przerwać niż zgadywać, że kontenera nie ma — zgadywanie
+# kończyło się skasowaniem cudzego kontenera po nazwie.
+container_status() {
+    local name=$1 state names entry
+    if state=$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null); then
+        if [[ $state == true ]]; then printf 'running'; else printf 'stopped'; fi
+        return 0
+    fi
+    # `docker inspect` zawodzi także przy istniejącym kontenerze, więc sam błąd
+    # nie wystarcza: brak kontenera odróżniamy od awarii demona listą kontenerów
+    # (ta zawodzi, gdy demona nie ma) — tak samo, jak w restore.sh.
+    if ! names=$(docker ps -a --format '{{.Names}}' 2>/dev/null); then
+        printf 'unknown'
+        return 1
+    fi
+    for entry in $names; do
+        if [[ $entry == "$name" ]]; then
+            # Kontener istnieje, ale nie wiemy, czy działa — stan jest niepewny.
+            printf 'unknown'
+            return 1
+        fi
+    done
+    printf 'absent'
+    return 0
+}
+
+# Czy kontener należy do tej instalacji? Każdy kontener BlockySetup dostaje
+# znacznik io.blockysetup.managed; obcy kontener go nie ma. Bez tego
+# potwierdzenia nie wolno kasować kontenera tylko dlatego, że nosi naszą nazwę.
+container_is_managed() {
+    local name=$1 marker
+    marker=$(docker inspect --format '{{index .Config.Labels "io.blockysetup.managed"}}' "$name" 2>/dev/null) || return 1
+    [[ $marker == true ]]
+}
+
+# Po `docker stop` czekamy na faktyczne zatrzymanie kontenera: w oknie
+# zatrzymywania `State.Running` wciąż wynosi true, a `docker start` jest wtedy
+# cichym no-op (304, kod 0) — skrypt wziąłby bezczynny start za sukces.
+# Budżet prób ogranicza oczekiwanie; po jego przekroczeniu stanu nie
+# potwierdziliśmy, więc przerywamy (fail closed).
+wait_container_stopped() {
+    local name=$1 attempt status
+    for ((attempt=1; attempt<=${stop_wait_attempts:-30}; attempt++)); do
+        status=$(container_status "$name") || return 1
+        if [[ $status != running ]]; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+
+# Usunięcie kontenera, o którym potwierdziliśmy, że należy do naszej instalacji
+# (nosi znacznik io.blockysetup.managed). Obcego kontenera nigdy nie usuwamy:
+# nazwa mogła zostać zajęta przez kogoś innego w trakcie instalacji, a
+# `docker rm -f` po nazwie skasowałby wtedy jego dane.
+remove_new_container() {
+    local name=$1 status
+    status=$(container_status "$name") || status=unknown
+    case $status in
+        absent) return 0 ;;
+        unknown)
+            echo "Nie udało się ustalić, czy kontener $name istnieje — nie usuwam go." >&2
+            return 1 ;;
+    esac
+    if ! container_is_managed "$name"; then
+        echo "Kontener $name nie ma znacznika io.blockysetup.managed — nie usuwam go (to nie jest kontener tej instalacji)." >&2
+        return 1
+    fi
+    docker rm -f "$name" >/dev/null 2>&1 || return 1
+}
 
 # Dziennik odzysku bazy czytamy tylko w poszukiwaniu nazw kontenerów, które nadal
 # istnieją: stary wpis (kontener usunięty ręcznie) nie może skutkować błędem
 # `docker start` i niepokoić operatora. Zapisujemy nazwy w tym samym układzie
 # (oddzielone spacją, z spacją na końcu), w jakim Python je dopisuje.
 read_recovery_journal() {
-    local file=$1 names name kept='' daemon=''
+    local file=$1 names name kept='' status
     [[ -n $file && -f $file ]] || return 0
     names=$(cat "$file" 2>/dev/null) || return 0
     for name in $names; do
@@ -193,16 +278,22 @@ read_recovery_journal() {
             blocky-db-before-*) ;;
             *) continue ;;
         esac
-        if docker inspect "$name" >/dev/null 2>&1; then
-            kept="$kept$name "
-            continue
-        fi
-        # Padły demon to nie to samo co usunięty kontener: nazwę zostawiamy, żeby
-        # `docker start` zgłosił błąd zamiast ciszy. Demona sprawdzamy raz na przebieg.
-        if [[ -z $daemon ]]; then
-            if docker info >/dev/null 2>&1; then daemon=up; else daemon=down; fi
-        fi
-        [[ $daemon == up ]] || kept="$kept$name "
+        # Stan czytamy razem z istnieniem kontenera: sam `inspect` zawodzi także
+        # przy istniejącym kontenerze, a chwilowy błąd nie może zgubić nazwy w
+        # dzienniku (kontener zostałby zatrzymany na zawsze).
+        status=$(container_status "$name") || status=unknown
+        case $status in
+            absent)
+                # Kontenera nie ma (usunięty ręcznie): stary wpis nie może
+                # skutkować błędem `docker start` i niepokoić operatora.
+                continue ;;
+            *)
+                # Kontener istnieje albo stanu nie dało się potwierdzić (padły
+                # demon): nazwę zostawiamy, żeby `docker start` zgłosił błąd
+                # zamiast ciszy, a następny przebieg dokończył odzysk.
+                kept="$kept$name "
+                ;;
+        esac
     done
     printf '%s' "$kept"
 }
@@ -212,6 +303,7 @@ read_recovery_journal() {
 # cofnąć te same zmiany.
 abort_run() {
     local status=$1 name undone=0 restore_source recovered='' restored new_db_note=''
+    local journal_left='' db_autostart_ok=true container_state
     # Po zakończonym przebiegu nie ma czego wycofywać: sygnał w oknie końcowych
     # komunikatów (albo błąd `echo` na zamkniętym potoku) nie może cofnąć instalacji,
     # którą skrypt już zamknął. Wcześniej `completed` pilnował tylko pułapki EXIT.
@@ -258,12 +350,20 @@ abort_run() {
     # wykluczają, ale sam kontener musi działać.
     # Dziennik odzysku czytamy teraz: sygnał mógł dobiec w trakcie Pythona,
     # gdy lista w skrypcie była jeszcze pusta, a zatrzymane kontenery muszą
-    # wrócić do pracy.
+    # wrócić do pracy. Dziennika NIE usuwamy w tym miejscu: kasujemy go
+    # dopiero po udanym podniesieniu kontenerów (niżej). Wcześniej plik znikał
+    # przed startem, więc przy pierwszym błędzie wpisy przepadały, a następny
+    # przebieg nie mógł dokończyć odzysku.
     if [[ -n ${db_stopped_file-} && -f $db_stopped_file ]]; then
         archival_stopped="${archival_stopped-} $(read_recovery_journal "$db_stopped_file")"
-        rm -f "$db_stopped_file" || true
     fi
     for name in ${archival_stopped-}; do
+        if ! $db_autostart_ok; then
+            # Autostartu nowej bazy nie udało się wyłączyć: archiwum zostaje
+            # zatrzymane, a nazwa zostaje w dzienniku do następnego przebiegu.
+            journal_left="$journal_left $name"
+            continue
+        fi
         if docker inspect blocky-db >/dev/null 2>&1 &&
             [[ $(docker inspect --format '{{.State.Running}}' blocky-db 2>/dev/null) == true ]]; then
             echo "Baza działa na kontenerze blocky-db; archiwalny $name zostaje zatrzymany." >&2
@@ -271,15 +371,30 @@ abort_run() {
         fi
         # Nazwa trafia na listę przed `docker stop`, więc kontener może wciąż działać
         # (`stop` zwrócił błąd): podnoszenie go byłoby bezskuteczne.
-        if [[ $(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
-            continue
+        container_state=$(container_status "$name") || container_state=unknown
+        if [[ $container_state == running ]]; then
+            # Może to okno zatrzymywania (proces umiera, `State.Running` wciąż
+            # true): `docker start` byłby wtedy cichym no-op (304, kod 0), a
+            # kontener po chwili stanąłby. Czekamy na koniec zatrzymywania; jeśli
+            # kontener naprawdę działa, zostawiamy go w spokoju.
+            if ! wait_container_stopped "$name"; then
+                echo "Kontener $name wciąż działa — zostawiam go w spokoju." >&2
+                continue
+            fi
         fi
         # Nowy blocky-db nie może wznieść się obok archiwum: wyłączamy mu autostart.
-        # Sam kontener jest zatrzymany (inaczej powyżej zakończylibyśmy pętlę).
+        # Bez potwierdzenia wyłączenia archiwum NIE podnosimy — po restarcie hosta
+        # wstałyby obok siebie na tym samym wolumenie (dwie MariaDB na jednym
+        # datadirze). Sam kontener jest zatrzymany (inaczej powyżej zakończylibyśmy
+        # pętlę).
         new_db_note=''
         if docker inspect blocky-db >/dev/null 2>&1; then
-            docker update --restart=no blocky-db >/dev/null 2>&1 ||
-                echo "Nie udało się wyłączyć autostartu kontenera blocky-db." >&2
+            if ! docker update --restart=no blocky-db >/dev/null 2>&1; then
+                echo "Nie udało się wyłączyć autostartu kontenera blocky-db — nie podnoszę archiwalnego kontenera $name (oba wstałyby po restarcie hosta na tym samym wolumenie). Wyłącz autostart ręcznie: docker update --restart=no blocky-db" >&2
+                db_autostart_ok=false
+                journal_left="$journal_left $name"
+                continue
+            fi
             new_db_note='; nowy blocky-db pozostaje zatrzymany z wyłączonym autostartem'
         fi
         if docker start "$name" >/dev/null 2>&1; then
@@ -291,8 +406,22 @@ abort_run() {
             echo "Archiwalny kontener bazy $name wrócił do pracy$new_db_note." >&2
         else
             echo "Nie udało się podnieść archiwalnego kontenera bazy $name." >&2
+            journal_left="$journal_left $name"
         fi
     done
+    # Dziennik odzysku kasujemy dopiero po udanym podniesieniu kontenerów:
+    # nazwy, których nie udało się podnieść (np. przy padłym demonie), zostają
+    # w pliku, żeby następny przebieg mógł dokończyć odzysk.
+    if [[ -n ${db_stopped_file-} && -f $db_stopped_file ]]; then
+        if [[ -z $journal_left ]]; then
+            rm -f "$db_stopped_file" || true
+        else
+            : > "$db_stopped_file" || true
+            for name in $journal_left; do
+                printf '%s ' "$name" >> "$db_stopped_file" || true
+            done
+        fi
+    fi
     # Monitoring czyta pliki przy starcie: kontener podniesiony przez `recover`
     # wstał już z przywróconymi plikami, więc restartuje się tylko ten, który
     # działał już przed ich przywróceniem.
@@ -759,17 +888,28 @@ try:
                     stream.flush()
                     os.fsync(stream.fileno())
             subprocess.run(["docker", "stop", "--timeout", "60", name], check=True)
+            # Zatrzymane archiwum nie może wstać samo po restarcie demona: z polityką
+            # `always` (ustawioną ręcznie) wstałoby obok nowej bazy na tym samym
+            # wolumenie. Wyłączamy autostart; wycofanie przywraca `unless-stopped`
+            # po podniesieniu. Niepowodzenie = odmowa: nazwa jest już w dzienniku,
+            # więc wycofanie podniesie archiwum z powrotem.
+            try:
+                subprocess.run(["docker", "update", "--restart=no", name], check=True)
+            except subprocess.CalledProcessError:
+                sys.exit(f"Nie udało się wyłączyć autostartu archiwalnego kontenera bazy {name} "
+                         f"(kontener został zatrzymany). Wyłącz go ręcznie: "
+                         f"docker update --restart=no {name}")
     print(matched[0][0])
 except Exception as error:
     sys.exit(f"Nie udało się sprawdzić zachowanych kontenerów bazy ({type(error).__name__}).")
 PY
     ); then
         # Python mógł zatrzymać część kontenerów, zanim się wywrócił: nazwy dopisuje
-        # przed każdym `docker stop`, więc wczytujemy to, co zdążyło się zapisać.
-        if [[ -f $db_stopped_file ]]; then
-            archival_stopped=$(read_recovery_journal "$db_stopped_file")
-            rm -f "$db_stopped_file"
-        fi
+        # przed każdym `docker stop`. Dziennika NIE czytamy i nie usuwamy w tym miejscu —
+        # `abort_run` czyta go sam (także razem z nazwami z poprzedniego przebiegu)
+        # i kasuje dopiero po udanym podniesieniu wszystkich nazw; przy błędzie
+        # `docker start` zostają w pliku nazwy, które nie wstały. Wcześniej dziennik
+        # znikał tutaj, więc nieudane wycofanie gubiło je dla następnego przebiegu.
         # Odmowa dotyczy automatycznego odtworzenia kontenera bazy: wycofanie może
         # jeszcze podnieść archiwalny kontener zatrzymany w tym lub poprzednim
         # przebiegu.
@@ -777,10 +917,7 @@ PY
              'jeszcze podnieść archiwalny kontener bazy zatrzymany w tym lub poprzednim przebiegu.' >&2
         exit 1
     fi
-    if [[ -f $db_stopped_file ]]; then
-        archival_stopped=$(read_recovery_journal "$db_stopped_file")
-        rm -f "$db_stopped_file"
-    fi
+    # Dziennik zostaje na dysku do wycofania albo do zakończenia instalacji (patrz wyżej).
     echo "Odtwarzam kontener blocky-db na istniejącym wolumenie (hasło potwierdzone w $db_recovery)."
 fi
 
@@ -1006,8 +1143,21 @@ policy_for() {
 # Stare kontenery są zachowywane pod nazwą NAZWA-before-DATA zamiast usuwane:
 # przerwany przebieg (np. zanik prądu) nie zostawia osieroconego wolumenu.
 retire() {
-    local name=$1 policy
-    docker inspect "$name" >/dev/null 2>&1 || return 0
+    local name=$1 policy status
+    status=$(container_status "$name") || status=unknown
+    case $status in
+        absent)
+            # Kontenera nie ma — nie ma czego wycofywać.
+            return 0 ;;
+        unknown)
+            # Nie udało się potwierdzić, czy kontener istnieje. Nie zgadujemy:
+            # przerywamy, zanim cokolwiek zmutujemy. Nazwę zapamiętujemy, bo
+            # kontener może istnieć — wycofanie nie może go usunąć po nazwie.
+            retired_present="${retired_present-} $name"
+            pending_recovery="${pending_recovery-} $name"
+            echo "Nie udało się ustalić, czy kontener $name istnieje — przerywam instalację." >&2
+            return 1 ;;
+    esac
     # Politykę restartu czytamy, zanim kontener zostanie wycofany.
     policy=$(restart_policy_of "$name")
     # Do `pending_recovery` dopisujemy nazwę PRZED pierwszą komendą mutującą: błąd w
@@ -1018,20 +1168,36 @@ retire() {
     retired_policy="${retired_policy-} $name=$policy"
     # Domyślne 10 s potrafi ubić InnoDB w trakcie zapisu; 60 s daje czas na czyste zamknięcie.
     docker stop --timeout 60 "$name" >/dev/null
+    # `docker stop` wraca po zatrzymaniu, ale kontener może zostać w stanie
+    # "stopping" (przerwane `stop`, odebrana odpowiedź). W oknie zatrzymywania
+    # `docker start` jest cichym no-op (304, kod 0), więc czekamy na faktyczne
+    # zatrzymanie; po przekroczeniu budżetu przerywamy (fail closed).
+    if ! wait_container_stopped "$name"; then
+        echo "Kontener $name nie zatrzymał się w wyznaczonym czasie — przerywam instalację." >&2
+        return 1
+    fi
     docker rename "$name" "$name-before-$stamp"
     docker update --restart=no "$name-before-$stamp" >/dev/null
 }
 
 # Gdy tworzenie nowego kontenera zawiedzie, nowy obraz nie zdążył zapisać do
-# wolumenu — powrót do zachowanego kontenera jest wtedy bezpieczny.
+# wolumenu — powrót do zachowanego kontenera jest wtedy bezpieczne.
 recover() {
-    local name=$1
+    local name=$1 status
     if docker inspect "$name-before-$stamp" >/dev/null 2>&1; then
         # Zachowany kontener istnieje: nazwa należy do nowego (albo niedokończonego)
-        # kontenera — usuwamy go i wracamy do zachowanego.
-        docker rm -f "$name" >/dev/null 2>&1 || true
+        # kontenera — usuwamy go i wracamy do zachowanego. Kasujemy tylko naszego
+        # następcę (potwierdzonego znacznikiem): obcy kontener pod naszą nazwą
+        # zostawiamy w spokoju, bo `docker rm -f` po nazwie skasowałby jego dane.
+        remove_new_container "$name" || return 1
         docker rename "$name-before-$stamp" "$name" || return 1
         docker update --restart="$(policy_for "$name")" "$name" >/dev/null || return 1
+        # Start w oknie zatrzymywania to cichy no-op (304, kod 0): czekamy na
+        # faktyczne zatrzymanie, żeby start naprawdę coś zrobił.
+        if ! wait_container_stopped "$name"; then
+            echo "Kontener $name: nie udało się potwierdzić zatrzymania — nie uruchamiam go." >&2
+            return 1
+        fi
         docker start "$name" >/dev/null || return 1
         echo "Przywrócono poprzedni kontener $name." >&2
         return 0
@@ -1039,6 +1205,25 @@ recover() {
     if [[ " ${retired_present-} " == *" $name "* ]]; then
         # Rename się nie udał: stary kontener wciąż ma swoją nazwę i jest tylko
         # zatrzymany. Nie usuwamy go — to jedyna kopia usługi.
+        status=$(container_status "$name") || status=unknown
+        if [[ $status == unknown ]]; then
+            echo "Nie udało się ustalić stanu kontenera $name — nie uruchamiam go." >&2
+            return 1
+        fi
+        if [[ $status == running ]]; then
+            # Może to okno zatrzymywania: `docker start` byłby wtedy cichym
+            # no-op (304, kod 0), a kontener po chwili stanąłby. Czekamy na koniec
+            # zatrzymywania; jeśli wciąż działa, to naprawdę pracował.
+            if ! wait_container_stopped "$name"; then
+                status=$(container_status "$name") || status=unknown
+                if [[ $status == running ]]; then
+                    echo "Przywrócono stan kontenera $name (kontener już działał)." >&2
+                    return 0
+                fi
+                echo "Kontener $name: nie udało się potwierdzić stanu — nie uruchamiam go." >&2
+                return 1
+            fi
+        fi
         if docker start "$name" >/dev/null 2>&1; then
             echo "Przywrócono stan kontenera $name (rename do $name-before-$stamp się nie udał)." >&2
         else
@@ -1048,7 +1233,7 @@ recover() {
         return 0
     fi
     # Starego kontenera nie było: nazwa należy do niedokończonego nowego — usuwamy go.
-    docker rm -f "$name" >/dev/null 2>&1 || true
+    remove_new_container "$name" || return 1
 }
 
 # Usługa wróciła do starego kontenera (następca nie wstał): wycofanie nie ma już
@@ -1081,12 +1266,53 @@ remember_pending() {
 # Nowy kontener bazy po nieudanym starcie: zatrzymujemy go i wyłączamy mu
 # autostart. Bez tego wzniósłby się po restarcie hosta i zajął wolumen bazy
 # mimo awarii — obok archiwalnego kontenera, z którym nie może pracować równocześnie.
+# Wynik obu komend sprawdzamy: komunikat ma mówić prawdę, a stan trafia do
+# `db_guard_state`, żeby wywołujący nie zapisał stanu rzekomego.
 stop_new_database() {
-    docker stop --timeout 60 blocky-db >/dev/null 2>&1 || true
-    docker update --restart=no blocky-db >/dev/null 2>&1 || true
+    local stopped=false autostart=false
+    db_guard_state='running-only'
+    if docker stop --timeout 60 blocky-db >/dev/null 2>&1 &&
+        wait_container_stopped blocky-db; then
+        stopped=true
+    fi
+    if docker update --restart=no blocky-db >/dev/null 2>&1; then
+        autostart=true
+    fi
+    if $stopped && $autostart; then
+        db_guard_state=secured
+        return 0
+    fi
+    if $stopped; then
+        db_guard_state='stopped-only'
+        return 1
+    fi
+    if $autostart; then
+        db_guard_state='running-autostart-off'
+    fi
+    return 1
+}
+
+# Opis stanu zabezpieczenia nowego kontenera bazy: prawda, a nie opis z intencją.
+# Komunikat wywołującego nie może twierdzić, że kontener został zatrzymany,
+# jeśli nie udało się tego potwierdzić.
+db_guard_note() {
+    case ${db_guard_state-} in
+        secured)
+            printf 'nowy kontener blocky-db został zatrzymany z wyłączonym autostartem' ;;
+        'stopped-only')
+            printf 'nowy kontener blocky-db został zatrzymany, ale nie udało się wyłączyć mu autostartu (wyłącz go ręcznie: docker update --restart=no blocky-db)' ;;
+        'running-autostart-off')
+            printf 'nie udało się zatrzymać nowego kontenera blocky-db (autostart wyłączony; zatrzymaj go ręcznie: docker stop blocky-db)' ;;
+        *)
+            printf 'nie udało się zatrzymać nowego kontenera blocky-db, a autostart pozostał włączony (zatrzymaj go i wyłącz autostart ręcznie: docker stop blocky-db && docker update --restart=no blocky-db)' ;;
+    esac
 }
 
 retire blocky-db
+# Nazwę rejestrujemy PRZED `docker run`: sygnał w oknie między utworzeniem
+# kontenera przez demona a rejestracją zostawiłoby świeży kontener bazy
+# z --restart unless-stopped (tak jak dla Blocky).
+remember_pending blocky-db
 if ! docker run -d --name blocky-db --label io.blockysetup.managed=true --restart unless-stopped "${log_opts[@]}" \
     --pids-limit 1024 --security-opt no-new-privileges \
     -p 127.0.0.1:3307:3306 --env-file "$monitoring/mariadb.env" \
@@ -1102,13 +1328,13 @@ done
 if ! $db_up; then
     # Nowy obraz mógł już zapisać do wolumenu: nie wracamy automatycznie do starego.
     # Nowy kontener zatrzymujemy i wyłączamy mu autostart, zanim wywołamy wycofanie.
-    stop_new_database
-    echo "MariaDB nie jest gotowa: nowy kontener blocky-db został zatrzymany z wyłączonym autostartem. Sprawdź docker logs blocky-db. Poprzedni kontener: blocky-db-before-$stamp" >&2
+    stop_new_database || true
+    echo "MariaDB nie jest gotowa: $(db_guard_note). Sprawdź docker logs blocky-db. Poprzedni kontener: blocky-db-before-$stamp" >&2
     exit 1
 fi
 if ! docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SELECT 1"' >/dev/null; then
-    stop_new_database
-    echo 'Baza odrzuciła hasło z mariadb.env (użytkownik blocky): nowy kontener blocky-db został zatrzymany z wyłączonym autostartem. Sprawdź docker logs blocky-db.' >&2
+    stop_new_database || true
+    echo "Baza odrzuciła hasło z mariadb.env (użytkownik blocky): $(db_guard_note). Sprawdź docker logs blocky-db." >&2
     exit 1
 fi
 
@@ -1142,7 +1368,9 @@ else
         --cap-drop ALL --cap-add NET_BIND_SERVICE --pids-limit 512 "${log_opts[@]}" -e TZ=Europe/Warsaw \
         --mount type=bind,src="$base/config.yml",dst=/app/config.yml,readonly \
         --mount type=volume,src=blocky_cache,dst=/app/cache "$blocky_image"; then
-        docker rm -f blocky >/dev/null 2>&1 || true
+        # Usuwamy tylko potwierdzonego następcę: gdy pod naszą nazwą siedzi obcy
+        # kontener, zostawiamy go w spokoju (i mówimy o tym wprost).
+        remove_new_container blocky || true
         exit 1
     fi
     blocky_was_running=true
@@ -1267,7 +1495,7 @@ if ! $prometheus_ready || ! $grafana_ready; then
             wait_http http://127.0.0.1:9090/-/ready blocky-prometheus ||
                 echo 'Poprzedni kontener blocky-prometheus nie wstał po powrocie; sprawdź docker logs blocky-prometheus.' >&2
         else
-            echo 'Brak zachowanego kontenera blocky-prometheus; wycofanie usunie nowy kontener (nieprzechodzący gotowości): docker logs blocky-prometheus.' >&2
+            echo 'Brak zachowanego kontenera blocky-prometheus; wycofanie usunie nowy kontener (nieprzechodzący gotowości) — jego logi wypisano powyżej.' >&2
         fi
     fi
     if ! $grafana_ready; then
@@ -1277,7 +1505,7 @@ if ! $prometheus_ready || ! $grafana_ready; then
             wait_http http://127.0.0.1:3001/api/health blocky-grafana ||
                 echo "Poprzedni kontener blocky-grafana nie wstał po powrocie; nowy obraz mógł zmigrować wolumen blocky_grafana_data. Zachowany kontener: blocky-grafana-before-$stamp." >&2
         else
-            echo 'Brak zachowanego kontenera blocky-grafana; wycofanie usunie nowy kontener (nieprzechodzący gotowości): docker logs blocky-grafana.' >&2
+            echo 'Brak zachowanego kontenera blocky-grafana; wycofanie usunie nowy kontener (nieprzechodzący gotowości) — jego logi wypisano powyżej.' >&2
         fi
     fi
     exit 1
@@ -1292,6 +1520,11 @@ fi
 # Instalacja jest zatwierdzona: od tej chwili wycofanie jej nie dotyczy, więc
 # przerwanie w oknie retencji nie cofnie konfiguracji ani monitoringu.
 completed=true
+# Dziennik odzysku bazy nie jest już potrzebny: instalacja się powiodła, więc archiwalne
+# kontenery zatrzymane przez odzysk zostają zatrzymane (z wyłączonym autostartem), a nowa
+# baza przejmuje wolumen. Bez tego sprzątania dziennik z tego przebiegu trafiłby do
+# następnego wycofania.
+if [[ -n ${db_stopped_file-} ]]; then rm -f "$db_stopped_file" || true; fi
 # Sprzątanie historii bierze tę samą blokadę, więc zwalniamy ją przed wywołaniem retention.py.
 exec 9>&-
 retention_report=''
