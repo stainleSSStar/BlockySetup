@@ -92,7 +92,9 @@ def yaml_parses(text):
         return True
     try:
         yaml.safe_load(text)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError):
+        # ValueError łapie np. znacznik czasu, którego nie da się odczytać —
+        # dla `safe_load` taki plik też jest niepoprawnym YAML-em.
         return False
     return True
 
@@ -138,6 +140,53 @@ class RenderTests(unittest.TestCase):
         masked = prometheus_target.mask_blocky_target(TEMPLATE)
         self.assertNotEqual(masked, TEMPLATE)
         self.assertEqual(prometheus_target.blocky_targets(masked), [])
+
+    def test_duplicate_keys_equal_after_the_resolver_are_detected(self):
+        # `true:` i `yes:` to dla `safe_load` jeden klucz — maska zatarłaby ślad
+        # po takiej parze, bo druga nadpisuje pierwszą.
+        text = ("scrape_configs:\n  - job_name: blocky\n    true: 1\n    yes: 2\n"
+                "    static_configs:\n      - targets: ['192.168.1.5:4000']\n")
+        masked = prometheus_target.mask_blocky_target(text)
+        self.assertEqual(masked, text)
+        self.assertIn('true: 1', masked)
+        self.assertIn('yes: 2', masked)
+
+    def test_duplicate_keys_of_the_same_resolved_value_are_detected(self):
+        # Same pary co wyżej, ale w skali całego pliku: `true:`/`yes:`,
+        # `1:`/`01:`, `1.0:`/`1.00:` i `null:`/`~:`.
+        for first, second in (('true', 'yes'), ('1', '01'), ('1.0', '1.00'), ('null', '~')):
+            text = f'scrape_configs:\n  - job_name: blocky\n    {first}: 1\n    {second}: 2\n'
+            masked = prometheus_target.mask_blocky_target(text)
+            self.assertEqual(masked, text, f'{first}:/{second}: nie wykryto duplikatu')
+
+    def test_different_resolved_values_are_not_duplicates(self):
+        # `yes` w cudzysłowach to napis, a `yes` bez cudzysłowów to prawda —
+        # `safe_load` traktuje je jako dwa różne klucze.
+        text = "scrape_configs:\n  - job_name: blocky\n    'yes': 1\n    yes: 2\n"
+        masked = prometheus_target.mask_blocky_target(text)
+        self.assertNotEqual(masked, text)
+
+    def test_recursive_alias_does_not_break_the_mask(self):
+        # Alias wskazujący sam siebie tworzy cykl w drzewie dokumentu — bez
+        # zbioru odwiedzonych węzłów parser zapętlałby się w nieskończoność.
+        text = 'x: &x [*x]\n'
+        masked = prometheus_target.mask_blocky_target(text)
+        self.assertTrue(yaml_parses(masked), masked)
+        self.assertEqual(masked, text)
+
+    def test_recursive_alias_with_a_duplicate_key_is_still_detected(self):
+        # Cykl w drzewie nie może przesłonić duplikatu klucza.
+        text = 'x: &x [*x]\njob_name: a\njob_name: b\n'
+        masked = prometheus_target.mask_blocky_target(text)
+        self.assertEqual(masked, text)
+
+    def test_a_key_that_cannot_be_resolved_does_not_break_the_mask(self):
+        # Znacznik czasu, którego nie da się odczytać, oraz tag, którego nie zna
+        # bezpieczny loader — maska musi działać, a nie wywracać się wyjątkiem.
+        # Oba pliki są dla `safe_load` niepoprawne, więc maska zostawia je w spokoju.
+        for text in ('2024-13-45: 1\n', '!!python/object/apply:os.system ["id"]: 1\n'):
+            masked = prometheus_target.mask_blocky_target(text)
+            self.assertEqual(masked, text)
 
     def test_blocky_target_is_read_from_the_deployed_file(self):
         self.assertEqual(prometheus_target.blocky_target(TEMPLATE), '127.0.0.1:4000')

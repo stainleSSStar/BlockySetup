@@ -210,17 +210,39 @@ class CompressionTests(unittest.TestCase):
         return dnsprobe.parse_response(data, IDENT, name)
 
     def test_partial_compression_is_parsed(self):
-        # Właściciel rekordu: etykieta „cdn" plus wskaźnik na nazwę z pytania.
-        owner = b'\x03cdn' + pointer(12)
+        # Właściciel rekordu: etykieta „www" plus wskaźnik na „example.com" z pytania —
+        # nazwa właściciela to wtedy dokładnie nazwa z pytania.
+        owner = b'\x03www' + pointer(16)
         packet = header(1, 1) + question() + record(owner, 1, bytes([1, 2, 3, 4]))
         self.assertEqual(self.parse(packet), (0, 1))
+
+    def test_owner_of_a_foreign_name_is_rejected(self):
+        # Właściciel „cdn.www.example.com" to obca nazwa: rekord adresu pod obcą
+        # nazwą wygląda jak odpowiedź, ale nie potwierdza naszego pytania.
+        owner = b'\x03cdn' + pointer(12)
+        packet = header(1, 1) + question() + record(owner, 1, bytes([1, 2, 3, 4]))
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('obcej nazwy', str(caught.exception))
 
     def test_partial_compression_with_several_records_is_counted(self):
         # Przy dwóch rekordach parser zaniżał licznik: pierwszy rekord (CNAME) wskazywał
         # na nazwę z pytania, drugi miał właściciela z częściową kompresją.
         target = b'\x03cdn\x07example\x03net\x00'
         cname = record(pointer(12), 5, target)
-        owner = b'\x03cdn' + pointer(12 + len(question()) + len(cname))
+        # Właściciel drugiego rekordu: „www" plus wskaźnik na „example.com" z pytania.
+        owner = b'\x03www' + pointer(16)
+        packet = header(1, 2) + question() + cname + record(owner, 1, bytes([1, 2, 3, 4]))
+        self.assertEqual(self.parse(packet), (0, 1))
+
+    def test_cname_chain_to_another_name_is_accepted(self):
+        # Prawdziwy łańcuch CNAME: pytanie o www.example.com, odpowiedź wskazuje na
+        # cdn.example.net, a adres leży już pod tą nazwą. Odrzucanie takiej
+        # odpowiedzi byłoby fałszywym alarmem po aktualizacji.
+        target = b'\x03cdn\x07example\x03net\x00'
+        cname = record(pointer(12), 5, target)
+        # Wskaźnik na nazwę celu CNAME: za właścicielem i nagłówkiem rekordu.
+        owner = pointer(12 + len(question()) + 12)
         packet = header(1, 2) + question() + cname + record(owner, 1, bytes([1, 2, 3, 4]))
         self.assertEqual(self.parse(packet), (0, 1))
 
@@ -243,17 +265,33 @@ class CompressionTests(unittest.TestCase):
             self.parse(packet)
 
     def test_compression_pointer_outside_the_packet_is_rejected(self):
+        # Wskaźnik poza pakietem unieważnia odpowiedź: nie wolno go zignorować
+        # i policzyć rekordu, który po nim leży. Reszta pakietu jest kompletna,
+        # więc jedyną przyczyną odrzucenia jest sam wskaźnik.
         owner = b'\x03cdn' + struct.pack('!H', 0xC000 | 4096)
-        packet = header(1, 1) + question() + owner
-        with self.assertRaises(ValueError):
+        packet = (header(1, 1) + question() + owner
+                  + struct.pack('!HHIH', 1, 1, 60, 4) + bytes([1, 2, 3, 4]))
+        with self.assertRaises(ValueError) as caught:
             self.parse(packet)
+        self.assertIn('poza pakietem', str(caught.exception))
 
     def test_forward_compression_pointer_is_rejected(self):
-        # Wskaźnik do przodu jest nielegalny i zapętlałby parsowanie.
+        # Wskaźnik do przodu jest nielegalny i zapętlałby parsowanie. Cel musi
+        # leżeć w pakiecie — inaczej sprawdzalibyśmy tylko jego granicę.
         owner = b'\x03cdn' + pointer(len(header(1, 1)) + len(question()) + 40)
-        packet = header(1, 1) + question() + owner
-        with self.assertRaises(ValueError):
+        packet = header(1, 1) + question() + owner + b'\x00' * 40
+        with self.assertRaises(ValueError) as caught:
             self.parse(packet)
+        self.assertIn('do przodu', str(caught.exception))
+
+    def test_compression_pointer_to_itself_is_rejected(self):
+        # Wskaźnik na własny pierwszy bajt: nazwa wskaźnika wskazuje sam siebie.
+        owner_offset = len(header(1, 1)) + len(question())
+        owner = struct.pack('!H', 0xC000 | owner_offset)
+        packet = header(1, 1) + question() + owner
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('wskazuje siebie', str(caught.exception))
 
     def test_truncated_label_is_rejected(self):
         # Etykieta deklaruje więcej bajtów, niż zostało w pakiecie.

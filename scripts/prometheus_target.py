@@ -29,6 +29,9 @@ DEFAULT_OUTPUT = '/opt/blocky/monitoring/prometheus.yml'
 # Adres, pod którym host zawsze dosięgnie Blocky nasłuchującego na wszystkich interfejsach.
 DEFAULT_ENDPOINT = ('127.0.0.1', 4000)
 BLOCKY_JOB = 'blocky'
+# Znacznik „nie udało się ustalić wartości klucza". `None` jest poprawną
+# wartością (klucz `null:`), więc nie może oznaczać braku wartości.
+UNKNOWN = object()
 
 
 def format_endpoint(host, port):
@@ -53,7 +56,9 @@ def _yaml_targets(text):
         return None
     try:
         document = yaml.safe_load(text)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError, TypeError):
+        # ValueError łapie plik, którego nie da się zbudować (np. znacznik czasu
+        # „2024-13-45"): dla `safe_load` to też plik niepoprawny.
         return None
     if not isinstance(document, dict):
         return None
@@ -318,7 +323,7 @@ def _mask_valid(text):
         return True
     try:
         document = yaml.safe_load(text)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError, TypeError):
         return False
     if not isinstance(document, dict):
         return False
@@ -342,7 +347,7 @@ def _yaml_mask(text):
         return None
     try:
         document = yaml.safe_load(text)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError, TypeError):
         return None
     if not isinstance(document, dict):
         return None
@@ -392,8 +397,10 @@ def _has_duplicate_keys(text):
 
     `yaml.safe_load` nadpisuje powtórzony klucz bez ostrzeżenia, więc maska
     zatarłaby ślad po nim, a porównanie plików z repozytorium nie zgłosiłoby
-    dryfu. Bez PyYAML nie umiemy tego sprawdzić — wtedy zachowujemy dotychczasowe
-    zachowanie.
+    dryfu. Klucze porównujemy po wartości po resolverze, a nie po surowym
+    tekście: `true:` i `yes:` to dla `safe_load` jeden klucz, więc maska zatarła
+    by ślad po takiej parze. Bez PyYAML nie umiemy tego sprawdzić — wtedy
+    zachowujemy dotychczasowe zachowanie.
     """
     try:
         import yaml
@@ -405,26 +412,53 @@ def _has_duplicate_keys(text):
         return False
     if node is None:
         return False
+    # Konstruktor bezpiecznego loadera: sam `compose` niczego nie buduje, ale
+    # wartość klucza musimy odtworzyć tak, jak zrobiłby to `safe_load`.
+    loader = yaml.SafeLoader('')
 
-    def duplicates(current):
+    def resolved_key(key_node):
+        """Wartość klucza po resolverze YAML albo UNKNOWN, gdy nie da się jej ustalić."""
+        if not isinstance(key_node, yaml.ScalarNode):
+            return UNKNOWN
+        try:
+            return loader.construct_object(key_node, deep=True)
+        except (yaml.YAMLError, ValueError, TypeError):
+            # Nie umiemy odtworzyć wartości (dziwny znacznik czasu, tag, którego
+            # bezpieczny loader nie zna) — wracamy do surowego tekstu.
+            return UNKNOWN
+
+    def duplicates(current, visited):
+        # Alias do już odwiedzonego węzła (`x: &x [*x]`) to cykl, a nie duplikat:
+        # bez zbioru odwiedzonych węzłów parser zapętlałby się w nieskończoność
+        # i kończył RecursionError zamiast odpowiedzi.
+        if id(current) in visited:
+            return False
+        visited.add(id(current))
         if isinstance(current, yaml.MappingNode):
             seen = set()
             for key_node, value_node in current.value:
                 if isinstance(key_node, yaml.ScalarNode):
-                    key = (key_node.tag, key_node.value)
+                    value = resolved_key(key_node)
+                    if value is UNKNOWN:
+                        # Nie umiemy odtworzyć wartości — porównujemy surowy tekst.
+                        key = (key_node.tag, key_node.value)
+                    else:
+                        # Wartość po resolverze: tak samo liczy ją `safe_load`,
+                        # więc `true:`/`yes:` i `1:`/`01:` to duplikaty.
+                        key = value
                 else:
                     # Złożony klucz nie może się powtórzyć — porównujemy go po tożsamości.
                     key = (key_node.tag, id(key_node))
                 if key in seen:
                     return True
                 seen.add(key)
-                if duplicates(value_node):
+                if duplicates(value_node, visited):
                     return True
         elif isinstance(current, yaml.SequenceNode):
-            return any(duplicates(item) for item in current.value)
+            return any(duplicates(item, visited) for item in current.value)
         return False
 
-    return duplicates(node)
+    return duplicates(node, set())
 
 
 def mask_blocky_target(text):

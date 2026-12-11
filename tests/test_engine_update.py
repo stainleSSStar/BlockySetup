@@ -250,12 +250,28 @@ class EngineUpdateTests(unittest.TestCase):
             running='blocky-db blocky blocky-prometheus blocky-grafana',
             inspect_fail='blocky-db', drop='blocky-grafana')
         self.assertNotEqual(result.returncode, 0)
-        # Usługa z błędem inspect jest pomijana, pozostałe są uruchamiane.
+        # Usługa z błędem inspect nie jest uruchamiana (jej stanu nie znamy),
+        # pozostałe są uruchamiane.
         self.assertNotIn(['docker', 'start', 'blocky-db'], calls)
         for service in ('blocky', 'blocky-prometheus', 'blocky-grafana'):
             self.assertIn(['docker', 'start', service], calls)
         # Kontrola brakujących kontenerów musi się wykonać mimo błędu inspect.
         self.assertIn('Kontener nie wrócił do działania: blocky-grafana', result.stderr)
+
+    def test_successful_update_with_an_inspect_error_does_not_claim_success(self):
+        # Udana aktualizacja APT nie wystarczy: stan usługi, którego nie da się
+        # potwierdzić przez `docker inspect`, nie może zostać uznany za przywrócony.
+        # Bez tego skrypt kończył się kodem 0 i komunikatem sukcesu, choć usługa
+        # mogła nie wstać.
+        result, calls, _ = self.run_script(
+            check=False, running='blocky-db', inspect_fail='blocky-db')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Nie udało się potwierdzić stanu usługi blocky-db', result.stderr)
+        # Komunikat o sukcesie nie może się pojawić.
+        self.assertNotIn('Docker Engine zaktualizowany', result.stdout)
+        # Gotowość pominiętej usługi i tak musi zostać sprawdzona.
+        self.assertTrue(any(call[:3] == ['docker', 'exec', 'blocky-db'] for call in calls),
+                        calls)
 
     def test_mixed_sources_pin_only_the_matching_release_and_architecture(self):
         # Wyższa wersja z obcej gałęzi i architektury nie może zostać wybrana.

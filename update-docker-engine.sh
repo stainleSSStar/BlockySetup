@@ -166,6 +166,19 @@ echo 'APT może zrestartować Docker i na krótko przerwać DNS oraz monitoring.
 # z przyczyn niezależnych od tej aktualizacji.
 blocky_services=(blocky-db blocky blocky-prometheus blocky-grafana)
 
+# Sonda gotowości usługi: `update.ready` sprawdza, czy kontener naprawdę działa.
+# Osobna funkcja, bo potrzebujemy jej także dla usługi, której stanu nie udało się
+# potwierdzić przez `docker inspect`.
+probe_service_ready() {
+    local name=$1
+    python3 - "$name" "$repo/scripts" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[2])
+from update import ready
+ready(sys.argv[1])
+PY
+}
+
 # Przywraca wcześniej działające usługi BlockySetup. Argument `wait_ready` mówi,
 # czy czekamy na gotowość kontenera: w gałęzi błędu APT demon może nie odpowiadać,
 # a długie czekanie odraczałoby tylko czytelny komunikat o błędzie.
@@ -176,8 +189,15 @@ restore_blocky_services() {
         grep -Fxq "$name" "$backup/running-before.txt" || continue
         # Błąd `docker inspect` nie może przerwać pętli: pozostałe usługi też
         # wymagają przywrócenia, a kontrola brakujących kontenerów musi się wykonać.
+        # Stanu, którego nie da się potwierdzić, nie wolno jednak uznać za dobry:
+        # bez potwierdzenia skrypt nie zgłosi sukcesu, więc sprawdzamy gotowość
+        # usługi i zaznaczamy, że jej stan jest niespotwierdzony.
         if ! running=$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null); then
-            echo "Nie udało się sprawdzić stanu usługi $name — pomijam ją." >&2
+            echo "Nie udało się potwierdzić stanu usługi $name — sprawdzam jej gotowość." >&2
+            failed=true
+            if $wait_ready; then
+                probe_service_ready "$name" || failed=true
+            fi
             continue
         fi
         if [[ $running != true ]]; then
@@ -188,12 +208,7 @@ restore_blocky_services() {
             fi
         fi
         if $wait_ready; then
-            python3 - "$name" "$repo/scripts" <<'PY' || failed=true
-import sys
-sys.path.insert(0, sys.argv[2])
-from update import ready
-ready(sys.argv[1])
-PY
+            probe_service_ready "$name" || failed=true
         fi
     done
     $failed && return 1

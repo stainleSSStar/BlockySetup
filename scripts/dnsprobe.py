@@ -7,6 +7,10 @@ zapytanie A po UDP do adresu z ports.dns aktywnej konfiguracji (domyślnie 127.0
 RCODE=0, zgodnego z zapytaniem pytania oraz co najmniej jednego kompletnego rekordu w sekcji
 odpowiedzi. Używa go `update.py` (przed i po wymianie kontenera Blocky).
 
+Rekord w sekcji odpowiedzi musi dotyczyć nazwy z pytania (albo nazwy, do której prowadzi
+łańcuch CNAME zaczynający się w pytaniu) — rekord obcej nazwy wygląda jak odpowiedź,
+ale rozwiązuje coś zupełnie innego.
+
 Adres nasłuchu może być IPv4, IPv6 albo nazwą hosta: rodzinę adresów wybieramy z
 `socket.getaddrinfo`, a odpowiedź musi przyjść z tego samego adresu i portu, do którego
 wysłaliśmy zapytanie — inaczej odpowiedziałby inny serwer.
@@ -38,6 +42,17 @@ MAX_NAME_LENGTH = 255
 MAX_POINTER_HOPS = 255
 # Długość danych rekordu adresu: A ma cztery bajty, AAAA szesnaście.
 ADDRESS_RDLENGTH = {1: 4, 28: 16}
+# Typ rekordu CNAME: wskazuje nazwę, pod którą leży właściwa odpowiedź.
+CNAME_TYPE = 5
+
+
+class MalformedPointer(ValueError):
+    """Wskaźnik kompresji wskazuje poza pakiet, do przodu albo na siebie.
+
+    Osobny typ, bo taki wskaźnik unieważnia odpowiedź w całości. To nie jest
+    „rekord, którego brakuje" (urwany odcinek), tylko obca albo uszkodzona
+    nazwa — dlatego taki błąd nie może zostać zjedzony jako koniec sekcji.
+    """
 
 
 def build_query(name, ident=None, qtype=1, qclass=1):
@@ -73,7 +88,7 @@ def _read_name(data, offset, visited=None, hops=0):
     if offset in visited:
         # Ten sam offset drugi raz w jednym rozwinięciu: wskaźnik wskazuje siebie
         # albo tworzy cykl. Bez tego parsowanie skończyłoby się RecursionError.
-        raise ValueError('cykl wskaźników kompresji')
+        raise MalformedPointer('cykl wskaźników kompresji')
     visited.add(offset)
     labels = []
     expanded = 0
@@ -90,11 +105,14 @@ def _read_name(data, offset, visited=None, hops=0):
                 raise ValueError('wskaźnik urwany')
             target = ((length & 0x3F) << 8) | data[offset]
             if target >= len(data):
-                raise ValueError('wskaźnik kompresji poza pakietem')
+                raise MalformedPointer('wskaźnik kompresji poza pakietem')
+            if target == offset - 1:
+                # Wskaźnik na własny pierwszy bajt: nazwa wskazuje samą siebie.
+                raise MalformedPointer('wskaźnik kompresji wskazuje siebie')
             if target >= offset - 1:
                 # Wskaźnik musi wskazywać wcześniejszego wystąpienia nazwy,
                 # inaczej parsowanie zapętliłoby się na siebie.
-                raise ValueError('wskaźnik kompresji wskazuje do przodu')
+                raise MalformedPointer('wskaźnik kompresji wskazuje do przodu')
             pointed, _ = _read_name(data, target, visited, hops + 1)
             if pointed:
                 labels.append(pointed)
@@ -113,40 +131,19 @@ def _read_name(data, offset, visited=None, hops=0):
     return '.'.join(labels).lower(), offset
 
 
-def _skip_name(data, offset):
-    """Offset za nazwą właścielemu rekordu (zwykłą albo spiętą wskaźnikiem).
-
-    Nazwa może składać się z etykiet i wskaźnika kompresji: `\x03cdn` + wskaźnik
-    to jedno imię, a nie dwa różne nazwy. Przeskakujemy etykiety aż do
-    wskaźnika; treść wskaźnika nas nie interesuje, więc go nie rozwijamy.
-    """
-    if offset >= len(data):
-        raise ValueError('nazwa urwana')
-    while True:
-        if offset >= len(data):
-            raise ValueError('nazwa urwana')
-        length = data[offset]
-        if length & 0xC0 == 0xC0:
-            # Wskaznik kompresji zajmuje dwa bajty i nie trzeba go rozwijać.
-            if offset + 2 > len(data):
-                raise ValueError('wskaźnik urwany')
-            return offset + 2
-        if length & 0xC0:
-            # Zarezerwowany typ etykiety (0x40/0x80) nie ma tu odpowiednika.
-            raise ValueError('etykieta nieznanego typu')
-        if length == 0:
-            return offset + 1
-        if length > 63 or offset + 1 + length > len(data):
-            raise ValueError('etykieta urwana')
-        offset += 1 + length
-
-
 def parse_response(data, ident, name=None, qtype=1, qclass=1):
     """Zwraca (rcode, liczba kompletnych rekordów odpowiedzi) albo rzuca ValueError dla obcej odpowiedzi.
 
     Nagłówek z ANCOUNT>0 sam w sobie nie jest odpowiedzią: sprawdzamy, że sekcja pytania
     odpowiada naszemu zapytaniu oraz że w sekcji odpowiedzi leży kompletny rekord typu
     zapytania. Sama CNAME nie potwierdza rozwiązania nazwy na adres.
+
+    Właściciel rekordu musi być powiązany z nazwą z pytania — inaczej rekord adresu
+    obcej nazwy wyglądałby jak odpowiedź na nasze pytanie. Powiązane są: nazwa
+    z pytania oraz nazwy, do których prowadzą rekordy CNAME zaczynające się
+    w pytaniu (prawdziwy łańcuch CNAME). Wskaźniki kompresji muszą wskazywać
+    wcześniejsze wystąpienie nazwy wewnątrz pakietu — wskaźnik poza pakietem,
+    do przodu albo na siebie unieważnia całą odpowiedź.
     """
     if len(data) < 12:
         raise ValueError('odpowiedź krótsza niż nagłówek DNS')
@@ -177,19 +174,46 @@ def parse_response(data, ident, name=None, qtype=1, qclass=1):
     answers = 0
     complete = 0
     malformed = 0
+    foreign = 0
+    records = []
     for _ in range(ancount):
         try:
-            offset = _skip_name(data, offset)
-        except ValueError as error:
+            # Nazwa właściciela rekordu: rozwijamy ją, bo porównujemy ją z nazwą
+            # z pytania. `_read_name` waliduje przy okazji wskaźniki kompresji.
+            owner, offset = _read_name(data, offset)
+        except MalformedPointer:
+            # Wskaźnik poza pakietem, do przodu albo na siebie unieważnia całą
+            # sekcję odpowiedzi — nie wolno go zignorować i policzyć reszty.
+            raise
+        except ValueError:
+            # Urwany rekord: kończymy sekcję, brakującego rekordu i tak nie policzymy.
             break
         if len(data) < offset + 10:
             break
         rtype, rclass, _, rdlength = struct.unpack('!HHIH', data[offset:offset + 10])
-        offset += 10
-        if len(data) < offset + rdlength:
+        rdata = offset + 10
+        offset = rdata + rdlength
+        if len(data) < offset:
             break
-        offset += rdlength
         complete += 1
+        records.append((owner, rtype, rclass, rdata, rdlength))
+    # Nazwy, pod którymi odpowiedź na nasze pytanie może leżeć: sama nazwa
+    # z pytania oraz cele łańcucha CNAME, który zaczyna się w pytaniu.
+    aliases = {question}
+    changed = True
+    while changed:
+        changed = False
+        for owner, rtype, _, rdata, _ in records:
+            if rtype != CNAME_TYPE or owner not in aliases:
+                continue
+            try:
+                target, _ = _read_name(data, rdata)
+            except ValueError:
+                continue
+            if target and target not in aliases:
+                aliases.add(target)
+                changed = True
+    for owner, rtype, rclass, _, rdlength in records:
         # Liczymy tylko rekordy typu zapytania: sama CNAME nie potwierdza,
         # że nazwa została rozwiązana na adres. Rekord adresu musi mieć klasę
         # zapytania i dane o właściwej długości (A: cztery bajty, AAAA: szesnaście) —
@@ -197,15 +221,22 @@ def parse_response(data, ident, name=None, qtype=1, qclass=1):
         if rtype != qtype:
             continue
         expected = ADDRESS_RDLENGTH.get(qtype)
-        if rclass == qclass and (expected is None or rdlength == expected):
-            answers += 1
-        else:
+        if rclass != qclass or (expected is not None and rdlength != expected):
             malformed += 1
+            continue
+        if owner not in aliases:
+            # Rekord dotyczy obcej nazwy: odpowiedź na niego nie potwierdza,
+            # że Blocky rozwiązał nazwę z pytania.
+            foreign += 1
+            continue
+        answers += 1
     if ancount and not complete:
         raise ValueError('odpowiedź deklaruje rekordy, ale nie zawiera kompletnego rekordu odpowiedzi')
     if complete and not answers:
         detail = 'tylko rekordy innych typów'
-        if malformed:
+        if foreign:
+            detail = f'{foreign} rekord(ów) typu {qtype} dotyczy obcej nazwy'
+        elif malformed:
             detail = (f'{malformed} rekord(ów) typu {qtype} z błędną klasą '
                       f'lub długością danych')
         raise ValueError(f'odpowiedź nie zawiera rekordu typu {qtype} ({detail})')
