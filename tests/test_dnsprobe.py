@@ -23,10 +23,10 @@ IDENT = 0x1234
 NAME = 'www.example.com'
 
 
-def question(name=NAME):
+def question(name=NAME, qtype=1):
     """Sekcja pytania: etykiety nazwy, zero i typ+klasa."""
     labels = b''.join(bytes([len(part)]) + part.encode() for part in name.split('.'))
-    return labels + b'\x00' + struct.pack('!HH', 1, 1)
+    return labels + b'\x00' + struct.pack('!HH', qtype, 1)
 
 
 def header(qdcount=1, ancount=0, ident=IDENT, flags=0x8180):
@@ -39,9 +39,9 @@ def pointer(offset):
     return struct.pack('!H', 0xC000 | offset)
 
 
-def record(owner, rtype, rdata):
+def record(owner, rtype, rdata, rclass=1):
     """Rekord: nazwa właściciela, typ, klasa, TTL i dane."""
-    return owner + struct.pack('!HHIH', rtype, 1, 60, len(rdata)) + rdata
+    return owner + struct.pack('!HHIH', rtype, rclass, 60, len(rdata)) + rdata
 
 
 class FakeResolver:
@@ -83,7 +83,12 @@ class FakeResolver:
             if self.mode == 'foreign-question':
                 question_bytes = b'\x03www\x07example\x03com\x00' + struct.pack('!HH', 1, 1)
             packet = header_bytes + question_bytes
-            if self.mode != 'no-answer':
+            if self.mode == 'no-answer':
+                pass
+            elif self.mode == 'empty-record':
+                # Rekord A bez danych: nie jest adresem, więc nie potwierdza rozwiązania.
+                packet += b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 60, 0)
+            else:
                 packet += ANSWER
             if self.mode == 'foreign-sender':
                 # Odpowiedź z innego gniazda (inny port): to nie jest serwer, do którego
@@ -152,6 +157,12 @@ class DnsProbeTests(unittest.TestCase):
         ok, detail = self.resolve('no-answer')
         self.assertFalse(ok)
         self.assertIn('kompletnego rekordu', detail)
+
+    def test_answer_with_an_empty_record_is_rejected(self):
+        # Rekord A bez danych wygląda jak odpowiedź, ale adresu w nim nie ma.
+        ok, detail = self.resolve('empty-record')
+        self.assertFalse(ok)
+        self.assertIn('nie zawiera rekordu typu', detail)
 
     def test_response_for_another_question_is_rejected(self):
         # Odpowiedź na inne pytanie (inna nazwa) nie potwierdza, że Blocky rozwiązał
@@ -250,6 +261,54 @@ class CompressionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse(packet)
 
+    def test_pointer_to_the_start_of_its_own_name_is_rejected(self):
+        # Wskaźnik wskazujący początek nazwy, w której sam siedzi, zamyka cykl:
+        # bez kontroli odwiedzonych offsetów parsowanie kończyło się RecursionError.
+        data = b'\x00' * 12 + b'\x07example' + b'\xc0\x0c'
+        with self.assertRaises(ValueError) as caught:
+            dnsprobe._read_name(data, 12)
+        self.assertNotIsInstance(caught.exception, RecursionError)
+
+    def test_forward_pointer_in_a_name_is_still_rejected(self):
+        # Wskaźnik do przodu jest nielegalny i zapętlałby parsowanie.
+        data = b'\x00' * 12 + b'\x03cdn' + struct.pack('!H', 0xC000 | 20) + b'\x00' * 4
+        with self.assertRaises(ValueError) as caught:
+            dnsprobe._read_name(data, 12)
+        self.assertIn('do przodu', str(caught.exception))
+
+    def test_pointer_outside_the_packet_in_a_name_is_still_rejected(self):
+        # Wskaźnik poza pakietem to uszkodzona odpowiedź, nie nazwa.
+        data = b'\x00' * 12 + b'\x03cdn' + struct.pack('!H', 0xC000 | 4096)
+        with self.assertRaises(ValueError) as caught:
+            dnsprobe._read_name(data, 12)
+        self.assertIn('poza pakietem', str(caught.exception))
+
+    def test_deep_pointer_chain_is_rejected_without_recursion_error(self):
+        # Każdy wskaźnik pokazuje poprzedni, więc cyklu nie ma i kontrola odwiedzonych
+        # offsetów niczego nie wykrywa. Bez limitu przeskoków 1400 zejść kończyło się
+        # RecursionError zamiast czytelnym błędem o uszkodzonej odpowiedzi.
+        hops = 1400
+        data = bytearray(b'\x00\x00')
+        for index in range(1, hops):
+            target = 2 * (index - 1)
+            data += bytes([0xC0 | (target >> 8), target & 0xFF])
+        with self.assertRaises(ValueError) as caught:
+            dnsprobe._read_name(bytes(data), 2 * (hops - 1))
+        self.assertNotIsInstance(caught.exception, RecursionError)
+        self.assertIn('głęboki', str(caught.exception))
+
+    def test_long_legal_pointer_chain_is_still_expanded(self):
+        # Sto przeskoków, każdy dokłada jedną etykietę: rozwinięcie ma 200 bajtów, więc
+        # limit długości nazwy go nie zatrzymuje — limit przeskoków też nie może.
+        labels = 100
+        data = bytearray(b'\x01a\x00\x00')
+        for index in range(1, labels):
+            target = 4 * (index - 1)
+            data += b'\x01a' + bytes([0xC0 | (target >> 8), target & 0xFF])
+        name, offset = dnsprobe._read_name(bytes(data), 4 * (labels - 1))
+        self.assertEqual(name, '.'.join(['a'] * labels))
+        self.assertEqual(offset, 4 * labels)
+
 
 class ResponseShapeTests(unittest.TestCase):
     """T23: odpowiedź musi mieć jedno pytanie i rekord typu zapytania."""
@@ -292,6 +351,48 @@ class ResponseShapeTests(unittest.TestCase):
         ok, detail = dnsprobe.resolve(server='127.0.0.1', port=1, timeout=0.2, name='a..b')
         self.assertFalse(ok)
         self.assertIn('nie nadaje się', detail)
+
+
+class AddressRecordTests(unittest.TestCase):
+    """Rekord adresu musi mieć klasę zapytania i dane o właściwej długości."""
+
+    def parse(self, data, name=NAME, qtype=1):
+        return dnsprobe.parse_response(data, IDENT, name, qtype=qtype)
+
+    def test_empty_a_record_is_not_an_address(self):
+        # Rekord A bez danych to nie adres: sonda nie może go zliczyć jako odpowiedzi.
+        packet = header(1, 1) + question() + record(pointer(12), 1, b'')
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('nie zawiera rekordu typu', str(caught.exception))
+
+    def test_a_record_with_a_wrong_length_is_not_an_address(self):
+        packet = header(1, 1) + question() + record(pointer(12), 1, bytes([1, 2, 3]))
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('nie zawiera rekordu typu', str(caught.exception))
+
+    def test_a_record_of_a_foreign_class_is_not_an_address(self):
+        # Klasa CH (3) to nie klasa IN (1): taki rekord nie jest adresem w odpowiedzi.
+        packet = header(1, 1) + question() + record(pointer(12), 1, bytes([1, 2, 3, 4]), rclass=3)
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('nie zawiera rekordu typu', str(caught.exception))
+
+    def test_aaaa_record_with_a_wrong_length_is_not_an_address(self):
+        # AAAA ma szesnaście bajtów danych — rekord krótszy nie jest adresem.
+        packet = header(1, 1) + question(qtype=28) + record(pointer(12), 28, bytes(range(15)))
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet, qtype=28)
+        self.assertIn('nie zawiera rekordu typu', str(caught.exception))
+
+    def test_complete_a_record_is_still_counted(self):
+        packet = header(1, 1) + question() + record(pointer(12), 1, bytes([1, 2, 3, 4]))
+        self.assertEqual(self.parse(packet), (0, 1))
+
+    def test_complete_aaaa_record_is_still_counted(self):
+        packet = header(1, 1) + question(qtype=28) + record(pointer(12), 28, bytes(range(16)))
+        self.assertEqual(self.parse(packet, qtype=28), (0, 1))
 
 
 class ListenerTests(unittest.TestCase):

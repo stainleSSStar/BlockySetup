@@ -113,6 +113,10 @@ probe_service() {
     return 1
 }
 
+# Nieudany restart którejkolwiek usługi kończy przebieg błędem, ale dopiero po
+# sprawdzeniu wszystkich: wyjście przy pierwszej porażce zostawiałoby pozostałe
+# usługi bez próby restartu.
+restart_failed=false
 for name in blocky-db blocky blocky-prometheus blocky-grafana; do
     # Kontener może zniknąć między wywołaniami (aktualizacja, sprzątanie historii): pomijamy
     # wtedy tę usługę, zamiast kończyć całą pętlę i zostawiać pozostałe bez kontroli.
@@ -160,6 +164,15 @@ for name in blocky-db blocky blocky-prometheus blocky-grafana; do
         restarts=$(counter_get "$name" 0)
         restarts=$((restarts + 1))
         counter_set "$name" "$restarts"
+        if ! docker restart "$name" >/dev/null; then
+            # Nieudany restart to nie sukces: licznika sond nie zerujemy (kolejna próba
+            # nie może wymagać dwóch nowych nieudanych kontroli), a skrypt zapamiętuje
+            # porażkę i kończy się błędem — udany kod wyjścia kłamałby, że usługa wróciła.
+            # Pętla mimo to idzie dalej: pozostałe usługi też potrzebują swojej próby.
+            logger -p user.err -t blockysetup-watchdog "$name: $reason — restart #$restarts nie powiódł się; sprawdź docker logs $name" || true
+            restart_failed=true
+            continue
+        fi
         # Po restarcie licznik sond zerujemy: kolejny restart wymaga znów dwóch nieudanych kontroli.
         counter_clear "$name.probe"
         if (( restarts >= 3 )); then
@@ -168,7 +181,6 @@ for name in blocky-db blocky blocky-prometheus blocky-grafana; do
         else
             logger -t blockysetup-watchdog "$name: $reason — restart" || true
         fi
-        docker restart "$name" >/dev/null || true
     elif [[ $probe_state == 0 ]]; then
         # Prawdziwa obserwacja zdrowia (sonda hosta odpowiedziała) zeruje eskalację:
         # licznik restartów i licznik nieudanych sond.
@@ -181,3 +193,6 @@ for name in blocky-db blocky blocky-prometheus blocky-grafana; do
         counter_clear "$name.probe"
     fi
 done
+
+# Przebieg kończy się błędem, gdy którakolwiek próba restartu się nie powiodła.
+if $restart_failed; then exit 1; fi

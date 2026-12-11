@@ -161,6 +161,59 @@ systemctl cat docker > "$backup/docker-service-before.txt"
 echo "Kopia konfiguracji i wersji pakietów: $backup"
 echo 'APT może zrestartować Docker i na krótko przerwać DNS oraz monitoring.'
 
+# Tylko te cztery usługi BlockySetup: skrypt ich nie rusza, a cudze kontenery
+# (np. uruchomione ręcznie z --restart=no) mogą zniknąć z `docker ps`
+# z przyczyn niezależnych od tej aktualizacji.
+blocky_services=(blocky-db blocky blocky-prometheus blocky-grafana)
+
+# Przywraca wcześniej działające usługi BlockySetup. Argument `wait_ready` mówi,
+# czy czekamy na gotowość kontenera: w gałęzi błędu APT demon może nie odpowiadać,
+# a długie czekanie odraczałoby tylko czytelny komunikat o błędzie.
+restore_blocky_services() {
+    local wait_ready=${1:-true}
+    local name running failed=false
+    for name in "${blocky_services[@]}"; do
+        grep -Fxq "$name" "$backup/running-before.txt" || continue
+        # Błąd `docker inspect` nie może przerwać pętli: pozostałe usługi też
+        # wymagają przywrócenia, a kontrola brakujących kontenerów musi się wykonać.
+        if ! running=$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null); then
+            echo "Nie udało się sprawdzić stanu usługi $name — pomijam ją." >&2
+            continue
+        fi
+        if [[ $running != true ]]; then
+            if ! docker start "$name" >/dev/null 2>&1; then
+                echo "Nie udało się uruchomić usługi: $name" >&2
+                failed=true
+                continue
+            fi
+        fi
+        if $wait_ready; then
+            python3 - "$name" "$repo/scripts" <<'PY' || failed=true
+import sys
+sys.path.insert(0, sys.argv[2])
+from update import ready
+ready(sys.argv[1])
+PY
+        fi
+    done
+    $failed && return 1
+    return 0
+}
+
+# Sprawdza, czy wcześniej działające usługi BlockySetup wróciły do działania.
+check_blocky_services_returned() {
+    local name missing=false
+    for name in "${blocky_services[@]}"; do
+        grep -Fxq "$name" "$backup/running-before.txt" || continue
+        if ! grep -Fxq "$name" "$backup/running-after.txt"; then
+            echo "Kontener nie wrócił do działania: $name" >&2
+            missing=true
+        fi
+    done
+    $missing && return 1
+    return 0
+}
+
 if ! apt-get -y --no-remove --no-install-recommends install --only-upgrade "${targets[@]}"; then
     echo "Aktualizacja APT nie powiodła się. Sprawdź stan pakietów. Kopia: $backup" >&2
     # Nieudany postinst mógł zatrzymać demona: DNS i monitoring nie mogą zostać wyłączone.
@@ -170,7 +223,16 @@ if ! apt-get -y --no-remove --no-install-recommends install --only-upgrade "${ta
         if timeout 5 docker info >/dev/null 2>&1; then ready=true; break; fi
         sleep 2
     done
-    $ready || echo 'Docker nadal nie odpowiada. Sprawdź journalctl -u docker.' >&2
+    if $ready; then
+        # Demon odpowiada: przywracamy wcześniej działające usługi BlockySetup.
+        # Nie czekamy na ich gotowość — demon dopiero co wrócił, a czekanie tylko
+        # odraczałoby czytelny komunikat o nieudanej aktualizacji.
+        restore_blocky_services false || true
+        docker ps --format '{{.Names}}' > "$backup/running-after.txt" 2>/dev/null || true
+        check_blocky_services_returned || true
+    else
+        echo 'Docker nadal nie odpowiada. Sprawdź journalctl -u docker.' >&2
+    fi
     exit 1
 fi
 # Nieudany start nie może przerwać skryptu: pętla poniżej oceni demona i wypisze właściwy komunikat.
@@ -183,33 +245,14 @@ done
 $ready || { echo "Docker nie odpowiada. Sprawdź journalctl -u docker. Kopia: $backup" >&2; exit 1; }
 
 # Restart only the four known services if they were running before the upgrade.
-blocky_services=(blocky-db blocky blocky-prometheus blocky-grafana)
-for name in "${blocky_services[@]}"; do
-    grep -Fxq "$name" "$backup/running-before.txt" || continue
-    running=$(docker inspect --format '{{.State.Running}}' "$name")
-    [[ $running == true ]] || docker start "$name" >/dev/null
-    python3 - "$name" "$repo/scripts" <<'PY'
-import sys
-sys.path.insert(0, sys.argv[2])
-from update import ready
-ready(sys.argv[1])
-PY
-done
+restore_blocky_services true || {
+    echo "Nie wszystkie wcześniej działające usługi BlockySetup wróciły do działania. Kopia: $backup" >&2
+    exit 1
+}
 docker version > "$backup/docker-version-after.txt"
 dpkg-query -W -f='${Package}\t${Version}\n' "${packages[@]}" > "$backup/packages-after.txt"
 docker ps --format '{{.Names}}' > "$backup/running-after.txt"
-missing=false
-# Kontrolujemy wyłącznie cztery usługi BlockySetup: skrypt ich nie rusza, a cudze
-# kontenery (np. uruchomione ręcznie z --restart=no) mogą zniknąć z `docker ps`
-# z przyczyn niezależnych od tej aktualizacji.
-for name in "${blocky_services[@]}"; do
-    grep -Fxq "$name" "$backup/running-before.txt" || continue
-    if ! grep -Fxq "$name" "$backup/running-after.txt"; then
-        echo "Kontener nie wrócił do działania: $name" >&2
-        missing=true
-    fi
-done
-$missing && exit 1
+check_blocky_services_returned || exit 1
 # Aktualizacja się udała: sprzątamy stare kopie, żeby katalog nie rósł bez limitu.
 prune_engine_backups "$backup_root" "$keep_engine_backups"
 echo 'Docker Engine zaktualizowany. Usługi BlockySetup wcześniej uruchomione działają.'

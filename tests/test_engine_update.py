@@ -1,18 +1,30 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 ROOT = Path(__file__).parents[1]
 MOCK = '''#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, re, subprocess, sys
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ['ENGINE_TEST_LOG'], 'a') as f:
     f.write(json.dumps([name, *args]) + '\\n')
 mode = os.environ.get('ENGINE_TEST_MODE', '')
+
+def version_key(text):
+    """Porownanie wersji w stylu dpkg: liczby po kolei, reszta alfabetycznie."""
+    key = []
+    for part in re.split(r'[.-]', text):
+        if part.isdigit():
+            key.append((1, int(part), ''))
+        else:
+            key.append((0, 0, part))
+    return key
+
 if name == 'dpkg-query':
     if args[-1] in ('docker-ce', 'docker-ce-cli'):
         print('installed\\t2.0.0')
@@ -37,25 +49,53 @@ elif name == 'dpkg':
     if args[:1] == ['--print-architecture']:
         print(os.environ.get('ENGINE_TEST_ARCH', 'arm64'))
         sys.exit(0)
+    if args[:1] == ['--compare-versions']:
+        # macOS nie ma dpkg: porownanie wersji robimy sami.
+        sys.exit(0 if version_key(args[1]) > version_key(args[3]) else 1)
     sys.exit(subprocess.run(['/usr/bin/dpkg', *args]).returncode)
 elif name == 'docker':
     if args[:2] == ['context', 'inspect']: print('unix:///var/run/docker.sock')
     elif args[0] == 'version': print('test-version')
+    elif args[:2] == ['container', 'inspect']:
+        # Stan kontenera dla `update.ready`: usluga dziala.
+        print('[{"State": {"Running": true}}]')
+    elif args[0] == 'inspect':
+        if '--format' in args:
+            fmt = args[args.index('--format') + 1]
+            container = args[-1]
+            if container in os.environ.get('ENGINE_TEST_INSPECT_FAIL', '').split():
+                # Atrapa awarii `docker inspect` dla jednej uslugi.
+                sys.exit(1)
+            if 'State.Running' in fmt:
+                # Usluga nie dziala po aktualizacji: skrypt musi ja uruchomic.
+                print('false')
+        sys.exit(0)
+    elif args[0] == 'exec':
+        # Sondy gotowosci uslug (healthcheck.sh, blocky healthcheck) przechodza.
+        sys.exit(0)
     elif args[0] == 'ps':
-        if mode == 'foreign-container':
-            if '-a' in args:
+        if '-a' in args:
+            if mode == 'foreign-container':
                 print('my-sidecar\\tUp 2 minutes')
-            else:
-                # Licznik rozróżnia listę sprzed aktualizacji od listy po aktualizacji:
-                # obcy kontener znika z `docker ps` między tymi dwoma zrzutami.
-                counter = os.environ['ENGINE_TEST_STATE']
-                count = 0
-                if os.path.exists(counter):
-                    count = int(open(counter).read().strip() or 0)
-                with open(counter, 'w') as handle:
-                    handle.write(str(count + 1))
-                if count == 0:
-                    print('my-sidecar')
+        else:
+            # Licznik rozroznia liste sprzed aktualizacji od listy po aktualizacji.
+            counter = os.environ['ENGINE_TEST_STATE']
+            count = 0
+            if os.path.exists(counter):
+                count = int(open(counter).read().strip() or 0)
+            with open(counter, 'w') as handle:
+                handle.write(str(count + 1))
+            services = os.environ.get('ENGINE_TEST_RUNNING', '').split()
+            if mode == 'foreign-container' and count == 0:
+                # Obcy kontener znika z `docker ps` miedzy tymi dwoma zrzutami.
+                services = services + ['my-sidecar']
+            if count > 0:
+                drop = os.environ.get('ENGINE_TEST_DROP', '').split()
+                if mode == 'foreign-container':
+                    drop = drop + ['my-sidecar']
+                services = [service for service in services if service not in drop]
+            for service in services:
+                print(service)
     elif args[0] == 'info' and os.path.exists(os.environ['ENGINE_TEST_DOWN']): sys.exit(1)
 elif name == 'systemctl':
     # Nieudany postinst zostawia demona wyłączonego: start zawodzi, a `docker info` przestaje działać.
@@ -75,12 +115,23 @@ CLOCK_STUB = ('#!/bin/sh\n'
               'fi\n'
               'exit 0\n')
 
+# `timeout` i `flock` nie istnieją na macOS: atrapy uruchamiają polecenie bez zmian,
+# a blokadę uznają za wolną.
+TIMEOUT_STUB = '#!/bin/sh\nshift\nexec "$@"\n'
+FLOCK_STUB = '#!/bin/sh\nexit 0\n'
 
-@unittest.skipUnless(os.geteuid() == 0, 'Script requires root')
+
 class EngineUpdateTests(unittest.TestCase):
+    """Skrypt aktualizacji silnika: testy biegają na atrapach, bez Dockera i APT.
+
+    Skrypt wymaga roota (sam to sprawdza), ale testy sprawdzają logikę, a nie bramkę
+    uprawnień: bez roota pomijamy ją w kopii skryptu, a wszystkie inne programy
+    (Docker, APT, systemd) zastępują atrapy.
+    """
+
     def run_script(self, mode='', check=True, codename='trixie', arch='arm64',
                    repo_codename='trixie', repo_arch='arm64', seed_backups=(),
-                   keep_engine_backups=None):
+                   keep_engine_backups=None, running='', inspect_fail='', drop=''):
         with tempfile.TemporaryDirectory() as directory:
             task = Path(directory)
             binary = task / 'bin'
@@ -89,6 +140,10 @@ class EngineUpdateTests(unittest.TestCase):
                          'systemctl', 'sleep'):
                 p = binary / name
                 p.write_text(MOCK)
+                p.chmod(0o755)
+            for name, body in (('timeout', TIMEOUT_STUB), ('flock', FLOCK_STUB)):
+                p = binary / name
+                p.write_text(body)
                 p.chmod(0o755)
             os_release = 'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\n'
             if codename is not None:
@@ -100,13 +155,19 @@ class EngineUpdateTests(unittest.TestCase):
                 backups.mkdir(exist_ok=True)
                 for name in seed_backups:
                     (backups / name).mkdir()
+            source = (ROOT / 'update-docker-engine.sh').read_text()
+            if os.geteuid() != 0:
+                # Bez roota skrypt odmawia pracy na starcie: w teście pomijamy samą
+                # bramkę uprawnień, bo sprawdzamy logikę odzyskiwania usług.
+                source = source.replace(
+                    "[[ $EUID -eq 0 ]] || { echo 'Uruchom jako root.' >&2; exit 1; }", 'true')
             script = task / 'engine.sh'
-            script.write_text((ROOT / 'update-docker-engine.sh').read_text()
+            script.write_text(source
                               .replace('/run/blockysetup-update.lock', str(task / 'lock'))
                               .replace('/opt/docker-engine-backups', str(task / 'backups'))
                               .replace('/etc/os-release', str(task / 'os-release')))
             # Atrapa kontroli zegara: skrypt szuka jej obok siebie, w scripts/.
-            (task / 'scripts').mkdir()
+            shutil.copytree(ROOT / 'scripts', task / 'scripts', dirs_exist_ok=True)
             stub = task / 'scripts' / 'time-sync.sh'
             stub.write_text(CLOCK_STUB)
             stub.chmod(0o755)
@@ -114,7 +175,9 @@ class EngineUpdateTests(unittest.TestCase):
                        ENGINE_TEST_LOG=str(task / 'calls'), ENGINE_TEST_MODE=mode,
                        ENGINE_TEST_ARCH=arch, ENGINE_TEST_REPO_CODENAME=repo_codename,
                        ENGINE_TEST_REPO_ARCH=repo_arch, ENGINE_TEST_DOWN=str(task / 'daemon-down'),
-                       ENGINE_TEST_STATE=str(task / 'ps-counter'))
+                       ENGINE_TEST_STATE=str(task / 'ps-counter'),
+                       ENGINE_TEST_RUNNING=running, ENGINE_TEST_INSPECT_FAIL=inspect_fail,
+                       ENGINE_TEST_DROP=drop)
             env.pop('DOCKER_HOST', None)
             env.pop('DOCKER_CONTEXT', None)
             if keep_engine_backups is not None:
@@ -168,6 +231,31 @@ class EngineUpdateTests(unittest.TestCase):
         self.assertTrue(backup)
         # A failed postinst can leave the daemon stopped; DNS must not stay down.
         self.assertIn(['systemctl', 'start', 'docker'], calls)
+
+    def test_apt_failure_restores_the_previously_running_services(self):
+        # Nieudana aktualizacja APT nie może zostawić usług wyłączonych: wcześniej
+        # działające kontenery BlockySetup muszą zostać uruchomione ponownie.
+        result, calls, _ = self.run_script('apt-fail', check=False,
+                                           running='blocky-db blocky')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('nie powiodła', result.stderr)
+        self.assertIn(['docker', 'start', 'blocky-db'], calls)
+        self.assertIn(['docker', 'start', 'blocky'], calls)
+
+    def test_inspect_error_does_not_stop_the_remaining_services(self):
+        # Błąd `docker inspect` nie może przerwać odzyskiwania: pozostałe usługi nadal
+        # muszą zostać uruchomione, a kontrola brakujących kontenerów musi się wykonać.
+        result, calls, _ = self.run_script(
+            'apt-fail', check=False,
+            running='blocky-db blocky blocky-prometheus blocky-grafana',
+            inspect_fail='blocky-db', drop='blocky-grafana')
+        self.assertNotEqual(result.returncode, 0)
+        # Usługa z błędem inspect jest pomijana, pozostałe są uruchamiane.
+        self.assertNotIn(['docker', 'start', 'blocky-db'], calls)
+        for service in ('blocky', 'blocky-prometheus', 'blocky-grafana'):
+            self.assertIn(['docker', 'start', service], calls)
+        # Kontrola brakujących kontenerów musi się wykonać mimo błędu inspect.
+        self.assertIn('Kontener nie wrócił do działania: blocky-grafana', result.stderr)
 
     def test_mixed_sources_pin_only_the_matching_release_and_architecture(self):
         # Wyższa wersja z obcej gałęzi i architektury nie może zostać wybrana.

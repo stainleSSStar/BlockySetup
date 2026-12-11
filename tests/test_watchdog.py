@@ -45,7 +45,11 @@ case "$1" in
       *) exit 1 ;;
     esac
     ;;
-  start|restart) echo "$1 $2" >> "$FIXTURES/actions.log"; exit 0 ;;
+  start|restart)
+    echo "$1 $2" >> "$FIXTURES/actions.log"
+    # Atrapa odmawiająca restartu jednej usługi.
+    [ -f "$FIXTURES/$2.restart-fails" ] && exit 1
+    exit 0 ;;
 esac
 exit 0
 """
@@ -278,6 +282,42 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(run.actions.count('restart blocky-grafana'), 3)
         self.assertIn('user.err', run.actions)
         self.assertEqual(run.counters.get('blocky-grafana'), '3')
+
+    def test_failed_restart_is_reported_and_keeps_the_probe_counter(self):
+        # Nieudany restart nie może wyglądać jak sukces: skrypt ma zgłosić błąd i
+        # zakończyć się kodem błędu, a licznik sond ma zostać — inaczej kolejna próba
+        # wymagałaby dwóch nowych nieudanych kontroli.
+        fixtures = self.hung_grafana()
+        fixtures['blocky-grafana']['restart-fails'] = 1
+        run = self.run_watchdog(fixtures, runs=2)
+        self.assertEqual(run.result.returncode, 1)
+        self.assertIn('nie powiódł się', run.actions)
+        self.assertIn('user.err', run.actions)
+        # Licznik sond nie jest zerowany, licznik restartów zlicza nieudaną próbę.
+        self.assertEqual(run.counters.get('blocky-grafana.probe'), '2')
+        self.assertEqual(run.counters.get('blocky-grafana'), '1')
+
+    def test_a_failed_restart_does_not_skip_the_remaining_services(self):
+        # Nieudany restart jednej usługi nie może zostawić pozostałych bez próby: pętla ma
+        # dojść do końca, a skrypt zakończyć się błędem. blocky-db zawodzi z restartem,
+        # blocky-grafana (później w pętli) dostaje swoją próbę i pełną obsługę.
+        fixtures = {
+            'blocky-db': {'exists': 1, 'health': 'unhealthy', 'streak': 3, 'running': 'true',
+                          'restart-fails': 1},
+            'blocky-grafana': {'exists': 1, 'health': 'none', 'streak': 0, 'running': 'true',
+                               'probe': 'fail'},
+        }
+        run = self.run_watchdog(fixtures, runs=2)
+        self.assertEqual(run.result.returncode, 1)
+        self.assertEqual(run.actions.count('restart blocky-db'), 2)
+        self.assertEqual(run.actions.count('restart blocky-grafana'), 1)
+        self.assertIn('nie powiódł się', run.actions)
+        # blocky-grafana przeszła pełną obsługę: licznik restartów wzrósł, a licznik sond
+        # po udanym restarcie zniknął.
+        self.assertEqual(run.counters.get('blocky-grafana'), '1')
+        self.assertNotIn('blocky-grafana.probe', run.counters)
+        # Licznik restartów blocky-db liczy nieudane próby.
+        self.assertEqual(run.counters.get('blocky-db'), '2')
 
     def test_missing_curl_disables_http_probes_without_restarting(self):
         run = self.run_watchdog(self.hung_grafana(), runs=2, no_curl=True)

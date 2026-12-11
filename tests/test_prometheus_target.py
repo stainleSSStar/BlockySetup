@@ -119,6 +119,26 @@ class RenderTests(unittest.TestCase):
         text = 'scrape_configs: []\n'
         self.assertEqual(prometheus_target.mask_blocky_target(text), text)
 
+    def test_duplicate_key_outside_the_target_list_is_not_hidden_by_the_mask(self):
+        # Powtórzony klucz ginie przy `safe_load`: bez kontroli duplikatów maska zatarłałaby
+        # ślad po nim, a porównanie pliku wdrożonego z plikiem repozytorium zgłosiłoby
+        # fałszywy brak dryfu.
+        live = ("scrape_configs:\n  - job_name: blocky\n    job_name: blocky\n"
+                "    static_configs:\n      - targets: ['192.168.1.5:4000']\n")
+        repo = ("scrape_configs:\n  - job_name: blocky\n"
+                "    static_configs:\n      - targets: ['127.0.0.1:4000']\n")
+        masked_live = prometheus_target.mask_blocky_target(live)
+        masked_repo = prometheus_target.mask_blocky_target(repo)
+        self.assertNotEqual(masked_live, masked_repo)
+        # Plik z duplikatem zostaje nietknięty — ślad po nim musi być widoczny.
+        self.assertEqual(masked_live, live)
+        self.assertEqual(masked_live.count('job_name'), 2)
+
+    def test_a_file_without_duplicate_keys_is_still_masked(self):
+        masked = prometheus_target.mask_blocky_target(TEMPLATE)
+        self.assertNotEqual(masked, TEMPLATE)
+        self.assertEqual(prometheus_target.blocky_targets(masked), [])
+
     def test_blocky_target_is_read_from_the_deployed_file(self):
         self.assertEqual(prometheus_target.blocky_target(TEMPLATE), '127.0.0.1:4000')
         self.assertEqual(

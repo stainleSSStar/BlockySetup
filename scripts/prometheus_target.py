@@ -307,7 +307,11 @@ def render(text, endpoint):
 
 
 def _mask_valid(text):
-    """Czy zmaskowany plik jest poprawnym YAML-em bez celów zadania `blocky`."""
+    """Czy zmaskowany plik jest poprawnym YAML-em bez celów zadania `blocky`.
+
+    Bez PyYAML nie da się tego sprawdzić — wtedy uznajemy maskę za poprawną
+    i zachowujemy dotychczasowe zachowanie.
+    """
     try:
         import yaml
     except ImportError:
@@ -383,13 +387,60 @@ def _text_mask(text):
     return ''.join(lines)
 
 
+def _has_duplicate_keys(text):
+    """Czy plik ma powtórzony klucz w mapowaniu.
+
+    `yaml.safe_load` nadpisuje powtórzony klucz bez ostrzeżenia, więc maska
+    zatarłaby ślad po nim, a porównanie plików z repozytorium nie zgłosiłoby
+    dryfu. Bez PyYAML nie umiemy tego sprawdzić — wtedy zachowujemy dotychczasowe
+    zachowanie.
+    """
+    try:
+        import yaml
+    except ImportError:
+        return False
+    try:
+        node = yaml.compose(text)
+    except yaml.YAMLError:
+        return False
+    if node is None:
+        return False
+
+    def duplicates(current):
+        if isinstance(current, yaml.MappingNode):
+            seen = set()
+            for key_node, value_node in current.value:
+                if isinstance(key_node, yaml.ScalarNode):
+                    key = (key_node.tag, key_node.value)
+                else:
+                    # Złożony klucz nie może się powtórzyć — porównujemy go po tożsamości.
+                    key = (key_node.tag, id(key_node))
+                if key in seen:
+                    return True
+                seen.add(key)
+                if duplicates(value_node):
+                    return True
+        elif isinstance(current, yaml.SequenceNode):
+            return any(duplicates(item) for item in current.value)
+        return False
+
+    return duplicates(node)
+
+
 def mask_blocky_target(text):
     """Zamienia cel zadania `blocky` na znacznik: adres z `ports.http` nie jest dryfem plików.
 
     Maskę robimy przez YAML: plik po maskowaniu musi być poprawnym YAML-em, inaczej
     porównanie plików zgłaszałoby fałszywy dryf. Gdy PyYAML nie ma, zostaje maska
-    tekstowa — ale tylko taka, która daje poprawny YAML.
+    tekstowa — jej wyniku nie walidujemy: bez PyYAML nie da się sprawdzić, czy tekst
+    nadal jest poprawnym YAML-em.
+
+    Plik z powtórzonym kluczem zostawiamy nietknięty: `safe_load` nadpisuje taki
+    klucz bez ostrzeżenia, więc maska zatarłaby ślad po nim, a porównanie plików
+    z repozytorium nie zgłosiłoby dryfu.
     """
+    if _has_duplicate_keys(text):
+        return text
     masked = _yaml_mask(text)
     if masked is None:
         masked = _text_mask(text)

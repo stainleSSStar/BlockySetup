@@ -29,6 +29,15 @@ DEFAULT_CONFIG = '/opt/blocky/config.yml'
 RCODES = {0: 'NOERROR', 1: 'FORMERR', 2: 'SERVFAIL', 3: 'NXDOMAIN', 4: 'NOTIMP', 5: 'REFUSED'}
 # Adresy, do których host zawsze dociera sam do siebie.
 LOOPBACK = ('127.0.0.1', '::1')
+# Najdłuższa nazwa DNS ma 255 bajtów — rozwinięcie wskaźników kompresji nie może
+# przekroczyć tej granicy.
+MAX_NAME_LENGTH = 255
+# Każdy przeskok wskaźnika kompresji to jedno zejście rekurencji. Legalna nazwa ma
+# najwyżej 127 etykiet (255 bajtów), więc łańcuch dłuższy niż 255 przeskoków jest
+# uszkodzony albo złośliwy — bez limitu kończył się RecursionError.
+MAX_POINTER_HOPS = 255
+# Długość danych rekordu adresu: A ma cztery bajty, AAAA szesnaście.
+ADDRESS_RDLENGTH = {1: 4, 28: 16}
 
 
 def build_query(name, ident=None, qtype=1, qclass=1):
@@ -46,14 +55,28 @@ def build_query(name, ident=None, qtype=1, qclass=1):
     return ident, header + labels + b'\x00' + struct.pack('!HH', qtype, qclass)
 
 
-def _read_name(data, offset):
+def _read_name(data, offset, visited=None, hops=0):
     """(nazwa z kropkami, offset za nazwą) albo ValueError dla urwanej nazwy.
 
     Nazwa może składać się z etykiet i wskaźnika kompresji (`\x03cdn` + wskaźnik
     to jedno imię). Wskaźnik musi wskazywać wcześniejszego wystąpienia nazwy,
-    więc nigdy nie zapętlimy parsowania.
+    więc nigdy nie zapętlimy parsowania — wskaźnik może jednak wskazać sam
+    siebie albo zamknąć cykl, dlatego pilnujemy odwiedzonych offsetów w obrębie
+    jednej nazwy i długości rozwinięcia.
+    Liczbę przeskoków ogranicza MAX_POINTER_HOPS: dłuższy łańcuch kończy się
+    ValueError, a nie RecursionError.
     """
+    if hops >= MAX_POINTER_HOPS:
+        raise ValueError('zbyt głęboki łańcuch wskaźników kompresji')
+    if visited is None:
+        visited = set()
+    if offset in visited:
+        # Ten sam offset drugi raz w jednym rozwinięciu: wskaźnik wskazuje siebie
+        # albo tworzy cykl. Bez tego parsowanie skończyłoby się RecursionError.
+        raise ValueError('cykl wskaźników kompresji')
+    visited.add(offset)
     labels = []
+    expanded = 0
     while True:
         if offset >= len(data):
             raise ValueError('nazwa urwana')
@@ -72,9 +95,10 @@ def _read_name(data, offset):
                 # Wskaźnik musi wskazywać wcześniejszego wystąpienia nazwy,
                 # inaczej parsowanie zapętliłoby się na siebie.
                 raise ValueError('wskaźnik kompresji wskazuje do przodu')
-            pointed, _ = _read_name(data, target)
+            pointed, _ = _read_name(data, target, visited, hops + 1)
             if pointed:
                 labels.append(pointed)
+                expanded += len(pointed) + 1
             offset += 1  # za drugi bajt wskaźnika
             break
         if length & 0xC0:
@@ -82,7 +106,10 @@ def _read_name(data, offset):
         if length > 63 or offset + length > len(data):
             raise ValueError('etykieta urwana')
         labels.append(data[offset:offset + length].decode('ascii', errors='replace'))
+        expanded += length + 1
         offset += length
+    if expanded > MAX_NAME_LENGTH:
+        raise ValueError('rozwinięta nazwa jest za długa')
     return '.'.join(labels).lower(), offset
 
 
@@ -149,6 +176,7 @@ def parse_response(data, ident, name=None, qtype=1, qclass=1):
         raise ValueError(f'odpowiedź ma inną klasę zapytania ({found_class})')
     answers = 0
     complete = 0
+    malformed = 0
     for _ in range(ancount):
         try:
             offset = _skip_name(data, offset)
@@ -156,21 +184,31 @@ def parse_response(data, ident, name=None, qtype=1, qclass=1):
             break
         if len(data) < offset + 10:
             break
-        rtype, _, _, rdlength = struct.unpack('!HHIH', data[offset:offset + 10])
+        rtype, rclass, _, rdlength = struct.unpack('!HHIH', data[offset:offset + 10])
         offset += 10
         if len(data) < offset + rdlength:
             break
         offset += rdlength
         complete += 1
         # Liczymy tylko rekordy typu zapytania: sama CNAME nie potwierdza,
-        # że nazwa została rozwiązana na adres.
-        if rtype == qtype:
+        # że nazwa została rozwiązana na adres. Rekord adresu musi mieć klasę
+        # zapytania i dane o właściwej długości (A: cztery bajty, AAAA: szesnaście) —
+        # pusty rekord albo rekord obcej klasy nie jest adresem.
+        if rtype != qtype:
+            continue
+        expected = ADDRESS_RDLENGTH.get(qtype)
+        if rclass == qclass and (expected is None or rdlength == expected):
             answers += 1
+        else:
+            malformed += 1
     if ancount and not complete:
         raise ValueError('odpowiedź deklaruje rekordy, ale nie zawiera kompletnego rekordu odpowiedzi')
     if complete and not answers:
-        raise ValueError(f'odpowiedź nie zawiera rekordu typu {qtype} '
-                         f'(tylko rekordy innych typów)')
+        detail = 'tylko rekordy innych typów'
+        if malformed:
+            detail = (f'{malformed} rekord(ów) typu {qtype} z błędną klasą '
+                      f'lub długością danych')
+        raise ValueError(f'odpowiedź nie zawiera rekordu typu {qtype} ({detail})')
     return flags & 0x000F, answers
 
 
