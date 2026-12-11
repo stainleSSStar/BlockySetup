@@ -129,8 +129,12 @@ class MigrateTests(unittest.TestCase):
                 patch.object(m, 'db_password_works', side_effect=fake_password_works):
             yield m.detect()
 
-    def retired_db(self, name, password='secret', volume='blocky_db_data'):
-        return container('blocky-db', volume=volume, env=[f'MARIADB_PASSWORD={password}'])
+    def retired_db(self, name, password='secret', volume='blocky_db_data', running=False):
+        # Zachowany kontener jest zatrzymany: update.py zmienia mu nazwę po `docker stop`
+        # i ustawia --restart=no, więc archiwum samo z siebie nie działa. Archiwum
+        # działające na wolumenie bazy to osobny stan, który migracja blokuje.
+        return container('blocky-db', volume=volume, env=[f'MARIADB_PASSWORD={password}'],
+                         running=running)
 
     def hardened(self):
         """Konfiguracja już utwardzona, żeby w planie zostało wyłącznie poszerzenie kolumny."""
@@ -214,6 +218,47 @@ class MigrateTests(unittest.TestCase):
         with self.env({name: blocky}, retired=(name,)) as state:
             self.assertFalse(any('--recover-data' in issue for issue in m.blocking_issues(state)))
             self.assertIn('recover-blocky', [step[0] for step in m.plan(state)])
+
+    def test_running_archive_database_blocks_the_start_of_the_canonical_container(self):
+        # Stan „kanoniczny zatrzymany + archiwum działa” wytwarza sam instalator:
+        # krok `start-blocky-db` podniósłby drugą MariaDB na tym samym wolumenie.
+        name = 'blocky-db-before-20260101T000000000000Z'
+        archive = self.retired_db(name, running=True)
+        stopped = container('blocky-db', running=False, volume='blocky_db_data')
+        with self.env({'blocky-db': stopped, name: archive},
+                      volumes=('blocky_cache', 'blocky_db_data'), retired=(name,)) as state:
+            issues = m.blocking_issues(state, recover_data=True)
+            self.assertTrue(any('blocky_db_data' in issue for issue in issues))
+            self.assertNotIn('start-blocky-db',
+                             [step[0] for step in m.plan(state, recover_data=True)])
+
+    def test_running_archive_database_blocks_the_recovery_of_the_archive(self):
+        # Druga ścieżka do tego samego wolumenu: odzysk archiwum podniósłby MariaDB
+        # na wolumenie, na którym pracuje już inne archiwum.
+        name = 'blocky-db-before-20260101T000000000000Z'
+        archive = self.retired_db(name, running=True)
+        with self.env({name: archive}, volumes=('blocky_db_data',), retired=(name,)) as state:
+            issues = m.blocking_issues(state, recover_data=True)
+            self.assertTrue(any('blocky_db_data' in issue for issue in issues))
+            self.assertNotIn('recover-blocky-db',
+                             [step[0] for step in m.plan(state, recover_data=True)])
+
+    def test_stopped_archive_database_does_not_block_the_recovery(self):
+        # Archiwum zatrzymane nie psuje bazy: odzysk jest bezpieczny.
+        name = 'blocky-db-before-20260101T000000000000Z'
+        with self.env({name: self.retired_db(name)},
+                      volumes=('blocky_db_data',), retired=(name,)) as state:
+            self.assertEqual(m.blocking_issues(state, recover_data=True), [])
+            self.assertIn('recover-blocky-db',
+                          [step[0] for step in m.plan(state, recover_data=True)])
+
+    def test_running_archive_without_the_data_volume_does_not_block(self):
+        # Inny wolumen to inny katalog danych: druga MariaDB nie pisze tam, gdzie żyje baza.
+        name = 'blocky-db-before-20260101T000000000000Z'
+        archive = self.retired_db(name, running=True, volume='blocky_db_inne')
+        with self.env({name: archive}, volumes=('blocky_db_data',), retired=(name,)) as state:
+            self.assertFalse(any('blocky_db_data' in issue
+                                 for issue in m.blocking_issues(state, recover_data=True)))
 
     def test_recovery_prefers_newest_retired_container(self):
         # Różna szerokość stempla: sortowanie po napisie wybrałoby krótszy (starszy) kontener.
@@ -1326,6 +1371,44 @@ class MigrateTests(unittest.TestCase):
             m.plan(state)[0][2]()
         self.assertEqual((self.base / 'backups').stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.dumps[0].parent.stat().st_mode & 0o777, 0o700)
+
+    # --- #13: przerwany zapis config.yml nie moze zostawic pliku pustego -------------
+
+    def test_broken_config_is_restored_before_the_plan(self):
+        # Zapis config.yml idzie w miejscu (kontener montuje plik po inode): smierc
+        # procesu w trakcie zapisu zostawia plik pusty albo uciety, a Blocky wtedy
+        # nie wstaje. Najnowsza kopia `config.yml.backup-*` to ostatnia znana dobra tresc.
+        (self.base / 'config.yml').write_text('')
+        (self.base / 'config.yml.backup-20260101T000000000000Z').write_text(
+            'ports: {dns: 53, http: 127.0.0.1:4000}\n'
+            'blocking: {loading: {strategy: fast}}\n'
+            'pprof: {enable: false}\n'
+            'queryLog: {type: mysql}\n')
+        lock = types.SimpleNamespace(close=lambda: None)
+        with patch.object(m.sys, 'stderr', io.StringIO()) as errors:
+            result, _ = self.run_main(('migrate.py', '--apply'), lock=lock)
+        self.assertEqual(result, 0)
+        self.assertIn('strategy: fast', (self.base / 'config.yml').read_text())
+        self.assertIn('przywrócono', errors.getvalue())
+
+    def test_preview_reports_a_broken_config_without_restoring_it(self):
+        # Podglad nie zmienia hosta: raportuje problem, ale nie przywraca pliku.
+        (self.base / 'config.yml').write_text('')
+        (self.base / 'config.yml.backup-20260101T000000000000Z').write_text(
+            'ports: {dns: 53, http: 4000}\n')
+        with patch.object(m.sys, 'stderr', io.StringIO()) as errors:
+            result, _ = self.run_main(('migrate.py',))
+        self.assertEqual(result, 1)
+        self.assertEqual((self.base / 'config.yml').read_text(), '')
+        self.assertIn('pusty', errors.getvalue())
+
+    def test_apply_refuses_a_broken_config_without_a_backup(self):
+        # Bez kopii nie ma skad wrócić: migracja odmawia, zamiast pisać po pustym pliku.
+        (self.base / 'config.yml').write_text('ports: {dns: 53, http: 4000\n')
+        lock = types.SimpleNamespace(close=lambda: None)
+        with self.assertRaises(ValueError) as caught:
+            self.run_main(('migrate.py', '--apply'), lock=lock)
+        self.assertIn('brak kopii', str(caught.exception))
 
 
 if __name__ == '__main__':

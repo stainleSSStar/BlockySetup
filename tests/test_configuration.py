@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -429,6 +430,76 @@ class ConfigurationTests(unittest.TestCase):
                     configure.configure(path, "abc123")
             self.assertEqual(path.read_text(), original)
             self.assertEqual(list(Path(tmp).glob("*.backup-*")), [])
+
+    # --- #13: odtwarzanie config.yml po przerwanym zapisie --------------------------
+
+    def test_broken_config_is_recognised_by_its_content(self):
+        good = "ports: {dns: 53, http: 4000}\nblocking: {loading: {strategy: fast}}\n"
+        self.assertIsNone(configure.config_problem(good))
+        self.assertIn("pusty", configure.config_problem(""))
+        self.assertIn("pusty", configure.config_problem("   \n"))
+        # Ucięty plik: parser YAML nie potrafi go odczytać.
+        self.assertIsNotNone(configure.config_problem("ports: {dns: 53, http: 4000\n"))
+        # Plik bez wymaganych sekcji: Blocky nie wstaje z taką konfiguracją.
+        self.assertIn("mapami YAML", configure.config_problem("ports: {dns: 53, http: 4000}\n"))
+        self.assertIn("nie jest mapą YAML", configure.config_problem("just a string\n"))
+
+    def test_broken_config_is_restored_from_the_newest_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("")
+            (Path(tmp) / "config.yml.backup-20260101T000000000000Z").write_text(
+                "ports: {dns: 53, http: 4000}\nblocking: {loading: {strategy: fast}}\n")
+            (Path(tmp) / "config.yml.backup-20260102T000000000000Z").write_text(
+                "ports: {dns: 53, http: 4000}\nblocking: {loading: {strategy: fast}}\n"
+                "pprof: {enable: false}\n")
+            inode = path.stat().st_ino
+            with patch.object(configure.sys, "stderr", io.StringIO()) as errors:
+                restored = configure.recover_config(path)
+            self.assertEqual(restored, Path(tmp) / "config.yml.backup-20260102T000000000000Z")
+            self.assertIn("pprof", path.read_text())
+            # Kontener montuje config.yml po inode: podmiana pliku zerwałaby montowanie.
+            self.assertEqual(path.stat().st_ino, inode)
+            self.assertIn("przywrócono", errors.getvalue())
+
+    def test_broken_config_without_a_backup_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("")
+            with self.assertRaises(ValueError) as caught:
+                configure.recover_config(path)
+            self.assertIn("brak kopii", str(caught.exception))
+
+    def test_broken_backup_is_not_restored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("")
+            (Path(tmp) / "config.yml.backup-20260101T000000000000Z").write_text("ports: {")
+            with self.assertRaises(ValueError) as caught:
+                configure.recover_config(path)
+            self.assertIn("też jest uszkodzona", str(caught.exception))
+
+    def test_read_only_mode_reports_a_broken_config_without_restoring_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("")
+            (Path(tmp) / "config.yml.backup-20260101T000000000000Z").write_text(
+                "ports: {dns: 53, http: 4000}\nblocking: {loading: {strategy: fast}}\n")
+            with patch.object(configure.sys, "stderr", io.StringIO()) as errors:
+                restored = configure.recover_config(path, read_only=True)
+            self.assertIsNone(restored)
+            self.assertEqual(path.read_text(), "")
+            self.assertIn("pusty", errors.getvalue())
+
+    def test_newest_backup_sorts_by_the_stamp_not_by_the_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("")
+            # Znaczniki o różnej szerokości: sortowanie po napisie wybrałoby krótszy.
+            (Path(tmp) / "config.yml.backup-20260102T000000Z").write_text("nowszy\n")
+            (Path(tmp) / "config.yml.backup-20260101T000000123456Z").write_text("starszy\n")
+            self.assertEqual(configure.newest_backup(path),
+                             Path(tmp) / "config.yml.backup-20260102T000000Z")
 
 
 if __name__ == "__main__":

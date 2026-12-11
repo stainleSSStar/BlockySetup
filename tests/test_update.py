@@ -392,7 +392,7 @@ class UpdateTests(unittest.TestCase):
                  create_failure_for=None, dump_content=None, restore_config_failure=False,
                  cp_failure_for=None, return_markers=False, stop_failure=False,
                  stop_interrupt=False, rename_interrupt=False, stop_keyboard_interrupt=False,
-                 await_stopped_result=None):
+                 await_stopped_result=None, du_failure=False, daemon_error_after_stop=False):
         calls = []
         containers = {name: container(name) for name in u.SERVICES}
         failed = set()
@@ -404,6 +404,8 @@ class UpdateTests(unittest.TestCase):
         self.state_reads = 0
         self.backup_root_mode = None
         self.await_stopped_calls = []
+        # Usługi, dla których `docker stop` już się nie powiódł: demon nie potwierdza ich stanu.
+        self.stopped_services = set()
         # `docker rename` zmienia nazwę, ale identyfikator zostaje: po ID widać, gdzie
         # kontener jest naprawdę, nawet po przerwaniu w trakcie zmiany nazwy.
         ids = {name: containers[name]['Id'] for name in u.SERVICES}
@@ -436,6 +438,10 @@ class UpdateTests(unittest.TestCase):
                 if identifier is None:
                     raise ValueError(f'Nie znaleziono container: {name}')
                 service = service_by_id[identifier]
+                # Po nieudanym `docker stop` demon przestaje odpowiadać: stan kontenera
+                # jest wtedy nieznany, a nie „kontener nie istnieje”.
+                if daemon_error_after_stop and service in self.stopped_services:
+                    raise u.DockerError('demon nie potwierdził stanu')
                 data = containers[service]
                 state = dict(data['State'])
                 if service in finishing:
@@ -469,6 +475,7 @@ class UpdateTests(unittest.TestCase):
                 if identifier is not None:
                     current_name.pop(identifier, None)
             if args[0] == 'stop':
+                self.stopped_services.add(args[-1])
                 if stop_failure:
                     raise subprocess.CalledProcessError(1, args)
                 if stop_interrupt:
@@ -484,6 +491,11 @@ class UpdateTests(unittest.TestCase):
                 self.violations.append(args[1])
             if args[:3] == ('exec', 'blocky-db', 'mariadbd'):
                 return types.SimpleNamespace(stdout='mariadbd Ver 11.4.13-MariaDB')
+            if args[0] == 'exec' and args[2] == 'du':
+                # `du -sk` podaje rozmiar w KiB w pierwszej kolumnie.
+                if du_failure:
+                    raise subprocess.CalledProcessError(1, args)
+                return types.SimpleNamespace(stdout='1024\t' + args[4] + '\n')
             if args[0] == 'run' and validate_failure:
                 raise subprocess.CalledProcessError(1, args)
             if args[:3] == ('exec', 'blocky-db', 'sh') and 'test -n' in args[-1]:
@@ -549,7 +561,7 @@ class UpdateTests(unittest.TestCase):
                         or ready_failure or ready_failure_for or expect_failure or rename_failure
                         or policy_failure or rollback_failure or cp_failure_for
                         or restore_config_failure or stop_failure or stop_interrupt
-                        or rename_interrupt or stop_keyboard_interrupt):
+                        or rename_interrupt or stop_keyboard_interrupt or du_failure):
                     with self.assertRaises((subprocess.CalledProcessError, RuntimeError, ValueError,
                                            u.UpdateInterrupted, KeyboardInterrupt)) as caught:
                         u.run_update(args)
@@ -1381,6 +1393,227 @@ class UpdateTests(unittest.TestCase):
                               'unless-stopped', 'a' * 64)
         self.assertFalse(any(call[0] == 'rename' for call in calls))
         self.assertIn(('start', 'blocky'), calls)
+
+    # --- R5-09: błąd demona to nie „kontener nie istnieje” ------------------------
+
+    def test_daemon_error_is_not_reported_as_a_missing_container(self):
+        # Brak kontenera to znany stan (można o nim mówić), błąd demona to stan nieznany.
+        # Mylenie jednego z drugim pozwalało `docker start` na kontenerze, którego
+        # stanu nikt nie potwierdził.
+        def fake_docker(*args, **kwargs):
+            if args[1] == 'inspect':
+                raise subprocess.CalledProcessError(
+                    1, args, stderr='Cannot connect to the Docker daemon at '
+                                    'unix:///var/run/docker.sock.')
+            return types.SimpleNamespace(stdout='')
+
+        with patch.object(u, 'docker', side_effect=fake_docker):
+            with self.assertRaises(u.DockerError) as caught:
+                u.inspect('container', 'blocky-db')
+        self.assertIn('nieznany', str(caught.exception))
+
+    def test_missing_container_is_still_reported_as_missing(self):
+        def fake_docker(*args, **kwargs):
+            raise subprocess.CalledProcessError(
+                1, args, stderr='Error response from daemon: No such container: blocky-db')
+
+        with patch.object(u, 'docker', side_effect=fake_docker):
+            with self.assertRaises(ValueError) as caught:
+                u.inspect('container', 'blocky-db')
+        self.assertNotIsInstance(caught.exception, u.DockerError)
+        self.assertIn('Nie znaleziono', str(caught.exception))
+
+    def test_await_stopped_does_not_confirm_the_stop_when_the_daemon_fails(self):
+        # Nieznany stan nie może zostać potwierdzony jako „kontener zatrzymany”:
+        # wtedy `docker start` wzniósłby usługę na ślepo.
+        calls = []
+
+        def failing_inspect(kind, name):
+            calls.append(name)
+            raise u.DockerError('demon nie odpowiada')
+
+        with patch.object(u, 'inspect', side_effect=failing_inspect), \
+                patch.object(u.time, 'sleep'):
+            with self.assertRaises(RuntimeError) as caught:
+                u.await_stopped('blocky-db', attempts=3)
+        self.assertIn('nie uruchamiam go ponownie', str(caught.exception))
+        # Budżet ponawiania: po jego wyczerpaniu przerywamy, zamiast czytać w nieskończoność.
+        self.assertEqual(len(calls), 3)
+
+    def test_await_stopped_gives_up_when_the_daemon_stays_silent(self):
+        with patch.object(u, 'inspect', side_effect=u.DockerError('demon nie odpowiada')), \
+                patch.object(u.time, 'sleep'):
+            with self.assertRaises(RuntimeError):
+                u.await_stopped('blocky-db', attempts=2)
+
+    def test_unknown_daemon_state_does_not_start_the_container_again(self):
+        # `docker stop` zawiódł i demon nie potwierdza stanu: kontenera o nieznanym stanie
+        # nie wolno podnosić, bo `docker start` zostawiłby usługę w nieznanej konfiguracji.
+        marker = Path('/tmp/config.yml.backup-test')
+        calls = self.simulate(stop_failure=True, pprof_backup=marker,
+                              daemon_error_after_stop=True)
+        self.assertIn('blocky-db', self.await_stopped_calls)
+        self.assertNotIn(('start', 'blocky-db'), calls)
+        self.assertIsInstance(self.last_error, RuntimeError)
+        self.assertIn('nie uruchamiam go ponownie', str(self.last_error))
+
+    # --- B5: pliki env z hasłami też muszą należeć do roota ------------------------
+
+    def test_env_files_of_another_user_block_the_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / 'blocky'
+            (base / 'monitoring').mkdir(parents=True)
+            (base / 'config.yml').write_text('ports: {dns: 53, http: 4000}\n')
+            (base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=x\n')
+            (base / 'monitoring' / 'grafana.env').write_text('GF_SECURITY_ADMIN_PASSWORD=x\n')
+            problems = u.base_permission_problems(base=base, config_path=base / 'config.yml',
+                                                   expected_uid=os.geteuid() + 1)
+            # Instalator i migracja pilnują właściciela tych plików — aktualizacja nie może
+            # być mniej restrykcyjna.
+            self.assertTrue(any('mariadb.env' in problem for problem in problems))
+            self.assertTrue(any('grafana.env' in problem for problem in problems))
+
+    def test_env_file_modes_are_private_after_the_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / 'blocky'
+            (base / 'monitoring').mkdir(parents=True)
+            (base / 'config.yml').write_text('ports: {dns: 53, http: 4000}\n')
+            for name in ('mariadb.env', 'grafana.env'):
+                path = base / 'monitoring' / name
+                path.write_text('SECRET=x\n')
+                path.chmod(0o644)
+            u.normalize_config_modes(base / 'config.yml', base)
+            self.assertEqual((base / 'monitoring' / 'mariadb.env').stat().st_mode & 0o777, 0o600)
+            self.assertEqual((base / 'monitoring' / 'grafana.env').stat().st_mode & 0o777, 0o600)
+
+    # --- #12: nieudany pomiar rozmiaru nie może wyłączyć ochrony przed dyskiem -----
+
+    def test_failed_size_measurement_stops_the_update_before_any_service_stops(self):
+        calls = self.simulate(du_failure=True)
+        self.assertFalse(any(call[0] in ('stop', 'rename', 'start') for call in calls))
+        self.assertIsInstance(self.last_error, RuntimeError)
+        self.assertIn('zmierzyć rozmiaru', str(self.last_error))
+
+    def test_size_measurement_refuses_to_guess_a_size(self):
+        def failing_docker(*args, **kwargs):
+            raise subprocess.CalledProcessError(1, args)
+
+        with patch.object(u, 'docker', side_effect=failing_docker):
+            with self.assertRaises(RuntimeError):
+                u.data_size('blocky-db')
+
+    def test_incomplete_scan_is_not_read_as_a_size(self):
+        # `du` kończy się kodem 1, gdy nie przejrzał całego katalogu: liczba w stdout
+        # jest wtedy zaniżona, a zaufanie do niej wyłączyłoby ochronę przed pełnym dyskiem.
+        def failing_docker(*args, **kwargs):
+            raise subprocess.CalledProcessError(1, args, output='4096\t/var/lib/mysql\n')
+
+        with patch.object(u, 'docker', side_effect=failing_docker):
+            with self.assertRaises(RuntimeError) as caught:
+                u.data_size('blocky-db')
+        self.assertIn('zmierzyć rozmiaru', str(caught.exception))
+
+    # --- #13: przerwany zapis config.yml nie może zostawić pliku pustego ------------
+
+    def test_broken_config_is_restored_from_the_newest_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / 'blocky'
+            base.mkdir()
+            config = base / 'config.yml'
+            config.write_text('')
+            (base / 'config.yml.backup-20260101T000000000000Z').write_text(
+                'ports: {dns: 53, http: 4000}\n')
+            (base / 'config.yml.backup-20260102T000000000000Z').write_text(
+                'ports: {dns: 53, http: 4000}\nblocking: {loading: {strategy: fast}}\n')
+            with patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+                restored = u.recover_broken_config(config_path=config)
+            self.assertEqual(restored, base / 'config.yml.backup-20260102T000000000000Z')
+            self.assertIn('blocking', config.read_text())
+            self.assertIn('przywrócono', stderr.getvalue())
+
+    def test_broken_config_without_a_backup_stops_the_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / 'blocky'
+            base.mkdir()
+            config = base / 'config.yml'
+            config.write_text('ports: {dns: 53, http: 4000\n')
+            with patch.object(u.sys, 'stderr', io.StringIO()):
+                with self.assertRaises(ValueError) as caught:
+                    u.recover_broken_config(config_path=config)
+            self.assertIn('brak kopii', str(caught.exception))
+
+    def test_check_mode_reports_a_broken_config_without_restoring_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / 'blocky'
+            base.mkdir()
+            config = base / 'config.yml'
+            config.write_text('')
+            (base / 'config.yml.backup-20260101T000000000000Z').write_text(
+                'ports: {dns: 53, http: 4000}\nblocking: {loading: {strategy: fast}}\n')
+            with patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+                restored = u.recover_broken_config(read_only=True, config_path=config)
+            # Tryb tylko do odczytu niczego nie przywraca — tylko zgłasza.
+            self.assertIsNone(restored)
+            self.assertEqual(config.read_text(), '')
+            self.assertIn('pusty', stderr.getvalue())
+
+    # --- R5-12: rekurencyjny alias YAML nie może zatrzymać aktualizacji -------------
+
+    def test_masking_failure_does_not_break_the_monitoring_comparison(self):
+        # Błąd parsera albo maskowania nie może przerwać aktualizacji (ani `--check`):
+        # operator dostaje czytelny komunikat, a porównanie plików leci dalej.
+        self.assertIsNotNone(u.prometheus_target)
+        template = ("scrape_configs:\n  - job_name: blocky\n    static_configs:\n"
+                    "      - targets: ['127.0.0.1:4000']\n")
+        with tempfile.TemporaryDirectory() as directory:
+            repo_root = Path(directory) / 'repo'
+            live = Path(directory) / 'live'
+            for root in (repo_root / 'monitoring', live):
+                root.mkdir(parents=True)
+                (root / 'prometheus.yml').write_text(template)
+            # Bez maskowania pliki różnią się dosłownie, więc dryf jest zgłoszony.
+            (live / 'prometheus.yml').write_text(template.replace('127.0.0.1:4000', '192.168.1.5:4000'))
+
+            def failing_mask(text):
+                raise RecursionError('maximum recursion depth exceeded')
+
+            with patch.object(u.prometheus_target, 'mask_blocky_target',
+                              side_effect=failing_mask), \
+                    patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+                drift = u.monitoring_drift(repo_root, live)
+            self.assertEqual(drift, ['prometheus.yml'])
+            self.assertIn('rekurencyjny alias YAML', stderr.getvalue())
+
+    def test_recursive_yaml_alias_does_not_break_the_monitoring_comparison(self):
+        # Rekurencyjny alias YAML (`x: &x [*x]`) wywołuje w parserze nieskończoną
+        # rekurencję — porównanie plików monitoringu nie może się na tym wyłożyć.
+        self.assertIsNotNone(u.prometheus_target)
+        template = ("scrape_configs:\n  - job_name: blocky\n    static_configs:\n"
+                    "      - targets: ['127.0.0.1:4000']\n")
+        with tempfile.TemporaryDirectory() as directory:
+            repo_root = Path(directory) / 'repo'
+            live = Path(directory) / 'live'
+            for root in (repo_root / 'monitoring', live):
+                root.mkdir(parents=True)
+                (root / 'prometheus.yml').write_text(template)
+            (live / 'prometheus.yml').write_text('x: &x [*x]\n')
+            with patch.object(u.sys, 'stderr', io.StringIO()):
+                drift = u.monitoring_drift(repo_root, live)
+            self.assertEqual(drift, ['prometheus.yml'])
+
+    def test_masking_failure_does_not_break_the_prometheus_warning(self):
+        self.assertIsNotNone(u.prometheus_target)
+        with tempfile.TemporaryDirectory() as directory:
+            live = Path(directory) / 'prometheus.yml'
+            live.write_text("scrape_configs:\n  - job_name: blocky\n    static_configs:\n"
+                            "      - targets: ['127.0.0.1:4000']\n")
+            config = Path(directory) / 'config.yml'
+            config.write_text('ports:\n  dns: 53\n  http: 192.168.1.5:4000\n')
+            with patch.object(u.prometheus_target, 'blocky_targets',
+                              side_effect=RecursionError('maximum recursion depth exceeded')), \
+                    patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+                u.warn_prometheus_target(target=Path(directory), config_path=config)
+            self.assertIn('Nie porównano', stderr.getvalue())
 
 
 if __name__ == '__main__':

@@ -76,6 +76,20 @@ def docker(*args, **kwargs):
     return subprocess.run(['docker', *args], check=True, **kwargs)
 
 
+class DockerError(RuntimeError):
+    """Błąd demona Dockera: stan obiektu jest nieznany.
+
+    Nie wolno traktować go jak „kontenera nie ma”: `docker start` na kontenerze, którego
+    stanu nie znamy, zostawiłby usługę w nieznanej konfiguracji. Dlatego te dwie sytuacje
+    mają osobne wyjątki, a bramki na ich podstawie zamykają się zamiast przepuszczać.
+    """
+
+
+# Demon odpowiada „No such container” tylko dla obiektu, którego nie ma. Każdy inny błąd
+# (demon nie działa, brak uprawnień, timeout) oznacza nieznany stan, a nie brak obiektu.
+NOT_FOUND = re.compile(r'no such (container|image|object|network|volume)', re.IGNORECASE)
+
+
 class UpdateInterrupted(BaseException):
     """Aktualizacja przerwana sygnałem (SIGTERM/SIGHUP).
 
@@ -114,6 +128,9 @@ def container_name(container_id):
 
     `docker rename` zmienia nazwę, ale zostawia identyfikator: po ID widać, czy kontener
     zdążył się już przemianować, nawet gdy przerwanie wpadło dokładnie w tym oknie.
+
+    None oznacza wyłącznie „kontenera nie ma”. Błąd demona (DockerError) nie jest brakiem
+    kontenera i przerywa pracę: nazwy kontenera o nieznanym stanie nie wolno zgadywać.
     """
     try:
         name = inspect('container', container_id).get('Name') or ''
@@ -123,10 +140,25 @@ def container_name(container_id):
 
 
 def inspect(kind, name):
+    """Stan obiektu z demona.
+
+    ValueError oznacza, że obiektu nie ma; DockerError — że demon nie potwierdził jego
+    stanu. Te dwie sytuacje wymagają odmiennego postępowania (brak kontenera kończy
+    pracę, nieznany stan przerywa ją), więc nie mieszamy ich w jednym wyjątku.
+    """
     try:
-        return json.loads(docker(kind, 'inspect', name, capture_output=True, text=True).stdout)[0]
-    except subprocess.CalledProcessError:
-        raise ValueError(f'Nie znaleziono {kind}: {name}') from None
+        result = docker(kind, 'inspect', name, capture_output=True, text=True)
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or error.stdout or '').strip()
+        if NOT_FOUND.search(detail):
+            raise ValueError(f'Nie znaleziono {kind}: {name}') from None
+        raise DockerError(f'Demon Dockera nie potwierdził stanu {kind} {name} '
+                          f'({type(error).__name__}); stan jest nieznany') from None
+    try:
+        return json.loads(result.stdout)[0]
+    except (ValueError, IndexError, TypeError) as error:
+        raise DockerError(f'Odpowiedź demona na {kind} {name} nie jest czytelnym JSON-em; '
+                          'stan jest nieznany') from error
 
 
 # Wydania bezpieczeństwa Grafany mają sufiks `+security-NN` w tagu GitHuba i `-security-NN`
@@ -287,12 +319,25 @@ def verify_dump(path):
 
 
 def data_size(name):
-    """Size of a service's data directory in KiB, or None when it cannot be measured."""
+    """Rozmiar katalogu danych usługi w KiB; wyjątek, gdy nie da się go odczytać.
+
+    `du -sk` kończy się kodem 1, gdy nie przejrzał całego katalogu (np. plik zniknął
+    w trakcie skanu): liczba w stdout jest wtedy zaniżona, a zaufanie do niej wyłączyłoby
+    ochronę przed pełnym dyskiem. Dlatego przy kodzie wyjścia różnym od zera nie czytamy
+    stdout w ogóle — pomiar musi się udać w całości albo aktualizacja nie wchodzi w ogóle.
+    """
     try:
-        output = docker('exec', name, 'du', '-sk', SERVICES[name][1], capture_output=True, text=True).stdout
-        return int(output.split()[0])
-    except (subprocess.CalledProcessError, ValueError, IndexError):
-        return None
+        result = docker('exec', name, 'du', '-sk', SERVICES[name][1],
+                        capture_output=True, text=True)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f'{name}: nie udało się zmierzyć rozmiaru {SERVICES[name][1]} '
+                           f'(du zakończył się kodem {error.returncode}); aktualizacja '
+                           'przerwana przed zatrzymaniem usług') from None
+    try:
+        return int(result.stdout.split()[0])
+    except (IndexError, ValueError) as error:
+        raise RuntimeError(f'{name}: nie udało się odczytać rozmiaru {SERVICES[name][1]} '
+                           'z wyniku du; aktualizacja przerwana przed zatrzymaniem usług') from error
 
 
 def require_free_bytes(min_bytes, paths):
@@ -543,18 +588,35 @@ def ready(name, timeout=600):
     raise RuntimeError(f'{name}: przekroczono czas startu; sprawdź docker logs {name}')
 
 
-def await_stopped(name, timeout=90, interval=1):
+def await_stopped(name, timeout=90, interval=1, attempts=5):
     """Czeka, aż demon naprawdę zatrzyma kontener.
 
     Przerwane `docker stop` zabija klienta, nie demona: kontener może jeszcze się
     zatrzymywać, a `docker start` w trakcie zatrzymywania zostawiłby usługę zatrzymaną.
+
+    Błąd demona to nie „kontener zniknął”: stan jest wtedy nieznany, więc nie wolno
+    zakładać, że kontener stoi, i nie wolno go startować. Czekamy na odpowiedź demona
+    (budżet ponawiania) i po jego wyczerpaniu przerywamy pracę zamiast podnosić kontener
+    o nieznanym stanie.
     """
     deadline = time.monotonic() + timeout
+    failures = 0
     while True:
         try:
             state = inspect('container', name).get('State') or {}
         except ValueError:
+            # Kontenera nie ma w demonie: nie ma czego czekać, ale i nie ma czego startować.
             return True
+        except DockerError:
+            failures += 1
+            if failures >= attempts:
+                raise RuntimeError(f'{name}: demon Dockera nie potwierdził stanu kontenera '
+                                   f'po {failures} próbach; nie uruchamiam go ponownie')
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(interval)
+            continue
+        failures = 0
         if not state.get('Running'):
             return True
         if time.monotonic() >= deadline:
@@ -685,14 +747,29 @@ EXPECTED_OWNER_UID = 0
 # czytelny dla UID 100, pod którym działa Blocky w kontenerze.
 BASE_MODE = 0o700
 CONFIG_FILE_MODE = 0o644
+# Pliki env z hasłami bazy i Grafany: hasło bazy i hasło administratora Grafany żyją
+# właśnie w nich. Instalator (install.sh) i migracja (migrate.py) pilnują ich właściciela,
+# bo inny użytkownik hosta podmieniłby plik albo odczytał sekret — aktualizator nie może
+# być mniej restrykcyjny. Tryb zostawiamy prywatny: hasła nie muszą być czytelne dla
+# innych użytkowników hosta.
+SECRET_ENV_FILES = ('mariadb.env', 'grafana.env')
+SECRET_FILE_MODE = 0o600
+
+
+def secret_env_paths(base=None):
+    """Pliki env z hasłami bazy i Grafany obok katalogu konfiguracji."""
+    base = Path(base) if base is not None else CONFIG_PATH.parent
+    return tuple(base / 'monitoring' / name for name in SECRET_ENV_FILES)
 
 
 def normalize_config_modes(config_path=CONFIG_PATH, directory=None):
-    """Ujednolicie tryby pliku konfiguracji i jego katalogu.
+    """Ujednolicie tryby pliku konfiguracji, plików env i ich katalogu.
 
     Normalizacja jest niezależna od tego, czy treść konfiguracji się zmieniła: UID 100
     w kontenerze musi odczytać config.yml, a katalog nadrzędny ma nie wystawiać hasła z DSN.
-    Katalog zamykamy w pierwszej kolejności — dopiero potem plik dostaje 0644.
+    Katalog zamykamy w pierwszej kolejności — dopiero potem plik dostaje 0644. Pliki env
+    z hasłami bazy i Grafany zostawiamy prywatne dla roota: nikt poza rootem nie musi
+    ich czytać, a katalog 0700 chroni je tylko dopóki sam katalog ma właściwy tryb.
     """
     path = Path(config_path)
     directory = path.parent if directory is None else Path(directory)
@@ -700,6 +777,9 @@ def normalize_config_modes(config_path=CONFIG_PATH, directory=None):
         directory.chmod(BASE_MODE)
         if path.exists():
             path.chmod(CONFIG_FILE_MODE)
+        for env_path in secret_env_paths(directory):
+            if env_path.exists():
+                env_path.chmod(SECRET_FILE_MODE)
     except OSError as error:
         raise ValueError(f'Nie ustawiono trybów {path} ({type(error).__name__}): plik musi '
                          'być czytelny dla UID 100 w kontenerze, a katalog zamknięty dla '
@@ -707,7 +787,7 @@ def normalize_config_modes(config_path=CONFIG_PATH, directory=None):
 
 
 def base_permission_problems(base=None, config_path=None, expected_uid=None):
-    """Problemy z właścicielem katalogu konfiguracji i pliku (pusta lista = wszystko w porządku)."""
+    """Problemy z właścicielem katalogu konfiguracji, pliku i plików env (pusta lista = ok)."""
     base = Path(base) if base is not None else CONFIG_PATH.parent
     config_path = Path(config_path) if config_path is not None else CONFIG_PATH
     expected_uid = EXPECTED_OWNER_UID if expected_uid is None else expected_uid
@@ -718,6 +798,12 @@ def base_permission_problems(base=None, config_path=None, expected_uid=None):
         problems.append(f'{base} musi należeć do roota')
     if config_path.exists() and config_path.stat().st_uid != expected_uid:
         problems.append(f'{config_path} musi należeć do roota')
+    # Pliki env z hasłami bazy i Grafany: inny użytkownik hosta podmieniłby je albo
+    # odczytał sekret. Instalator i migracja pilnują tego samego — aktualizacja nie może
+    # być mniej restrykcyjna.
+    for env_path in secret_env_paths(base):
+        if env_path.exists() and env_path.stat().st_uid != expected_uid:
+            problems.append(f'{env_path} musi należeć do roota')
     return problems
 
 
@@ -787,6 +873,29 @@ def verify_dns(baseline):
     print(f'Ostrzeżenie: Blocky nie rozwiązuje nazw ({detail}), ale nie działało to także przed '
           'aktualizacją — nie wycofuję kontenera. Sprawdź upstreamy i łączność.',
           file=sys.stderr, flush=True)
+
+
+def recover_broken_config(read_only=False, config_path=CONFIG_PATH):
+    """Przywrócenie config.yml po nieudanym zapisie; w trybie odczytu tylko raport.
+
+    Zapis config.yml idzie w miejscu (kontener montuje plik po inode), więc śmierć
+    procesu w trakcie zapisu zostawia plik pusty albo ucięty, a Blocky wtedy nie wstaje.
+    Najnowsza kopia `config.yml.backup-*` to ostatnia znana dobra treść — przywracamy ją,
+    zanim aktualizacja dotknie czegokolwiek. Tryb tylko do odczytu niczego nie zmienia:
+    raportuje problem i wskazuje kopię.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import configure
+    except ImportError:
+        # Bez PyYAML nie umiemy odczytać konfiguracji, więc nie odtworzymy jej po
+        # przerwanym zapisie. Aktualizacja samych obrazów (np. bazy) nie potrzebuje
+        # PyYAML, więc ostrzegamy i idziemy dalej — utwardzenie konfiguracji i tak
+        # zgłosi brak modułu, jeśli będzie potrzebne.
+        print('Ostrzeżenie: brak modułu PyYAML — nie mogę sprawdzić, czy config.yml '
+              'nie został ucięty przerwanym zapisem.', file=sys.stderr, flush=True)
+        return None
+    return configure.recover_config(config_path, read_only=read_only)
 
 
 def restore_config(backup, config_path=CONFIG_PATH):
@@ -859,6 +968,15 @@ def _monitoring_bytes(name, path):
         return prometheus_target.mask_blocky_target(data.decode('utf-8')).encode('utf-8')
     except (UnicodeDecodeError, ValueError):
         return data
+    except RecursionError:
+        # Rekurencyjny alias YAML (`x: &x [*x]`) wywołuje w parserze nieskończoną
+        # rekurencję. Maskowanie jest ozdobą, więc plik porównujemy wtedy bez niego —
+        # ale z komunikatem, bo plik z takim aliasem i tak nie jest poprawnym YAML-em
+        # dla Prometheusa. Bez tego wyjątek przerywałby aktualizację (i `--check`).
+        print(f'Ostrzeżenie: nie zmaskowano celu zadania blocky w {path} '
+              '(rekurencyjny alias YAML); plik porównujemy bez maskowania.',
+              file=sys.stderr, flush=True)
+        return data
 
 
 def monitoring_drift(repo_root=None, target=MONITORING_PATH):
@@ -912,7 +1030,7 @@ def warn_prometheus_target(target=MONITORING_PATH, config_path=CONFIG_PATH):
     try:
         deployed = blocky_targets(deployed_path.read_text())
         endpoint = prometheus_target.endpoint_from_config(config_path)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         print(f'Nie porównano celu Prometheusa z ports.http ({type(error).__name__}).',
               file=sys.stderr, flush=True)
         return
@@ -930,7 +1048,9 @@ def warn_monitoring_drift():
     """Ostrzeżenie dla operatora: aktualizator obrazów nie wdraża plików monitoringu."""
     try:
         drift = monitoring_drift()
-    except OSError as error:
+    except (OSError, RecursionError) as error:
+        # Rekurencyjny alias YAML w pliku monitoringu wywołuje w parserze nieskończoną
+        # rekurencję. To problem pliku, nie aktualizacji: zgłaszamy go i idziemy dalej.
         print(f'Nie porównano plików monitoringu z repo ({type(error).__name__}).',
               file=sys.stderr, flush=True)
         return
@@ -998,6 +1118,12 @@ def run_update(args):
     TOUCHED_SERVICES = False
     # Retencja poniżej 1 usunęłaby najnowszą kopię: odmawiamy, zanim cokolwiek zmienimy.
     validate_retention(args)
+    # Zapis config.yml idzie w miejscu (kontener montuje plik po inode): śmierć procesu
+    # w trakcie zapisu zostawia plik pusty albo ucięty, a Blocky wtedy nie wstaje.
+    # Najnowsza kopia `config.yml.backup-*` to ostatnia znana dobra treść — przywracamy
+    # ją, zanim dowiemy się czegokolwiek o kontenerach. W trybie tylko do odczytu
+    # niczego nie przywracamy, tylko zgłaszamy problem.
+    recover_broken_config(read_only=bool(getattr(args, 'check', False)))
     warn_monitoring_drift()
     warn_prometheus_target()
     allow_major = getattr(args, 'allow_major', False)
@@ -1135,9 +1261,10 @@ def run_update(args):
             stop_requested = False
             # These copies are made while the writers are stopped; safe for migration rollback.
             if name in ('blocky-db', 'blocky-grafana'):
-                size = data_sizes.get(name)
-                if size is not None:
-                    require_free_bytes(size * 1024 + DEFAULT_MIN_FREE_GB * 1024 ** 3, ('/opt',))
+                # Rozmiar zmierzyliśmy przed zatrzymaniem kontenera, więc jest znany:
+                # rezerwujemy miejsce na kopię danych obok progu statycznego.
+                size = data_sizes[name]
+                require_free_bytes(size * 1024 + DEFAULT_MIN_FREE_GB * 1024 ** 3, ('/opt',))
                 # Znacznik kompletności: przerwane `docker cp` zostawia niepusty, ale niepełny
                 # katalog, który restore.sh musi odrzucić, zamiast uznać go za kopię.
                 marker = backup / (name + '-data.scope')

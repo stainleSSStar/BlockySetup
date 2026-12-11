@@ -237,27 +237,24 @@ def detect():
     config_path = BASE / 'config.yml'
     if config_path.exists():
         configure = load('configure')
-        try:
-            config = configure.yaml.load(config_path.read_text(), Loader=configure.UniqueLoader)
-        except Exception:  # noqa: BLE001 - a broken config is reported, never rewritten
-            state['config_error'] = 'config.yml: nie udało się odczytać konfiguracji (YAML)'
-            config = None
-        if isinstance(config, dict):
+        text = config_path.read_text()
+        # Kryterium zepsutej konfiguracji jest jedno (configure.config_problem): plik pusty,
+        # błąd parsera albo brak wymaganych sekcji. Pusty plik to nie jest „brak konfiguracji”,
+        # tylko ślad przerwanego zapisu — a Blocky wtedy nie wstaje.
+        problem = configure.config_problem(text)
+        if problem is not None:
+            state['config_error'] = f'config.yml: {problem}'
+        else:
+            config = configure.load_config(text)
             ports = config.get('ports')
             blocking = config.get('blocking')
             loading = blocking.get('loading') if isinstance(blocking, dict) else None
-            if not isinstance(ports, dict) or not isinstance(loading, dict):
-                # A structurally broken file must never be "hardened" silently.
-                state['config_error'] = 'config.yml: ports i blocking.loading muszą być mapami YAML'
-            else:
-                state['config'] = {
-                    'ports': ports,
-                    'loading_strategy': loading.get('strategy'),
-                    'pprof': config.get('pprof'),
-                    'query_log': 'queryLog' in config,
-                }
-        elif config is not None:
-            state['config_error'] = 'config.yml: konfiguracja nie jest mapą YAML'
+            state['config'] = {
+                'ports': ports,
+                'loading_strategy': loading.get('strategy'),
+                'pprof': config.get('pprof'),
+                'query_log': 'queryLog' in config,
+            }
     return state
 
 
@@ -319,6 +316,28 @@ def pprof_disabled(value):
     return isinstance(value, dict) and value.get('enable') is False
 
 
+def running_db_archives(state):
+    """Zachowane kontenery `blocky-db-before-*`, które działają na wolumenie bazy.
+
+    Druga MariaDB na tym samym wolumenie uszkadza bazę: oba kontenery zapisują InnoDB do
+    jednego katalogu danych. Stan „kanoniczny zatrzymany + archiwum działa” wytwarza sam
+    instalator: krok `start-blocky-db` podnosi zatrzymany kontener, także gdy archiwum już
+    pracuje na tym wolumenie. Dlatego blokada dotyczy obu ścieżek — odzysku archiwum
+    (`recover-blocky-db`) i startu kontenera kanonicznego (`start-blocky-db`).
+    """
+    names = []
+    for name in state['retired']:
+        if not name.startswith('blocky-db-before-'):
+            continue
+        container = state['retired_containers'].get(name)
+        if container is None or not container.get('State', {}).get('Running'):
+            continue
+        if any(mount.get('Name') == 'blocky_db_data'
+               for mount in container.get('Mounts') or []):
+            names.append(name)
+    return names
+
+
 def blocking_issues(state, recover_data=False):
     """Return the reasons why the deployment must not be touched automatically."""
     issues = []
@@ -361,6 +380,14 @@ def blocking_issues(state, recover_data=False):
             elif not _password_matches(container):
                 issues.append(f'blocky-db: {newest} ma inne hasło niż mariadb.env; '
                               'nie odtwarzam bazy automatycznie')
+    archives = running_db_archives(state)
+    if archives:
+        # Druga MariaDB na tym samym wolumenie: oba kontenery zapisują InnoDB do jednego
+        # katalogu danych, więc baza się psuje. Dopóki archiwum działa, nie wolno podnosić
+        # kontenera kanonicznego ani odtwarzać innego archiwum na tym wolumenie.
+        issues.append(f'blocky-db: zachowany kontener {archives[0]} działa na wolumenie '
+                      'blocky_db_data; druga MariaDB na tym samym wolumenie uszkodziłaby '
+                      'bazę — zatrzymaj go ręcznie, zanim migracja ruszy')
     if state['files'][str(MONITORING / 'mariadb.env')] not in PRIVATE_MODES:
         issues.append('mariadb.env: brak pliku lub zbyt szerokie uprawnienia')
     grafana_env = state['files'][str(MONITORING / 'grafana.env')]
@@ -413,11 +440,17 @@ def plan(state, bind_api_local=False, recover_data=False):
                           + ', '.join(str(path) for path in foreign),
                           _handover_to_root(foreign)))
     live = {name for name in SERVICES if state['containers'][name] is not None}
+    # Dopóki archiwum bazy działa na wolumenie blocky_db_data, nie planujemy ani startu
+    # kontenera kanonicznego, ani odzysku innego archiwum: to podniosłoby drugą MariaDB
+    # na tym samym wolumenie.
+    db_locked = bool(running_db_archives(state))
     for name in SERVICES:
         container = state['containers'][name]
         # Kontener, który istnieje, ale nie działa (np. odzysk przerwany między zmianą nazwy
         # a startem, z --restart=no), bez tego kroku zostałby wyłączony także po restarcie hosta.
         if container is not None and not container.get('State', {}).get('Running', True):
+            if name == 'blocky-db' and db_locked:
+                continue
             steps.append((f'start-{name}',
                           f'uruchom zatrzymany kontener {name} i przywróć autostart (unless-stopped)',
                           _start(name, restart_policy(container))))
@@ -426,6 +459,8 @@ def plan(state, bind_api_local=False, recover_data=False):
             continue
         retired = [item for item in state['retired'] if item.startswith(f'{name}-before-')]
         if retired and (recover_data or name not in DATA_SERVICES):
+            if name == 'blocky-db' and db_locked:
+                continue
             # Najnowszy zachowany kontener jest ostatnim, który pracował na wolumenie.
             newest = retired[-1]
             steps.append((f'recover-{name}',
@@ -794,6 +829,12 @@ def main():
         load('update').check_clock(read_only=not args.apply, ensure_deps=args.apply)
         if not (BASE / 'config.yml').exists():
             raise ValueError('Brak /opt/blocky/config.yml — to nie jest instalacja BlockySetup')
+        # Zapis config.yml idzie w miejscu (kontener montuje plik po inode): śmierć procesu
+        # w trakcie zapisu zostawia plik pusty albo ucięty, a Blocky wtedy nie wstaje.
+        # Najnowsza kopia `config.yml.backup-*` to ostatnia znana dobra treść: w trybie
+        # zapisu przywracamy ją przed odczytem stanu, a w podglądzie tylko zgłaszamy
+        # problem (podgląd nie zmienia hosta).
+        load('configure').recover_config(BASE / 'config.yml', read_only=not args.apply)
         state = detect()
         issues = blocking_issues(state, args.recover_data)
         steps = plan(state, args.bind_api_local, args.recover_data)

@@ -50,6 +50,14 @@ CONFIG_HEADER = (
     "# Plik wygenerowany przez scripts/configure.py — komentarze z szablonu repozytorium (config.yml)\n"
     "# nie są zachowywane. Zawiera hasło bazy w queryLog: nie dodawaj go do publicznego repo.\n"
 )
+# Nazwa kopii konfiguracji: `config.yml.backup-<znacznik czasu>`. Kopia powstaje przed każdą
+# zmianą treści, więc najnowsza z nich to ostatnia znana dobra treść pliku — z niej odtwarzamy
+# config.yml, gdy zapis przerwał się w połowie.
+BACKUP_SUFFIX = ".backup-"
+# Znacznik czasu kopii: data i czas mają stałą szerokość, a ułamek sekundy bywa różny.
+# Klucz sortowania jest taki sam jak w retention.py (ułamek dopełniony do stałej szerokości),
+# bo kopie o różnej szerokości znacznika muszą się sortować chronologicznie.
+BACKUP_STAMP = re.compile(r"^(\d{8})T(\d{6})(\d{0,12})Z$")
 
 
 class UniqueLoader(yaml.SafeLoader):
@@ -221,7 +229,7 @@ def write_in_place(path, content):
 def write_with_backup(path, original, config):
     """Zapisuje konfigurację w miejscu (kontener montuje ten plik po inode) z kopią 0600."""
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    backup = path.with_name(f"{path.name}.backup-{stamp}")
+    backup = path.with_name(f"{path.name}{BACKUP_SUFFIX}{stamp}")
     # Kopia zawiera DSN z hasłem bazy: tworzymy ją od razu jako 0600, bez okna na 0644.
     descriptor = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w") as stream:
@@ -247,6 +255,85 @@ def write_with_backup(path, original, config):
                           f"treści; kopia: {backup}") from error
         backup.unlink(missing_ok=True)
         raise
+    return backup
+
+
+def backup_key(path):
+    """Klucz chronologiczny kopii `config.yml.backup-*` (jak retention.stamp_key)."""
+    match = BACKUP_STAMP.match(path.name.split(BACKUP_SUFFIX, 1)[-1])
+    if not match:
+        return (-1, -1, -1)
+    date, time, fraction = match.groups()
+    return (int(date), int(time), int(fraction.ljust(12, "0")))
+
+
+def newest_backup(path):
+    """Najnowsza kopia `config.yml.backup-*` obok pliku konfiguracji (None, gdy nie ma żadnej)."""
+    path = Path(path)
+    backups = [item for item in path.parent.glob(f"{path.name}{BACKUP_SUFFIX}*") if item.is_file()]
+    if not backups:
+        return None
+    return max(backups, key=backup_key)
+
+
+def config_problem(text):
+    """Opis problemu z treścią konfiguracji (None, gdy treść jest poprawna).
+
+    Pusta treść, błąd parsera YAML i brak wymaganych sekcji to trzy różne powody, dla których
+    Blocky nie wstaje — rozróżniamy je w komunikacie dla operatora. Kryterium struktury jest
+    takie samo, jak w migrate.py: `ports` i `blocking.loading` muszą być mapami YAML.
+    """
+    if not text.strip():
+        return "plik jest pusty"
+    try:
+        document = yaml.load(text, Loader=UniqueLoader)
+    except (yaml.YAMLError, ValueError, RecursionError) as error:
+        # Rekurencyjny alias YAML (`x: &x [*x]`) wywołuje w parserze nieskończoną rekurencję.
+        return f"nie udało się odczytać konfiguracji ({type(error).__name__})"
+    if not isinstance(document, dict):
+        return "konfiguracja nie jest mapą YAML"
+    ports = document.get("ports")
+    blocking = document.get("blocking")
+    loading = blocking.get("loading") if isinstance(blocking, dict) else None
+    if not isinstance(ports, dict) or not isinstance(loading, dict):
+        return "ports i blocking.loading muszą być mapami YAML"
+    return None
+
+
+def recover_config(path, read_only=False):
+    """Naprawia config.yml po nieudanym zapisie: pusty albo nie do odczytania plik.
+
+    Zapis idzie w miejscu, bo kontener montuje plik po inode: śmierć procesu (SIGKILL, utrata
+    zasilania) w trakcie zapisu zostawia plik pusty albo ucięty, a Blocky wtedy nie wstaje.
+    Kopie `config.yml.backup-*` powstają przed każdą zmianą treści, więc najnowsza z nich to
+    ostatnia znana dobra treść.
+
+    W trybie tylko do odczytu niczego nie przywracamy — raportujemy tylko problem. Zwraca
+    ścieżkę przywróconej kopii albo None (plik poprawny, brak kopii albo tryb odczytu).
+    """
+    path = Path(path)
+    if not path.exists():
+        return None
+    problem = config_problem(path.read_text())
+    if problem is None:
+        return None
+    backup = newest_backup(path)
+    if read_only:
+        _warn(f"{path}: {problem}"
+              + (f"; kopia {backup} pozwoliłaby go przywrócić" if backup is not None
+                 else "; brak kopii do przywrócenia"))
+        return None
+    if backup is None:
+        raise ValueError(f"{path}: {problem}; brak kopii {path.name}{BACKUP_SUFFIX}* "
+                         "do przywrócenia — przywróć konfigurację ręcznie")
+    content = backup.read_text()
+    broken = config_problem(content)
+    if broken is not None:
+        raise ValueError(f"{path}: {problem}; najnowsza kopia {backup} też jest uszkodzona "
+                         f"({broken}) — przywróć konfigurację ręcznie")
+    # Zapis w miejscu: kontener montuje config.yml po inode, podmiana zerwałaby montowanie.
+    write_in_place(path, content)
+    _warn(f"{path}: {problem} — przywrócono najnowszą kopię: {backup}")
     return backup
 
 
