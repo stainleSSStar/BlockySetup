@@ -106,20 +106,48 @@ wait_container_stopped() {
     return 1
 }
 
+# Stan kontenera blocky: `running`, `stopped`, `absent` albo `unknown` (stanu nie da się
+# ustalić — nie wolno traktować go jako „kontener zatrzymany"). `docker inspect` zawodzi
+# także przy istniejącym kontenerze, więc brak kontenera odróżniamy od awarii demona
+# drugim, niezależnym pytaniem o listę kontenerów.
+blocky_container_status() {
+    local state names list_ok
+    state=$(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null) || state=''
+    if [[ $state == true ]]; then
+        printf 'running\n'
+        return 0
+    fi
+    if [[ $state == false ]]; then
+        printf 'stopped\n'
+        return 0
+    fi
+    names=''
+    list_ok=true
+    names=$(docker container ls -a --filter 'name=^/blocky$' --format '{{.Names}}' 2>/dev/null) ||
+        list_ok=false
+    if $list_ok && [[ -z $names ]]; then
+        printf 'absent\n'
+        return 0
+    fi
+    printf 'unknown\n'
+}
+
 # MariaDB w kontenerze bazy. Hasło bierzemy z kontenera (z nim baza startowała), a gdy ono
 # nie zadziała — z pliku env, który opisuje żywą bazę: po odtworzeniu wszystkich baz tabele
 # uprawnień wracają do stanu z kopii i hasło z kontenera przestaje pasować. Hasło z pliku
 # podajemy na standardowym wejściu, żeby nie trafiło do listy procesów na hoście.
+# Kontener czyta je poleceniem `IFS= read -r MYSQL_PWD`: pusty IFS nie ucina skrajnych
+# białych znaków, więc hasło z pliku env trafia do bazy dosłownie.
 # $1: program (mariadb / mariadb-dump), $2: argumenty, $3: plik ze standardowym wejściem.
 db_mariadb() {
     local program=$1 arguments=$2 input=${3:-}
     if [[ -n $db_connect_password ]]; then
         if [[ -n $input ]]; then
             { printf '%s\n' "$db_connect_password"; cat "$input"; } |
-                docker exec -i blocky-db sh -c "read -r MYSQL_PWD && export MYSQL_PWD && exec $program $arguments"
+                docker exec -i blocky-db sh -c "IFS= read -r MYSQL_PWD && export MYSQL_PWD && exec $program $arguments"
         else
             printf '%s\n' "$db_connect_password" |
-                docker exec -i blocky-db sh -c "read -r MYSQL_PWD && export MYSQL_PWD && exec $program $arguments"
+                docker exec -i blocky-db sh -c "IFS= read -r MYSQL_PWD && export MYSQL_PWD && exec $program $arguments"
         fi
     elif [[ -n $input ]]; then
         docker exec -i blocky-db sh -c "MYSQL_PWD=\"\$$db_password_var\" exec $program $arguments" < "$input"
@@ -130,8 +158,17 @@ db_mariadb() {
 
 # Hasło z pliku env: $1 - plik, $2 - nazwa zmiennej (MARIADB_PASSWORD / MARIADB_ROOT_PASSWORD).
 # Wartość bierzemy dosłownie z pliku, bez rozbierania cudzysłowów.
+# Duplikat żądanego klucza to odmowa: plik opisuje dwie różne bazy, a cicho wybrana
+# wartość mogłaby być nie tą, której oczekuje operator. O innych kluczach (np.
+# MARIADB_USER) duplikat nie przeszkadza, więc sprawdzamy tylko żądany.
+# Kody wyjścia: 0 — hasło znalezione (albo pliku nie ma), 1 — klucz występuje więcej niż raz.
 env_password() {
     [[ -r $1 ]] || return 0
+    local count
+    count=$(sed -n "/^$2=/p" "$1" | wc -l | tr -d '[:space:]')
+    if [[ $count -gt 1 ]]; then
+        return 1
+    fi
     sed -n "s/^$2=//p" "$1" | head -n 1
 }
 
@@ -209,12 +246,18 @@ if not has_section:
     raise SystemExit(3)
 if not target:
     raise SystemExit(4)
-# DSN bazy: user:hasło@tcp(host:port)/baza. Hasło to wszystko między pierwszym
-# dwukropkiem po użytkowniku a ostatnim `@`: sterownik bazy bierze ostatni `@` jako
-# separator, więc hasło z własnym `@` (dopuszczalnym w mariadb.env) musi zostać w całości.
+# DSN bazy: user:hasło@tcp(host:port)/baza. Separatorem hasła jest ostatni `@` przed
+# ostatnim `/` — tak robi sterownik bazy (`go-sql-driver/mysql`, `ParseDSN`): nazwa bazy
+# stoi za ostatnim `/`, więc `@` w nazwie bazy nie jest separatorem. Hasło z własnym
+# `@` (dopuszczalnym w mariadb.env) zostaje w całości, bo separatorem jest ostatni `@`
+# przed ukośnikiem, a nie ostatni `@` w całym DSN-ie.
 # Adres URL rozpoznajemy po `://`, bo w formie postgres://user:hasło@host/dba dwukropek
 # jest także w schemacie.
-at = target.rfind('@')
+slash = target.rfind('/')
+if slash > 0:
+    at = target.rfind('@', 0, slash)
+else:
+    at = target.rfind('@')
 scheme_at = target.find('://')
 colon_at = target.find(':')
 if scheme_at >= 0 and scheme_at <= colon_at:
@@ -283,15 +326,24 @@ PY
 # `USE` przed nią. Zrzut bez żadnego `USE` importujemy do schematu blocky, więc
 # definicja z takiego zrzutu też należy do blocky.
 # Treść komentarzy SQL (`--` i `/* ... */`) nie definiuje tabeli: komentarz nie jest
-# instrukcją, więc definicja wewnątrz niego musi być pominięta.
+# instrukcją, więc definicja wewnątrz niego musi być pominięta. Cudzysłowy chronią
+# treść: `/*` wewnątrz wartości tekstowej nie otwiera komentarza.
 dump_log_entries_schema() {
     awk '
-        BEGIN { schema = ""; total_use = 0; hits = 0; in_comment = 0 }
+        BEGIN {
+            schema = ""; total_use = 0; hits = 0; in_comment = 0; in_quote = ""
+            # Cudzysłowy: `sq` pojedynczy, `dq` podwójny, `bq` backtick (cudzysłów
+            # identyfikatora). Program awk jest w nawiasie pojedynczym, więc dosłowego
+            # cudzysłowu nie można w nim zapisać — budujemy go z kodu ASCII.
+            sq = sprintf("%c", 39); dq = sprintf("%c", 34); bq = sprintf("%c", 96)
+        }
         {
             line = $0
             sub(/\r$/, "", line)
             # Usuwamy komentarze SQL: `--` do końca linii oraz `/* ... */`, który może
             # trwać wiele linii. Definicja tabeli w komentarzu niczego nie definiuje.
+            # Cudzysłowy chronią treść: `/*` wewnątrz wartości tekstowej nie otwiera
+            # komentarza, a `--` wewnątrz wartości tekstowej nie obcina wiersza.
             code = ""
             rest = line
             while (length(rest) > 0) {
@@ -302,25 +354,85 @@ dump_log_entries_schema() {
                     in_comment = 0
                     continue
                 }
-                block = index(rest, "/*")
-                dash = index(rest, "--")
-                if (block > 0 && (dash == 0 || block < dash)) {
-                    code = code substr(rest, 1, block - 1)
-                    rest = substr(rest, block + 2)
+                if (in_quote != "") {
+                    # Wewnątrz wartości tekstowej wszystko jest treścią: szukamy zamykającego
+                    # cudzysłowu. Znak `\` escapuje następny znak, a podwojony cudzysłów
+                    # (wewnątrz cudzysłowu pojedynczego) to ten sam znak, a nie koniec wartości.
+                    quote = in_quote
+                    closed = 0
+                    text = ""
+                    while (length(rest) > 0) {
+                        q = index(rest, quote)
+                        b = index(rest, "\\")
+                        if (q == 0 && b == 0) {
+                            text = text rest
+                            rest = ""
+                            break
+                        }
+                        if (b > 0 && (q == 0 || b < q)) {
+                            text = text substr(rest, 1, b)
+                            rest = substr(rest, b + 1)
+                            if (length(rest) > 0) {
+                                text = text substr(rest, 1, 1)
+                                rest = substr(rest, 2)
+                            }
+                            continue
+                        }
+                        text = text substr(rest, 1, q)
+                        rest = substr(rest, q + 1)
+                        if (substr(rest, 1, 1) == quote) {
+                            text = text quote
+                            rest = substr(rest, 2)
+                            continue
+                        }
+                        closed = 1
+                        break
+                    }
+                    code = code text
+                    if (closed) { in_quote = ""; continue }
+                    # Wiersz kończy się w środku wartości tekstowej: dalsze wiersze też.
+                    break
+                }
+                # Poza komentarzem i wartością tekstową szukamy pierwszego znaku, który
+                # zmienia sposób czytania wiersza: otwarcia wartości tekstowej, komentarza
+                # blokowego albo komentarza liniowego.
+                pos = 0
+                mark = ""
+                p = index(rest, "/*")
+                if (p > 0) { pos = p; mark = "block" }
+                p = index(rest, "--")
+                if (p > 0 && (pos == 0 || p < pos)) { pos = p; mark = "dash" }
+                p = index(rest, sq)
+                if (p > 0 && (pos == 0 || p < pos)) { pos = p; mark = "quote" }
+                p = index(rest, dq)
+                if (p > 0 && (pos == 0 || p < pos)) { pos = p; mark = "quote" }
+                p = index(rest, bq)
+                if (p > 0 && (pos == 0 || p < pos)) { pos = p; mark = "quote" }
+                if (mark == "") {
+                    code = code rest
+                    rest = ""
+                    break
+                }
+                code = code substr(rest, 1, pos - 1)
+                if (mark == "quote") {
+                    in_quote = substr(rest, pos, 1)
+                    rest = substr(rest, pos + 1)
+                    continue
+                }
+                if (mark == "block") {
+                    rest = substr(rest, pos + 2)
                     in_comment = 1
                     continue
                 }
-                if (dash > 0) {
-                    after = substr(rest, dash + 2)
-                    # MySQL i MariaDB uznają `--` za komentarz tylko z białym znakiem obok.
-                    if (after == "" || after ~ /^[ \t]/) {
-                        code = code substr(rest, 1, dash - 1)
-                        rest = ""
-                        break
-                    }
+                # MySQL i MariaDB uznają `--` za komentarz tylko z białym znakiem obok.
+                after = substr(rest, pos + 2, 1)
+                if (after == "" || after ~ /^[ \t]/) {
+                    rest = ""
+                    break
                 }
-                code = code rest
-                rest = ""
+                # `--` bez białego znaku obok to zwykły tekst, a nie komentarz.
+                code = code substr(rest, pos, 2)
+                rest = substr(rest, pos + 2)
             }
             lower = tolower(code)
             if (match(lower, /^[ \t]*use[ \t]+/)) {
@@ -484,7 +596,7 @@ PY
     fi
     docker inspect blocky >/dev/null 2>&1 || die 'Brak kontenera blocky.'
     blocky_image=$(docker inspect --format '{{.Config.Image}}' blocky)
-    blocky_was_running=$(docker inspect --format '{{.State.Running}}' blocky)
+    blocky_was_running=$(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null) || blocky_was_running=''
     # DSN w queryLog niesie hasło z mariadb.env: odtwarzamy parę razem, inaczej historia DNS
     # przestałaby działać.
     if [[ -f $backup/config/monitoring/mariadb.env ]]; then
@@ -517,8 +629,13 @@ PY
         else
             copy_dsn_state=$?
         fi
-        copy_env_password=$(env_password "$env_source" MARIADB_PASSWORD)
-        if [[ $copy_dsn_state == found && -n $copy_env_password && $copy_dsn_password != "$copy_env_password" ]]; then
+        copy_env_password=$(env_password "$env_source" MARIADB_PASSWORD) || {
+            die "Plik $env_source ma więcej niż jedną definicję MARIADB_PASSWORD; nie odtwarzam." \
+                'Duplikat klucza hasła oznacza dwie różne wartości — nie wiem, której użyć.'
+        }
+        # Puste hasło w env nie wyłącza kontroli: para, której nie da się porównać,
+        # nie jest parą spójną, a DSN z kopii i tak wskazywałby hasło.
+        if [[ $copy_dsn_state == found && $copy_dsn_password != "$copy_env_password" ]]; then
             die "Kopia ma niespójne hasła: DSN w $config_source i $env_source wskazują różne hasła." \
                 'Po odtworzeniu historia DNS (queryLog) przestałaby się zapisywać.' \
                 'Popraw kopię albo odtwórz konfigurację i bazę z tego samego źródła.'
@@ -573,8 +690,14 @@ db_dump_args=''
 # Liczba tabel log_entries w żywej bazie (pusta — jeszcze nie sprawdziliśmy).
 live_log_entries=''
 # Operator zaakceptował brak tabeli log_entries w zrzucie (--allow-missing-log-entries):
-# po imporcie nie wolno wtedy żądać jej obecności, bo zniknie z bazy i tak.
-db_log_entries_waived=false
+# po imporcie nie wolno wtedy żądać jej obecności, bo zniknie z bazy i tak. Flagę ustawiamy
+# od razu po sparsowaniu, żeby obie bramki (przed- i poimportowa) miały tę samą semantykę:
+# tabela, której operator nie wymaga, nie może zatrzymać odtwarzania po imporcie.
+db_log_entries_waived=$allow_missing_log_entries
+if $allow_missing_log_entries && $do_database; then
+    echo 'UWAGA: --allow-missing-log-entries: nie wymagam tabeli log_entries po odtworzeniu.' >&2
+    echo 'Historia DNS (queryLog) zniknie z bazy, bo tabela trafi do zrzutu albo nie.' >&2
+fi
 if $do_database; then
     # Ścieżka bazy korzysta z parsera YAML (bramka DSN) i z parsera zrzutu: brak Pythona
     # albo PyYAML oznaczałby ciche pominięcie kontroli DSN i przejście do importu.
@@ -609,8 +732,19 @@ if $do_database; then
             db_scope=blocky-only
         fi
     fi
+    # Nieznana wartość znacznika oznacza, że nie wiemy, co obejmuje kopia: odmawiamy,
+    # zanim cokolwiek się zmieni (także zanim powstanie zrzut bezpieczeństwa). Wartość
+    # pusta rozpoznajemy sami (patrz wyżej), więc każda inna niż znane nazwy jest błędem.
+    case $db_scope in
+        blocky-only|blocky-only-no-routines|all-databases) ;;
+        *)
+            die "Nieznana wartość znacznika zakresu w $backup/mariadb.sql.scope: $db_scope." \
+                'Nie wiem, co obejmuje ta kopia, więc nie odtwarzam.' \
+                'Popraw znacznik albo usuń go, jeśli zrzut jest pełny.'
+            ;;
+    esac
     if [[ $db_scope == blocky-only-no-routines ]]; then
-        echo 'Uwaga: kopia pochodzi ze zrzutu właściciela bazy — bez procedur, zdarzeń i wyzwalaczy.' >&2
+        echo 'Uwaga: kopia pochodzi ze zrzutu właściciela bazy — bez procedur i zdarzeń, ale z wyzwalaczami.' >&2
     fi
     has_root=true
     if ! docker exec blocky-db sh -c 'test -n "$MARIADB_ROOT_PASSWORD"' >/dev/null 2>&1; then has_root=false; fi
@@ -661,13 +795,33 @@ if $do_database; then
     # Tabele uprawnień wracają tylko ze zrzutem wszystkich baz: zrzut jednej bazy ich nie rusza.
     db_grants_restored=false
     if [[ $db_scope == all-databases ]]; then db_grants_restored=true; fi
+    # Pliki env opisujące bazę muszą mieć jedno hasło: duplikat klucza to odmowa, bo plik
+    # opisuje dwie różne bazy, a cicho wybrana wartość mogłaby być nie tą. Sprawdzamy to
+    # zanim cokolwiek się zmieni, żeby odmowa nie przyszła po imporcie.
+    env_password "$db_live_env_file" MARIADB_PASSWORD >/dev/null || {
+        die "Plik $db_live_env_file ma więcej niż jedną definicję MARIADB_PASSWORD; nie odtwarzam." \
+            'Duplikat klucza hasła oznacza dwie różne wartości — nie wiem, której użyć.'
+    }
+    env_password "$db_live_env_file" MARIADB_ROOT_PASSWORD >/dev/null || {
+        die "Plik $db_live_env_file ma więcej niż jedną definicję MARIADB_ROOT_PASSWORD; nie odtwarzam." \
+            'Duplikat klucza hasła oznacza dwie różne wartości — nie wiem, której użyć.'
+    }
+    if [[ -n $db_dump_env_file ]]; then
+        env_password "$db_dump_env_file" MARIADB_PASSWORD >/dev/null || {
+            die "Plik $db_dump_env_file ma więcej niż jedną definicję MARIADB_PASSWORD; nie odtwarzam." \
+                'Duplikat klucza hasła oznacza dwie różne wartości — nie wiem, której użyć.'
+        }
+    fi
     # Konto, którym zaimportujemy zrzut, sprawdzamy z góry: błędne hasło w mariadb.env ma
     # wyjść przed zatrzymaniem Blocky, a nie w połowie importu.
     # Najpierw hasło z kontenera (z nim baza startowała), a gdy ono nie pasuje — hasło z pliku
     # env, który opisuje żywą bazę.
     db_connect_password=''
     if ! db_mariadb mariadb "-u $db_user -e 'SELECT 1'" >/dev/null 2>&1; then
-        db_connect_password=$(env_password "$db_live_env_file" "$db_password_var")
+        db_connect_password=$(env_password "$db_live_env_file" "$db_password_var") || {
+            die "Plik $db_live_env_file ma więcej niż jedną definicję $db_password_var; nie odtwarzam." \
+                'Duplikat klucza hasła oznacza dwie różne wartości — nie wiem, której użyć.'
+        }
         if [[ -z $db_connect_password ]] ||
             ! db_mariadb mariadb "-u $db_user -e 'SELECT 1'" >/dev/null 2>&1; then
             db_connect_password=''
@@ -914,6 +1068,46 @@ PY
     fi
 fi
 
+# ---------------------------------------------------------------------------
+# Wczesny odczyt stanów kontenerów: zanim cokolwiek zmienimy, sprawdzamy, czy stany
+# kontenerów, których dotyczą żądane fazy, da się ustalić. Nieznany stan to nie
+# „kontener zatrzymany": podmiana wolumenu przy działającej Grafanie zniszczyłaby jej
+# dane, a import przy działającym Blocky poszedłby na żywą bazę. Bez tego w trybie --all
+# konfiguracja i baza były już podmienione, zanim bramka stanu Grafany zdążyłaby odmówić.
+# Czytamy wyłącznie kontenery istotne dla żądanych faz: --database nie blokuje się o
+# awarię odczytu Grafany, a --grafana nie o awarię Blocky. Odczyt stanu przed samą
+# podmianą (niżej) zostaje jako ochrona przed zmianą stanu między tym momentem a podmianą.
+# ---------------------------------------------------------------------------
+if $do_grafana; then
+    early_grafana_state=$(docker inspect --format '{{.State.Running}}' blocky-grafana 2>/dev/null) ||
+        early_grafana_state=''
+    case $early_grafana_state in
+        true|false) ;;
+        *)
+            die 'Nie udało się ustalić stanu kontenera blocky-grafana; nic nie zmieniam.' \
+                "Nieznany stan to nie \"kontener zatrzymany\": zapis żywej Grafany trafiłby do usuwanego katalogu."
+            ;;
+    esac
+fi
+if $do_config || $do_database; then
+    early_blocky_status=$(blocky_container_status)
+    if [[ $early_blocky_status == unknown ]]; then
+        die 'Nie udało się ustalić stanu kontenera blocky; nic nie zmieniam.' \
+            'Nieznany stan to nie "kontener zatrzymany": odtwarzanie musi wiedzieć, czy Blocky jeszcze odpowiada.'
+    fi
+    # Pierwszy odczyt stanu (przy walidacji kopii) mógł zawieść: `docker inspect` zwraca błąd
+    # także przy istniejącym kontenerze, a wtedy `blocky_was_running` zostaje puste. Puste
+    # znaczyłoby „był zatrzymany": odtworzona konfiguracja nie trafiłaby do działającego
+    # Blocky'ego (brak restartu), a skrypt wypisałby fałszywy komunikat i zakończył się
+    # sukcesem. Uzupełniamy zmienną stanem, który właśnie potwierdziliśmy drugim pytaniem.
+    if $do_config && [[ $blocky_was_running != true && $blocky_was_running != false ]]; then
+        case $early_blocky_status in
+            running) blocky_was_running=true ;;
+            stopped|absent) blocky_was_running=false ;;
+        esac
+    fi
+fi
+
 # Zły zegar hosta psuje DoH, pobieranie list i wykresy Grafany. Kontrola przed pierwszą
 # zmianą: skrypt przerywa, gdy zegara nie da się zsynchronizować. `--ensure-deps` doinstalowuje
 # pakiety, bez których timedatectl w ogóle nie działa (dbus) i nikt nie pilnuje zegara po
@@ -1001,6 +1195,13 @@ grafana_rollback_swap_script=$(cat <<'ROLLBACK_SWAP'
     [ -d /dst/.restore-old ] || { echo "brak .restore-old" >&2; exit 1; }
     [ -d /dst/.restore-tmp ] || mkdir /dst/.restore-tmp
     for item in /dst/* /dst/.[!.]* /dst/..?*; do
+        # UWAGA: znaczniki .restore-phase i .restore-commit celowo NIE są wyłączone.
+        # Przeniesienie ich do .restore-tmp zmienia stan wolumenu z „swap" na „old":
+        # uzgodnienie po przerwaniu wypowie wtedy rollback-prepare, a nie drugi
+        # rollback-swap. Dopiero przy przerwaniu w kroku 3 (gdy żaden stary plik nie
+        # został jeszcze przywrócony) drugi rollback-swap jest bezpieczny.
+        # Wyłączenie znaczników w tym miejscu włączyłoby utratę danych: rollback-prepare
+        # włożyłby stare dane między nowe.
         case $item in /dst/.restore-old|/dst/.restore-tmp) continue ;; esac
         [ -e "$item" ] || [ -L "$item" ] || continue
         mv "$item" /dst/.restore-tmp/
@@ -1168,14 +1369,21 @@ grafana_reconcile_volume() {
     # „committed" nic w /dst nie przenosimy, więc kontener na wolumenie nam nie przeszkadza.
     # Pozostałe stany wracają przez przenoszenie danych w /dst i wymagają wolnego wolumenu.
     state=$(grafana_volume_run "$grafana_state_script" '' 2>/dev/null) || state=''
-    if [[ $state != committed ]] && ! grafana_wait_volume_free; then
-        echo 'Nie udało się potwierdzić, że wolumen Grafany jest wolny; podmiana pozostaje nierozstrzygnięta.' >&2
-        echo "Wolumen: $grafana_volume. Sprawdź go ręcznie: docker run --rm --user 0 --entrypoint sh --mount type=volume,src=$grafana_volume,dst=/dst $grafana_image -c 'ls -la /dst'" >&2
-        return 1
+    # Stan „clean" oznacza, że podmiana nie ruszyła wolumenu: nic na nim nie leży
+    # z naszej winy, więc nie wymagamy potwierdzenia, że wolumen jest wolny. Wymaganie
+    # to blokowało restart Grafany w jedynej sytuacji, w której restart jest nieszkodliwy.
+    # Pozostałe stany (oprócz „committed", w którym nic nie przenosimy) wracają przez
+    # przenoszenie danych w /dst i wymagają wolnego wolumenu.
+    if [[ $state != committed && $state != clean ]]; then
+        if ! grafana_wait_volume_free; then
+            echo 'Nie udało się potwierdzić, że wolumen Grafany jest wolny; podmiana pozostaje nierozstrzygnięta.' >&2
+            echo "Wolumen: $grafana_volume. Sprawdź go ręcznie: docker run --rm --user 0 --entrypoint sh --mount type=volume,src=$grafana_volume,dst=/dst $grafana_image -c 'ls -la /dst'" >&2
+            return 1
+        fi
+        # Po odczekaniu czytamy stan jeszcze raz: inny kontener mógł w międzyczasie dokończyć
+        # podmianę, a w stanie „committed" odczyt jest tylko powtórzeniem.
+        state=$(grafana_volume_run "$grafana_state_script" '' 2>/dev/null) || state=''
     fi
-    # Po odczekaniu czytamy stan jeszcze raz: inny kontener mógł w międzyczasie dokończyć
-    # podmianę, a w stanie „committed" odczyt jest tylko powtórzeniem.
-    state=$(grafana_volume_run "$grafana_state_script" '' 2>/dev/null) || state=''
     case $state in
         committed)
             # Podmiana dokończyła się przed przerwaniem: zostaje sprzątanie i start Grafany.
@@ -1501,9 +1709,12 @@ if $do_config; then
         echo 'Kontener blocky był zatrzymany przed odtwarzaniem — zostawiam go zatrzymanym.' >&2
     fi
     if [[ -n $env_source ]] && docker inspect blocky-db >/dev/null 2>&1; then
-        restored_password=$(sed -n 's/^MARIADB_PASSWORD=//p' "$base/monitoring/mariadb.env" | head -n 1)
+        restored_password=$(env_password "$base/monitoring/mariadb.env" MARIADB_PASSWORD) || {
+            die "Plik $base/monitoring/mariadb.env ma więcej niż jedną definicję MARIADB_PASSWORD; nie odtwarzam." \
+                'Duplikat klucza hasła oznacza dwie różne wartości — nie wiem, której użyć.'
+        }
         if [[ -n $restored_password ]] && ! printf '%s\n' "$restored_password" |
-                docker exec -i blocky-db sh -c 'read -r MYSQL_PWD && export MYSQL_PWD && exec mariadb --user=blocky --database=blocky -N -B -e "SELECT 1"' >/dev/null 2>&1; then
+                docker exec -i blocky-db sh -c 'IFS= read -r MYSQL_PWD && export MYSQL_PWD && exec mariadb --user=blocky --database=blocky -N -B -e "SELECT 1"' >/dev/null 2>&1; then
             echo 'Ostrzeżenie: hasło z odtworzonego mariadb.env nie działa w działającej bazie.' \
                  'Historia DNS (queryLog) nie zapisze się, dopóki hasła się nie zgodzą.' \
                  "Odtwórz bazę z tej samej kopii albo popraw hasło w $base/monitoring/mariadb.env." >&2
@@ -1526,22 +1737,7 @@ if $do_database; then
     # `docker inspect` zawodzi także przy istniejącym kontenerze, a taki wynik nie może
     # oznaczać "kontener zatrzymany": wtedy DROP DATABASE poszedłby na żywą bazę. Rozróżniamy
     # cztery stany: działa, zatrzymany, nie ma kontenera i nie wiadomo.
-    db_blocky_state=$(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null) || db_blocky_state=''
-    db_blocky_status=unknown
-    if [[ $db_blocky_state == true ]]; then
-        db_blocky_status=running
-    elif [[ $db_blocky_state == false ]]; then
-        db_blocky_status=stopped
-    else
-        # Brak kontenera odróżniamy od awarii demona: `docker ps` zawodzi, gdy demona nie ma.
-        db_blocky_names=''
-        db_blocky_list_ok=true
-        db_blocky_names=$(docker container ls -a --filter 'name=^/blocky$' --format '{{.Names}}' 2>/dev/null) ||
-            db_blocky_list_ok=false
-        if $db_blocky_list_ok && [[ -z $db_blocky_names ]]; then
-            db_blocky_status=absent
-        fi
-    fi
+    db_blocky_status=$(blocky_container_status)
     if [[ $db_blocky_status == unknown ]]; then
         die 'Nie udało się ustalić stanu kontenera blocky; baza pozostaje nietknięta.' \
             'Nieznany stan to nie "kontener zatrzymany": odtwarzanie musi wiedzieć, czy Blocky jeszcze odpowiada.'
@@ -1556,14 +1752,42 @@ if $do_database; then
         blocky_stopped_by_script=true
         if ! docker stop blocky >/dev/null 2>&1; then
             # Błąd klienta nie musi oznaczać, że kontener działa: stan uzgadniamy z demonem.
-            if [[ $(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null || echo '') == false ]]; then
+            blocky_state=$(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null) || blocky_state=''
+            if [[ $blocky_state == false ]]; then
                 die 'Klient docker stop zwrócił błąd, ale kontener blocky jest zatrzymany; nic nie zaimportowano.' \
-                    'Baza pozostaje nietknięta, a Blocky wraca do życia.'
+                    'Baza pozostaje nietknięta. Pułapka skryptu podniesie Blocky, żeby DNS wrócił.'
             fi
-            # Kontener nadal działa (albo nie wiadomo): skrypt go nie zatrzymał, więc DNS
-            # nigdy nie leżał i nie ma czego podnosić.
-            blocky_stopped_by_script=false
-            die 'Nie udało się zatrzymać kontenera blocky; baza pozostaje nietknięta.'
+            if [[ $blocky_state == true ]]; then
+                # Kontener nadal działa: skrypt go nie zatrzymał, więc DNS nigdy nie leżał
+                # i nie ma czego podnosić.
+                blocky_stopped_by_script=false
+                die 'Nie udało się zatrzymać kontenera blocky; baza pozostaje nietknięta.' \
+                    'Kontener blocky nadal działa, więc DNS pozostaje dostępny.'
+            fi
+            # Stanu nie dało się ustalić z `inspect`: pytamy demona drugi, niezależny
+            # sposób. Bez tego skrypt musiałby zgadywać, a zgadywanie wybierało
+            # wariant, w którym DNS zostaje wyłączony.
+            blocky_state=$(docker container ls -a --filter 'name=^/blocky$' --format '{{.State}}' 2>/dev/null) ||
+                blocky_state=''
+            case $blocky_state in
+                running)
+                    blocky_stopped_by_script=false
+                    die 'Nie udało się zatrzymać kontenera blocky; baza pozostaje nietknięta.' \
+                        'Kontener blocky nadal działa, więc DNS pozostaje dostępny.'
+                    ;;
+                exited|created|dead)
+                    die 'Klient docker stop zwrócił błąd, ale kontener blocky jest zatrzymany; nic nie zaimportowano.' \
+                        'Baza pozostaje nietknięta. Pułapka skryptu podniesie Blocky, żeby DNS wrócił.'
+                    ;;
+                *)
+                    # Stanu nadal nie wiadomo: zamiar zatrzymania zostaje zapisany, żeby
+                    # pułapka podniosła Blocky. Brak potwierdzenia to brak podstawy do
+                    # uznania, że DNS działa.
+                    die 'Nie udało się zatrzymać kontenera blocky ani ustalić jego stanu; baza pozostaje nietknięta.' \
+                        'Stan kontenera jest nieznany, więc DNS pozostaje wyłączony, dopóki Blocky nie wróci.' \
+                        'Pułapka skryptu spróbuje podnieść Blocky. Sprawdź stan kontenera: docker ps -a blocky'
+                    ;;
+            esac
         fi
         # Zatrzymanie zapamiętujemy: gdy skrypt przerwie się albo zawiedzie, DNS ma wrócić.
         # `docker stop` wraca, gdy kontener dopiero wszedł w stan „stopping" — wtedy Blocky
@@ -1693,14 +1917,18 @@ $safety_env_note"
     if $db_grants_restored && [[ -n $db_dump_env_file ]]; then
         db_env_file=$db_dump_env_file
     fi
-    restored_db_password=$(env_password "$db_env_file" MARIADB_PASSWORD)
+    restored_db_password=$(env_password "$db_env_file" MARIADB_PASSWORD) || {
+        die "Plik $db_env_file ma więcej niż jedną definicję MARIADB_PASSWORD; nie odtwarzam." \
+            'Duplikat klucza hasła oznacza dwie różne wartości — nie wiem, której użyć.' \
+            "Zrzut bezpieczeństwa stanu sprzed odtworzenia: $safety_dir"
+    }
     password_source='kontenera (zmienna MARIADB_PASSWORD)'
     if [[ -n $restored_db_password ]]; then
         password_source="pliku $db_env_file"
     fi
     if [[ -n $restored_db_password ]]; then
         tables=$(printf '%s\n' "$restored_db_password" |
-            docker exec -i blocky-db sh -c 'read -r MYSQL_PWD && export MYSQL_PWD && exec mariadb --user=blocky --database=blocky --batch --skip-column-names -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()"') || tables=''
+            docker exec -i blocky-db sh -c 'IFS= read -r MYSQL_PWD && export MYSQL_PWD && exec mariadb --user=blocky --database=blocky --batch --skip-column-names -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()"') || tables=''
     else
         tables=$(docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky --batch --skip-column-names -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()"') || tables=''
     fi
@@ -1743,7 +1971,7 @@ $safety_env_note"
         log_entries_query="SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'blocky' AND table_name = 'log_entries' /* po odtworzeniu */"
         if [[ -n $restored_db_password ]]; then
             restored_log_entries=$(printf '%s\n' "$restored_db_password" |
-                docker exec -i blocky-db sh -c "read -r MYSQL_PWD && export MYSQL_PWD && exec mariadb --user=blocky --database=blocky -N -B -e \"$log_entries_query\"" 2>&1) ||
+                docker exec -i blocky-db sh -c "IFS= read -r MYSQL_PWD && export MYSQL_PWD && exec mariadb --user=blocky --database=blocky -N -B -e \"$log_entries_query\"" 2>&1) ||
                 restored_log_entries=''
         else
             restored_log_entries=$(docker exec blocky-db sh -c "MYSQL_PWD=\"\$MARIADB_PASSWORD\" mariadb --user=blocky --database=blocky -N -B -e \"$log_entries_query\"" 2>&1) ||
@@ -1769,17 +1997,17 @@ $safety_env_note"
     # Sprawdzamy obie strony pary: hasło w DSN (config.yml) i hasło w mariadb.env. Wcześniej
     # porównywano tylko pliki env, a DSN mógł nieść inne hasło — blokada przepuszczała
     # kopię, w której DSN i mariadb.env mówiły o różnych hasłach.
-    db_env_password=$(env_password "$base/monitoring/mariadb.env" MARIADB_PASSWORD)
+    db_env_password=$(env_password "$base/monitoring/mariadb.env" MARIADB_PASSWORD) || {
+        die "Plik $base/monitoring/mariadb.env ma więcej niż jedną definicję MARIADB_PASSWORD; nie odtwarzam." \
+            'Duplikat klucza hasła oznacza dwie różne wartości — nie wiem, której użyć.' \
+            "Zrzut bezpieczeństwa stanu sprzed odtworzenia: $safety_dir"
+    }
     db_dsn_password=''
     db_dsn_state=''
     if db_dsn_password=$(config_dsn_password "$base/config.yml"); then
         db_dsn_state=found
     else
         db_dsn_state=$?
-    fi
-    if [[ $db_dsn_state == 4 ]]; then
-        echo "Uwaga: $base/config.yml ma sekcję queryLog, ale nie udało się z niej odczytać hasła DSN." >&2
-        echo 'Nie mogę porównać hasła DSN z hasłem odtworzonej bazy.' >&2
     fi
     # Sekcję queryLog szukamy parserem YAML: zapis `"queryLog":` jest poprawnym YAML-em,
     # a dopasowanie tekstowe go nie widziało — kontrola DSN przeszła bez porównania.
@@ -1788,6 +2016,26 @@ $safety_env_note"
     if [[ $db_query_log_state == 2 ]]; then
         die "Nie udało się ustalić, czy $base/config.yml ma sekcję queryLog; nie odtwarzam." \
             'Nie mogę porównać hasła DSN z hasłem odtworzonej bazy, więc Blocky zostaje zatrzymany.'
+    fi
+    if [[ $db_query_log_state == 0 ]]; then
+        if [[ $db_dsn_state == 4 ]]; then
+            # Sekcja queryLog jest, a hasła DSN nie da się z niej odczytać: nie potrafimy
+            # potwierdzić spójności pary, więc odmawiamy (ostrzeżenie zostawiłoby DSN,
+            # którego nikt nie sprawdził — ta sama zasada co w bramce kopii).
+            die "$base/config.yml ma sekcję queryLog, ale nie udało się z niej odczytać hasła DSN." \
+                'Nie mogę porównać hasła DSN z hasłem z mariadb.env, więc nie odtwarzam.' \
+                "Blocky pozostaje zatrzymany. Popraw DSN w $base/config.yml i uruchom: docker start blocky"
+        fi
+        # Spójność pary sprawdzamy niezależnie od hasła odtworzonej bazy: puste hasło
+        # w env nie może wyłączać kontroli — para, której nie da się porównać, nie jest
+        # parą spójną, a Blocky dostałby DSN, który nic nie zapisuje.
+        if [[ $db_dsn_state == found && $db_dsn_password != "$db_env_password" ]]; then
+            config_restore_pending=''
+            env_replaced=false
+            die 'Hasło w DSN (queryLog) nie pasuje do hasła w mariadb.env.' \
+                "Hasło w DSN z $base/config.yml różni się od hasła w $base/monitoring/mariadb.env." \
+                "Blocky pozostaje zatrzymany. Ustaw to samo hasło w $base/monitoring/mariadb.env i popraw DSN w $base/config.yml, potem uruchom: docker start blocky"
+        fi
     fi
     if [[ -n $restored_db_password && $db_query_log_state == 0 ]]; then
         if [[ $db_dsn_state == found && $db_dsn_password != "$restored_db_password" ]]; then
@@ -1848,18 +2096,26 @@ if $do_grafana; then
     grafana_swap_active=true
     if $grafana_was_running; then
         docker stop blocky-grafana >/dev/null
-        # Wolumen musi być wolny, zanim podmienimy pliki: inny kontener, który go trzyma,
-        # dostałby dane z kopii pod nosem, a jego zapis trafiłby do usuwanego katalogu.
-        if ! grafana_wait_volume_free; then
-            if [[ -n $grafana_volume_holders ]]; then
-                echo "Wolumen Grafany trzymają: $grafana_volume_holders." >&2
-            fi
-            die "Nie udało się potwierdzić, że wolumen Grafany jest wolny; nie podmieniam danych." \
-                "Wolumen: $grafana_volume." \
-                "Sprawdź, kto go trzyma: docker ps --filter volume=$grafana_volume"
-        fi
     else
         echo 'Kontener blocky-grafana był zatrzymany przed odtwarzaniem — zostawiam go zatrzymanym.' >&2
+    fi
+    # Wolumen musi być wolny, zanim podmienimy pliki: inny kontener, który go trzyma,
+    # dostałby dane z kopii pod nosem, a jego zapis trafiłby do usuwanego katalogu.
+    # Kontrolujemy to także wtedy, gdy Grafana była zatrzymana: obcy kontener na wolumenie
+    # dostałby dane z kopii, a jego zapis trafiłby do usuwanego katalogu.
+    if ! grafana_wait_volume_free; then
+        if [[ -n $grafana_volume_holders ]]; then
+            echo "Wolumen Grafany trzymają: $grafana_volume_holders." >&2
+        fi
+        # Grafana leży (bo zatrzymaliśmy ją przed podmianą): podnosimy ją, zanim przerwiemy,
+        # żeby monitoring nie zniknął z powodu bramki, a nie z powodu awarii. Celowo
+        # zatrzymana Grafana ma zostać zatrzymana.
+        if $grafana_was_running; then
+            docker start blocky-grafana >/dev/null 2>&1 || true
+        fi
+        die "Nie udało się potwierdzić, że wolumen Grafany jest wolny; nie podmieniam danych." \
+            "Wolumen: $grafana_volume." \
+            "Sprawdź, kto go trzyma: docker ps --filter volume=$grafana_volume"
     fi
     swap_status=0
     grafana_volume_run "$grafana_swap_script" "$grafana_owner" with-source || swap_status=$?
