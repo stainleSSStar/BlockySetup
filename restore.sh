@@ -90,6 +90,15 @@ restore_as() {
     docker exec -i blocky-db sh -c "MYSQL_PWD=\"\$$1\" exec mariadb -u $2 $3" < "$dump"
 }
 
+# Katalog roboczy z kopiami baz Grafany sprzątamy zawsze: trzyma dane, których nie ma
+# w kopii zapasowej użytkownika.
+cleanup_grafana_workdir() {
+    if [[ -n ${grafana_workdir:-} && -d ${grafana_workdir:-} ]]; then
+        rm -rf "$grafana_workdir" || true
+        grafana_workdir=''
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Kontrola wstępna: każdy cel sprawdzamy, zanim cokolwiek zmienimy. Dzięki temu --all
 # nie podmieni konfiguracji, gdy w kopii brakuje zrzutu bazy albo danych Grafany,
@@ -211,6 +220,8 @@ PY
 fi
 
 dump=''
+# Roboczy katalog na kopie par (grafana.db, grafana.db-wal) liczanych przy odtwarzaniu.
+grafana_workdir=''
 db_scope=''
 db_password_var=''
 db_user=''
@@ -336,99 +347,125 @@ if $do_grafana; then
     fi
     [[ -f $grafana_data/grafana.db ]] || die "Kopia nie zawiera $grafana_data/grafana.db; nie odtwarzam."
     command -v python3 >/dev/null || die 'Brak programu: python3 (kontrola integralności kopii Grafany).'
-    # Liczymy wiersze w tabelach dashboard i datasource: świeża baza Grafany nie ma ani
+    # Liczymy wiersze w tabelach dashboard i data_source: świeża baza Grafany nie ma ani
     # jednego, a odtworzona ma. Sam rozmiar bywa mylący — nowa Grafana potrafi skompaktować
-    # bazę do rozmiaru mniejszego niż kopia.
+    # bazę do rozmiaru mniejszego niż kopia. Grafana 13.x trzyma datasourcy w tabeli
+    # `data_source` (nie `datasource`), więc pytanie o `datasource` zwróciłoby zero wierszy
+    # i kontrola treści cicho degenerowałaby do porównania rozmiaru.
+    # Czytamy zawsze parę (grafana.db, grafana.db-wal): kopia to surowy `docker cp`, w którym
+    # dane mogą być tylko w WAL-u. SQLite odtwarza WAL tylko wtedy, gdy może utworzyć plik
+    # grafana.db-shm obok bazy, a takiego pliku w katalogu kopii zapasowej zostawiać nie
+    # wolno — dlatego para trafia do katalogu roboczego. Bazy nie wczytujemy do pamięci:
+    # liczymy wiersze wprost na pliku.
     grafana_count_code=$(cat <<'PY'
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
 
-MARKER = b'\n=== blockysetup:wal===\n'
-TABLES = ('dashboard', 'datasource')
+# Grafana 13.x trzyma datasourcy w `data_source`; `datasource` to nazwa z innych wersji.
+TABLES = ('dashboard', 'data_source')
 
 
-def count_rows(path):
-    connection = sqlite3.connect(path)
+def stage(source, directory):
+    """Kopiuje parę (grafana.db, grafana.db-wal) do katalogu roboczego.
+
+    Kopiuje strumieniowo, więc baza nie trafia do pamięci.
+    """
+    shutil.copyfile(os.path.join(source, 'grafana.db'),
+                    os.path.join(directory, 'grafana.db'))
+    wal = os.path.join(source, 'grafana.db-wal')
+    if os.path.exists(wal):
+        shutil.copyfile(wal, os.path.join(directory, 'grafana.db-wal'))
+
+
+def counts(directory):
+    """Liczy wiersze w tabelach Grafany, czytając bazę wprost z pliku."""
+    connection = sqlite3.connect(os.path.join(directory, 'grafana.db'))
     try:
         names = {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
         if not all(table in names for table in TABLES):
             return None
-        total = 0
+        result = {}
         for table in TABLES:
-            total += connection.execute(
+            result[table] = connection.execute(
                 'SELECT COUNT(*) FROM "' + table + '"').fetchone()[0]
-        return total
+        return result
     finally:
         connection.close()
 
 
-source = sys.argv[1]
-directory = tempfile.mkdtemp(prefix='blockysetup-grafana-')
-database = os.path.join(directory, 'grafana.db')
-result = None
-try:
-    if source == '-':
-        data = sys.stdin.buffer.read()
-    else:
-        with open(source, 'rb') as handle:
-            data = handle.read()
-    if MARKER in data:
-        payload, wal = data.split(MARKER, 1)
-    else:
-        payload, wal = data, b''
-    with open(database, 'wb') as handle:
-        handle.write(payload)
-    if wal:
-        with open(os.path.join(directory, 'grafana.db-wal'), 'wb') as handle:
-            handle.write(wal)
-    result = count_rows(database)
-except (OSError, sqlite3.Error):
-    result = None
-finally:
-    for name in os.listdir(directory):
-        os.unlink(os.path.join(directory, name))
-    os.rmdir(directory)
-if result is None:
-    raise SystemExit(2)
-print(result)
-PY
-    )
-    # $1: ścieżka do bazy albo '-' (baza ze standardowego wejścia).
-    grafana_count_rows() {
-        python3 -c "$grafana_count_code" "$1"
-    }
-    if ! python3 - "$grafana_data/grafana.db" <<'PY'
-import sqlite3
-import sys
+def check(source):
+    """Sprawdza integralność kopii bazy i liczy wiersze. Nic nie zostaje na dysku."""
+    directory = tempfile.mkdtemp(prefix='blockysetup-grafana-')
+    try:
+        stage(source, directory)
+        connection = sqlite3.connect(os.path.join(directory, 'grafana.db'))
+        try:
+            result = connection.execute('PRAGMA quick_check').fetchall()
+            tables = {row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        finally:
+            connection.close()
+        if result != [('ok',)]:
+            print(f'  PRAGMA quick_check: {result[:3]}', file=sys.stderr)
+            raise SystemExit(1)
+        # quick_check przechodzi również pusta baza: wymagamy schematu Grafany, inaczej
+        # odtworzenie z kopii kasuje jedyne ocalałe dane, a kontrola rozmiaru niczego
+        # nie zauważy.
+        if not tables:
+            print('  baza nie zawiera żadnej tabeli', file=sys.stderr)
+            raise SystemExit(1)
+        if 'user' not in tables:
+            print('  baza nie zawiera tabeli user', file=sys.stderr)
+            raise SystemExit(1)
+        return counts(directory)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
 
+
+mode = sys.argv[1]
+source = sys.argv[2]
 try:
-    connection = sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True)
-    result = connection.execute('PRAGMA quick_check').fetchall()
-    tables = {row[0] for row in connection.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table'")}
-    connection.close()
-except sqlite3.Error as error:
+    if mode == 'check':
+        result = check(source)
+    elif mode == 'count':
+        result = counts(source)
+        if result is None:
+            raise SystemExit(2)
+    else:
+        raise SystemExit(2)
+except (OSError, sqlite3.Error) as error:
     print(f'  {error}', file=sys.stderr)
     raise SystemExit(1)
-if result != [('ok',)]:
-    print(f'  PRAGMA quick_check: {result[:3]}', file=sys.stderr)
-    raise SystemExit(1)
-# quick_check przechodzi również pusta baza: wymagamy schematu Grafany, inaczej odtworzenie
-# z kopii kasuje jedyne ocalałe dane, a kontrola rozmiaru niczego nie zauważy.
-if not tables:
-    print('  baza nie zawiera żadnej tabeli', file=sys.stderr)
-    raise SystemExit(1)
-if 'user' not in tables:
-    print('  baza nie zawiera tabeli user', file=sys.stderr)
-    raise SystemExit(1)
+if result is not None:
+    for table in TABLES:
+        print(table, result[table])
 PY
-    then
+    )
+    # $1: katalog kopii zapasowej z bazą Grafany (grafana.db wraz z grafana.db-wal).
+    grafana_check_backup() {
+        python3 -c "$grafana_count_code" check "$1"
+    }
+    # $1: katalog z parą (grafana.db, grafana.db-wal) do zliczenia wierszy.
+    grafana_count_rows() {
+        python3 -c "$grafana_count_code" count "$1"
+    }
+    # Integralność bazy sprawdzamy na kopii pary z WAL-em, a nie na plikach z kopii
+    # zapasowej: plik grafana.db-shm musi powstać w katalogu roboczym.
+    grafana_backup_counts=$(grafana_check_backup "$grafana_data") ||
         die "Baza $grafana_data/grafana.db w kopii jest uszkodzona albo ucięta; nie odtwarzam." \
             'Kopia bez schematu Grafany (pusta baza albo brak tabeli user) też odpada.'
-    fi
+    grafana_backup_dashboard=''
+    grafana_backup_data_source=''
+    while read -r table count; do
+        case $table in
+            dashboard) grafana_backup_dashboard=$count ;;
+            data_source) grafana_backup_data_source=$count ;;
+        esac
+    done <<< "$grafana_backup_counts"
     # `wc -c` na BSD/macOS i w busybox wypisuje wiodace spacje: bez ich usuniecia
     # porownanie rozmiarow uznaloby odtworzona baze za swieza i wycofalo poprawne dane.
     backup_db_size=$(wc -c < "$grafana_data/grafana.db" | tr -d '[:space:]')
@@ -538,6 +575,7 @@ rollback_if_pending() {
 on_interrupt() {
     trap - INT TERM EXIT ERR
     echo 'Przerwano.' >&2
+    cleanup_grafana_workdir
     rollback_if_pending
     exit 130
 }
@@ -552,6 +590,7 @@ on_error() {
 on_exit() {
     local status=$1
     trap - EXIT ERR
+    cleanup_grafana_workdir
     if (( status != 0 )); then
         rollback_if_pending
     fi
@@ -849,9 +888,14 @@ SIZE
     )
     grafana_content_script=$(cat <<'CONTENT'
         # blockysetup:content
-        cat /dst/grafana.db
-        printf '\n=== blockysetup:wal===\n'
-        cat /dst/grafana.db-wal 2>/dev/null || true
+        # $1: nazwa pliku z /dst (grafana.db albo grafana.db-wal).
+        # Kod 3: pliku nie ma. Wolumen bez pliku WAL to baza zcheckpointowana;
+        # pusty plik WAL tylko by ją zepsuł.
+        if [ -f "/dst/$1" ]; then
+            cat "/dst/$1"
+        else
+            exit 3
+        fi
 CONTENT
     )
     # $1: skrypt sh, $2: argument skryptu, $3: with-source dokłada kopię jako /src.
@@ -862,6 +906,21 @@ CONTENT
             mounts+=(--mount "type=bind,src=$grafana_data,dst=/src,readonly")
         fi
         docker run --rm --user 0 --entrypoint sh "${mounts[@]}" "$grafana_image" -c "$script" sh "$arg"
+    }
+    # Kładzie parę (grafana.db, grafana.db-wal) z wolumenu w katalog roboczy.
+    # $1: katalog docelowy. Kody: 0 — gotowe, 1 — nie udało się skopiować.
+    grafana_stage_volume() {
+        local target=$1
+        local status=0
+        mkdir -p "$target" || return 1
+        grafana_volume_run "$grafana_content_script" 'grafana.db' > "$target/grafana.db" 2>/dev/null || return 1
+        grafana_volume_run "$grafana_content_script" 'grafana.db-wal' > "$target/grafana.db-wal" 2>/dev/null || status=$?
+        if [[ $status == 3 ]]; then
+            rm -f "$target/grafana.db-wal"
+        elif [[ $status != 0 ]]; then
+            return 1
+        fi
+        return 0
     }
     # Wracamy do .restore-old i kończymy skrypt: używane, gdy odtworzone dane nie nadają się
     # do pracy (Grafana nie wstała albo wstała ze świeżą bazą zamiast odtworzonej).
@@ -915,24 +974,56 @@ CONTENT
         volume_db_size=$(grafana_volume_run "$grafana_size_script" '' 2>/dev/null || echo 0)
         volume_db_size=${volume_db_size//[[:space:]]/}
         [[ $volume_db_size =~ ^[0-9]+$ ]] || volume_db_size=0
-        # Zawartość, nie tylko rozmiar: świeża baza Grafany jest mała, a nowa wersja potrafi
-        # skompaktować prawdziwą bazę do rozmiaru mniejszego niż kopia. Porównujemy więc
-        # wiersze w tabelach dashboard i datasource.
-        backup_rows=$(grafana_count_rows "$grafana_data/grafana.db" 2>/dev/null) || backup_rows=''
-        volume_rows=$(grafana_volume_run "$grafana_content_script" '' 2>/dev/null |
-            grafana_count_rows - 2>/dev/null) || volume_rows=''
+        # Zawartość, nie tylko rozmiar: świeża baza Grafany jest mała, a nowa wersja
+        # potrafi skompaktować prawdziwą bazę do rozmiaru mniejszego niż kopia.
+        # Porównujemy więc wiersze w tabelach dashboard i data_source.
+        # Obie strony czytamy tak samo — jako parę (grafana.db, grafana.db-wal). Kopia to
+        # surowy `docker cp`, w którym dane mogą być tylko w WAL-u, a po starcie Grafana
+        # mogła zcheckpointować swój WAL do bazy. Sama baza z kopii dawałaby zawyżoną
+        # różnicę, a sama baza z wolumenu — zaniżoną; para daje ten sam stan po obu
+        # stronach. Zastrzeżenie: punkt kontrolny (checkpoint) Grafany może zmienić plik
+        # WAL między startem a odczytem, więc liczby mogą różnić się o dane zapisane już
+        # po odtworzeniu.
+        grafana_workdir=$(python3 -c 'import tempfile; print(tempfile.mkdtemp(prefix="blockysetup-grafana-"))' 2>/dev/null) || grafana_workdir=''
+        grafana_volume_counts=''
+        if [[ -n $grafana_workdir ]] && grafana_stage_volume "$grafana_workdir/volume"; then
+            grafana_volume_counts=$(grafana_count_rows "$grafana_workdir/volume" 2>/dev/null) ||
+                grafana_volume_counts=''
+        fi
+        grafana_volume_dashboard=''
+        grafana_volume_data_source=''
+        while read -r table count; do
+            case $table in
+                dashboard) grafana_volume_dashboard=$count ;;
+                data_source) grafana_volume_data_source=$count ;;
+            esac
+        done <<< "$grafana_volume_counts"
         content_state=unknown
-        if [[ $backup_rows =~ ^[0-9]+$ && $volume_rows =~ ^[0-9]+$ ]]; then
-            if (( backup_rows > 0 && volume_rows == 0 )); then
-                content_state=fresh
-            else
-                content_state=ok
+        missing_table=''
+        missing_backup=''
+        missing_volume=''
+        if [[ $grafana_backup_dashboard =~ ^[0-9]+$ && $grafana_backup_data_source =~ ^[0-9]+$ &&
+              $grafana_volume_dashboard =~ ^[0-9]+$ && $grafana_volume_data_source =~ ^[0-9]+$ ]]; then
+            content_state=ok
+            # Porównanie per tabela: w kopii są wiersze, a w wolumenie w tej samej tabeli
+            # nie ma nic. Reguła „wolumen nie ma w ogóle wierszy” nigdy by nie zadziałała,
+            # bo provisioning tworzy dwa datasource.
+            if (( grafana_backup_dashboard > 0 && grafana_volume_dashboard == 0 )); then
+                content_state=missing
+                missing_table=dashboard
+                missing_backup=$grafana_backup_dashboard
+                missing_volume=$grafana_volume_dashboard
+            elif (( grafana_backup_data_source > 0 && grafana_volume_data_source == 0 )); then
+                content_state=missing
+                missing_table=data_source
+                missing_backup=$grafana_backup_data_source
+                missing_volume=$grafana_volume_data_source
             fi
         fi
         rollback_needed=false
-        if [[ $content_state == fresh ]]; then
+        if [[ $content_state == missing ]]; then
             rollback_needed=true
-            echo 'Odtworzona baza Grafany nie zawiera żadnego dashboardu ani datasource z kopii.' >&2
+            echo "Odtworzona baza Grafany nie zawiera tabeli $missing_table z kopii (w kopii: $missing_backup, w wolumenie: $missing_volume)." >&2
         elif [[ $content_state == unknown ]] && (( volume_db_size * 10 < backup_db_size * 9 )); then
             # Treści nie dało się porównać — zostaje sama kontrola rozmiaru.
             rollback_needed=true

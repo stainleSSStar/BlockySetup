@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -98,12 +99,21 @@ case "$1" in
         printf '%s\n' "${FAKE_VOLUME_DB_SIZE:-$(wc -c < "$FAKE_DST/grafana.db" 2>/dev/null || echo 0)}"
         exit 0 ;;
       *'blockysetup:content'*)
-        # Zawartość bazy z wolumenu (razem z plikiem WAL), żeby restore.sh mógł porównać
-        # ją z kopią zamiast zgadywać po rozmiarze.
-        if [ -n "$FAKE_CONTENT_DB" ]; then cat "$FAKE_CONTENT_DB" 2>/dev/null
-        else cat "$FAKE_DST/grafana.db" 2>/dev/null; fi
-        printf '\n=== blockysetup:wal===\n'
-        cat "$FAKE_DST/grafana.db-wal" 2>/dev/null || true
+        # Zawartość wolumenu: restore.sh prosi o jeden plik naraz (grafana.db albo
+        # grafana.db-wal), a brak pliku zgłasza kodem 3. FAKE_CONTENT_DB zastępuje całą
+        # bazę wolumenu, więc przy nim pliku WAL nie ma.
+        last=''
+        for arg in "$@"; do last=$arg; done
+        case "$last" in
+          *-wal)
+            if [ -n "$FAKE_CONTENT_DB" ]; then exit 3; fi
+            if [ -f "$FAKE_DST/grafana.db-wal" ]; then cat "$FAKE_DST/grafana.db-wal"; exit 0; fi
+            exit 3 ;;
+          *)
+            if [ -n "$FAKE_CONTENT_DB" ]; then cat "$FAKE_CONTENT_DB" 2>/dev/null; exit 0; fi
+            if [ -f "$FAKE_DST/grafana.db" ]; then cat "$FAKE_DST/grafana.db"; exit 0; fi
+            exit 3 ;;
+        esac
         exit 0 ;;
       *'blockysetup:swap'*) run_real "$@"; exit $? ;;
       *)
@@ -220,6 +230,19 @@ case "$3" in
   *) exec /bin/cp "$@" ;;
 esac
 exit 0
+"""
+
+
+# Pomiar szczytu pamięci procesów pomocniczych: baza Grafany nie może trafić do RAM-u.
+RSS_PROBE = r"""
+import resource
+import subprocess
+import sys
+
+result = subprocess.run(sys.argv[1:], capture_output=True, text=True)
+sys.stderr.write(result.stderr)
+print(result.returncode)
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
 """
 
 
@@ -363,9 +386,9 @@ class RestoreTests(unittest.TestCase):
             if with_data:
                 # Dashboardy i datasourcy: ich wiersze odróżniają bazę odtworzoną od świeżej.
                 connection.execute('CREATE TABLE dashboard (id INTEGER PRIMARY KEY)')
-                connection.execute('CREATE TABLE datasource (id INTEGER PRIMARY KEY)')
+                connection.execute('CREATE TABLE data_source (id INTEGER PRIMARY KEY)')
                 connection.execute('INSERT INTO dashboard VALUES (1)')
-                connection.execute('INSERT INTO datasource VALUES (1)')
+                connection.execute('INSERT INTO data_source VALUES (1)')
         if scope is not None:
             (self.backup / 'blocky-grafana-data.scope').write_text(scope)
         (data / 'plugins' / 'backup.txt').write_text('wtyczka z kopii\n')
@@ -929,12 +952,97 @@ class RestoreTests(unittest.TestCase):
         fresh = self.folder / 'fresh.db'
         with sqlite3.connect(fresh) as connection:
             connection.execute('CREATE TABLE dashboard (id INTEGER PRIMARY KEY)')
-            connection.execute('CREATE TABLE datasource (id INTEGER PRIMARY KEY)')
+            connection.execute('CREATE TABLE data_source (id INTEGER PRIMARY KEY)')
         result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
                                   fixtures=('blocky-grafana',), fake_content_db=str(fresh))
         self.assertEqual(result.returncode, 1)
         self.assertIn('ze świeżą bazą', result.stderr)
         self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_grafana_table_missing_in_the_volume_rolls_back(self):
+        # Kopia ma dashboardy i datasourcy, a wolumen ma tylko dashboardy: porównanie
+        # per tabela musi zauważyć brak tabeli data_source.
+        self.write_grafana_backup(with_data=True)
+        partial = self.folder / 'partial.db'
+        with sqlite3.connect(partial) as connection:
+            connection.execute('CREATE TABLE dashboard (id INTEGER PRIMARY KEY)')
+            connection.execute('CREATE TABLE data_source (id INTEGER PRIMARY KEY)')
+            connection.execute('INSERT INTO dashboard VALUES (1)')
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_content_db=str(partial))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie zawiera tabeli data_source z kopii', result.stderr)
+        self.assertIn('ze świeżą bazą', result.stderr)
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_grafana_rows_only_in_the_backup_wal_are_counted(self):
+        # Kopia to surowy `docker cp` katalogu Grafany: dane mogą być tylko w pliku WAL.
+        # Bez policzenia WAL-a kopia wyglądałaby na bazę bez tabel i wierszy nie brakowałoby.
+        data = self.backup / 'blocky-grafana-data'
+        (data / 'plugins').mkdir(parents=True, exist_ok=True)
+        source = self.folder / 'wal.db'
+        connection = sqlite3.connect(source)
+        try:
+            connection.execute('PRAGMA journal_mode=WAL')
+            connection.execute('CREATE TABLE user (id INTEGER PRIMARY KEY)')
+            connection.execute('CREATE TABLE dashboard (id INTEGER PRIMARY KEY)')
+            connection.execute('CREATE TABLE data_source (id INTEGER PRIMARY KEY)')
+            connection.execute('INSERT INTO dashboard VALUES (1)')
+            connection.execute('INSERT INTO data_source VALUES (1)')
+            connection.commit()
+            # WAL zostaje w pliku, dopóki połączenie jest otwarte.
+            shutil.copyfile(source, data / 'grafana.db')
+            shutil.copyfile(str(source) + '-wal', data / 'grafana.db-wal')
+        finally:
+            connection.close()
+        fresh = self.folder / 'fresh.db'
+        with sqlite3.connect(fresh) as connection:
+            connection.execute('CREATE TABLE dashboard (id INTEGER PRIMARY KEY)')
+            connection.execute('CREATE TABLE data_source (id INTEGER PRIMARY KEY)')
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_content_db=str(fresh))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie zawiera tabeli dashboard z kopii', result.stderr)
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+
+    def test_grafana_database_is_not_loaded_into_memory(self):
+        # T32: baza może być duża — wiersze liczymy na pliku, bez wczytania całej bazy
+        # do pamięci. Szczyt pamięci procesów pomocniczych musi zostać poniżej rozmiaru
+        # bazy (wcześniej baza trafiała do RAM-u w całości, razem z kopią w TMPDIR).
+        data = self.backup / 'blocky-grafana-data'
+        (data / 'plugins').mkdir(parents=True, exist_ok=True)
+        database = data / 'grafana.db'
+        connection = sqlite3.connect(database)
+        try:
+            connection.execute('CREATE TABLE user (id INTEGER PRIMARY KEY)')
+            connection.execute('CREATE TABLE dashboard (id INTEGER PRIMARY KEY)')
+            connection.execute('CREATE TABLE data_source (id INTEGER PRIMARY KEY)')
+            connection.execute('INSERT INTO dashboard VALUES (1)')
+            connection.execute('INSERT INTO data_source VALUES (1)')
+            connection.execute('CREATE TABLE blob (id INTEGER PRIMARY KEY, data BLOB)')
+            for index in range(48):
+                connection.execute('INSERT INTO blob VALUES (?, zeroblob(1048576))', (index,))
+            connection.commit()
+        finally:
+            connection.close()
+        size = database.stat().st_size
+        self.assertGreater(size, 32 * 1024 * 1024)
+        volume_db = self.folder / 'volume-ok.db'
+        with sqlite3.connect(volume_db) as connection:
+            connection.execute('CREATE TABLE dashboard (id INTEGER PRIMARY KEY)')
+            connection.execute('CREATE TABLE data_source (id INTEGER PRIMARY KEY)')
+            connection.execute('INSERT INTO dashboard VALUES (1)')
+            connection.execute('INSERT INTO data_source VALUES (1)')
+        patched, env = self.prepare(fixtures=('blocky-grafana',), fake_content_db=str(volume_db))
+        probe = subprocess.run([sys.executable, '-c', RSS_PROBE, 'bash', str(patched),
+                                '--backup', str(self.backup), '--grafana', '--yes'],
+                               env=env, capture_output=True, text=True)
+        lines = probe.stdout.split()
+        self.assertEqual(lines[0], '0', probe.stderr)
+        peak = int(lines[1])
+        if sys.platform != 'darwin':
+            peak *= 1024  # Linux podaje kilobajty
+        self.assertLess(peak, size, f'szczyt pamięci {peak} B przy bazie {size} B')
 
     def test_backup_is_refused_when_the_live_container_does_not_mount_the_config(self):
         self.write_config_backup()
