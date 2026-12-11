@@ -1152,8 +1152,16 @@ def run_update(args):
             revert_hardening()
             # Przerwane `docker stop` zabija klienta, nie demona: kontener może jeszcze się
             # zatrzymywać, a `docker start` w trakcie zatrzymywania zostawiłby go zatrzymanym.
-            if stop_requested and isinstance(error, UpdateInterrupted):
-                await_stopped(name)
+            # Tak samo jest przy błędzie demona przy zatrzymywaniu i przy Ctrl+C.
+            if stop_requested and isinstance(error, (UpdateInterrupted, KeyboardInterrupt,
+                                                     subprocess.CalledProcessError)):
+                if not await_stopped(name):
+                    # Kontener nie zatrzymał się: start w tym momencie niczego nie naprawi,
+                    # a stan usługi musi dojrzec albo zostać rozstrzygnięte przez operatora.
+                    print(f'{name}: kontener nie zatrzymał się w wyznaczonym czasie; '
+                          'nie uruchamiam go ponownie. Sprawdź docker ps -a.',
+                          file=sys.stderr, flush=True)
+                    raise
             # Zatrzymany kontener wraca do pracy: inaczej usługa leży do ręcznego startu.
             restart_stopped(name)
             raise

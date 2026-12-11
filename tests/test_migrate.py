@@ -409,6 +409,57 @@ class MigrateTests(unittest.TestCase):
                     m._recover(name, 'blocky-db')()
         self.assertIn(['docker', 'rename', 'blocky-db', name], calls)
 
+    def test_interrupted_rename_returns_the_container_to_its_previous_name(self):
+        # Sygnal wypada dokladnie po `docker rename`, zanim ustawiono flage `renamed`:
+        # nazwa kanoniczna musi wrocic do poprzedniej, bo kontener zostalby odzyskany
+        # na stale pod nazwa uslugi (i z --restart=unless-stopped).
+        name = 'blocky-db-before-20260101T000000000000Z'
+        identifier = 'a' * 64
+        retired = self.retired_db(name)
+        retired['Id'] = identifier
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(tuple(command))
+            if command[:2] == ['docker', 'rename']:
+                # Sygnal tuz po zmianie nazwy, zanim flaga `renamed` zostala ustawiona.
+                raise m.MigrationInterrupted('Przerwano sygnałem SIGTERM')
+            return types.SimpleNamespace(returncode=0)
+
+        with self.env({name: retired}, volumes=('blocky_db_data',), retired=(name,),
+                      labels={identifier: (0, '/blocky-db')}) as state:
+            with patch.object(m.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaises(m.MigrationInterrupted):
+                    m._recover(name, 'blocky-db')()
+        # Nazwa kanoniczna wraca do poprzedniej, a kontener zostaje zatrzymany.
+        self.assertIn(('docker', 'rename', 'blocky-db', name), calls)
+        self.assertIn(('docker', 'stop', 'blocky-db'), calls)
+        # Polityka restartu wraca do wlasnej: archiwalny kontener nie wstanie sam.
+        self.assertIn(('docker', 'update', '--restart=no', 'blocky-db'), calls)
+
+    def test_failed_rename_does_not_touch_the_canonical_name(self):
+        # Zmiana nazwy sie nie udala: kontener zostaje pod swoja nazwa, a nazwy kanonicznej
+        # nie wolno ruszac — moglaaby naleziec do innego kontenera.
+        name = 'blocky-db-before-20260101T000000000000Z'
+        identifier = 'a' * 64
+        retired = self.retired_db(name)
+        retired['Id'] = identifier
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(tuple(command))
+            if command[:2] == ['docker', 'rename']:
+                raise subprocess.CalledProcessError(1, command)
+            return types.SimpleNamespace(returncode=0)
+
+        with self.env({name: retired}, volumes=('blocky_db_data',), retired=(name,),
+                      labels={identifier: (0, '/' + name)}) as state:
+            with patch.object(m.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    m._recover(name, 'blocky-db')()
+        self.assertNotIn(('docker', 'rename', 'blocky-db', name), calls)
+        self.assertNotIn(('docker', 'stop', 'blocky-db'), calls)
+
     def test_orphan_database_volume_blocks_migration(self):
         with self.env({}, volumes=('blocky_db_data',)) as state:
             self.assertTrue(any('wolumen bazy' in issue for issue in m.blocking_issues(state)))
@@ -737,7 +788,8 @@ class MigrateTests(unittest.TestCase):
         self.recorded = recorded
         # `migrate --apply` rejestruje obsluge sygnalow: stan globalny Pythona nie moze
         # wyciec do nastepnych testow.
-        handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP),
+                    signal.getsignal(signal.SIGINT))
         try:
             with patch.object(m, 'BASE', self.base), patch.object(m, 'MONITORING', self.monitoring), \
                     patch.object(m, 'container_state', side_effect=lambda name: containers.get(name)), \
@@ -749,6 +801,7 @@ class MigrateTests(unittest.TestCase):
         finally:
             signal.signal(signal.SIGTERM, handlers[0])
             signal.signal(signal.SIGHUP, handlers[1])
+            signal.signal(signal.SIGINT, handlers[2])
         return result, recorded
 
     def test_preview_reports_the_plan_without_touching_the_host(self):
@@ -1014,9 +1067,11 @@ class MigrateTests(unittest.TestCase):
     # --- T18: przerwanie sygnalem nie zostawia kontenera bez powrotu ------------------
 
     def test_signal_handlers_turn_sigterm_and_sighup_into_an_exception(self):
-        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP),
+                    signal.getsignal(signal.SIGINT))
         self.addCleanup(signal.signal, signal.SIGTERM, previous[0])
         self.addCleanup(signal.signal, signal.SIGHUP, previous[1])
+        self.addCleanup(signal.signal, signal.SIGINT, previous[2])
         m.install_signal_handlers()
         self.assertIs(signal.getsignal(signal.SIGTERM), m._interrupt)
         self.assertIs(signal.getsignal(signal.SIGHUP), m._interrupt)
@@ -1026,13 +1081,56 @@ class MigrateTests(unittest.TestCase):
         with self.assertRaises(m.MigrationInterrupted):
             signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
+    def test_sigint_is_handled_like_the_other_signals(self):
+        # Ctrl+C musi wejsc w te sama droge wycofania co SIGTERM i SIGHUP: inaczej
+        # przerwanie koncilo sie tracebackiem, a stan zostawal w polowce.
+        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP),
+                    signal.getsignal(signal.SIGINT))
+        self.addCleanup(signal.signal, signal.SIGTERM, previous[0])
+        self.addCleanup(signal.signal, signal.SIGHUP, previous[1])
+        self.addCleanup(signal.signal, signal.SIGINT, previous[2])
+        m.install_signal_handlers()
+        self.assertIs(signal.getsignal(signal.SIGINT), m._interrupt)
+        with self.assertRaises(m.MigrationInterrupted):
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+
+    def test_ctrl_c_during_a_step_rolls_the_state_back(self):
+        # Przerwanie klawiszem w trakcie startu odzyskiwanego kontenera cofa krok:
+        # kontener wraca pod poprzednia nazwa i zostaje zatrzymany.
+        name = 'blocky-db-before-20260101T000000000000Z'
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(tuple(command))
+            if command[:2] == ['docker', 'start']:
+                raise KeyboardInterrupt()
+            return types.SimpleNamespace(returncode=0)
+
+        with self.env({name: self.retired_db(name)}, volumes=('blocky_db_data',), retired=(name,)):
+            with patch.object(m.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaises(KeyboardInterrupt):
+                    m._recover(name, 'blocky-db')()
+        self.assertIn(('docker', 'stop', 'blocky-db'), calls)
+        self.assertIn(('docker', 'rename', 'blocky-db', name), calls)
+
+    def test_ctrl_c_is_reported_without_a_traceback(self):
+        # Przerwanie klawiszem konczy sie czystym komunikatem i kodem wyjscia, nie tracebackiem.
+        with patch.object(m, 'main', side_effect=KeyboardInterrupt), \
+                patch.object(m.sys, 'stderr', io.StringIO()) as errors:
+            self.assertEqual(m.cli(), 1)
+        printed = errors.getvalue()
+        self.assertIn('Migracja przerwana', printed)
+        self.assertNotIn('Traceback', printed)
+
     def test_interrupted_recovery_leaves_no_container_under_the_canonical_name(self):
         # Sygnal w trakcie startu odzyskiwanego kontenera nie moze zostawic go pod
         # nazwa kanoniczna z --restart=unless-stopped: taki kontener wstalby sam po
         # restarcie hosta, zanim operator rozstrzygnie, co zrobic z odzyskiem.
-        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP),
+                    signal.getsignal(signal.SIGINT))
         self.addCleanup(signal.signal, signal.SIGTERM, previous[0])
         self.addCleanup(signal.signal, signal.SIGHUP, previous[1])
+        self.addCleanup(signal.signal, signal.SIGINT, previous[2])
         m.install_signal_handlers()
         name = 'blocky-db-before-20260101T000000000000Z'
         recorded = []
@@ -1139,7 +1237,52 @@ class MigrateTests(unittest.TestCase):
 
                 with patch.object(m.os, 'chown', side_effect=fake_chown):
                     next(step[2] for step in steps if step[0] == 'harden-owner')()
-        self.assertEqual(chowns, [(self.base, 0, 0), (self.base / 'config.yml', 0, 0)])
+        # Plik env z haslem bazy tez niesie sekret: jego wlasciciel musi byc root.
+        self.assertEqual(chowns, [(self.base, 0, 0), (self.base / 'config.yml', 0, 0),
+                                  (self.monitoring / 'mariadb.env', 0, 0)])
+
+    def test_foreign_owner_of_the_password_file_is_handover_to_root(self):
+        # Plik env z haslem bazy musi miec wlasciciela roota: inny uzytkownik hosta
+        # podmienilby plik albo odczytal sekret. Sama kontrola katalogu i config.yml
+        # tego sekretu nie pilnowala.
+        owners = {str(self.base): (0, 0), str(self.base / 'config.yml'): (0, 0),
+                  str(self.monitoring / 'mariadb.env'): (1234, 1234)}
+
+        def fake_owner_of(path):
+            return owners.get(str(path))
+
+        with patch.object(m, 'owner_of', side_effect=fake_owner_of), \
+                patch.object(m.os, 'geteuid', return_value=0):
+            with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                          volumes=('blocky_cache',)) as state:
+                steps = m.plan(state)
+                self.assertIn('harden-owner', [step[0] for step in steps])
+                chowns = []
+
+                def fake_chown(path, uid, gid):
+                    chowns.append((Path(path), uid, gid))
+
+                with patch.object(m.os, 'chown', side_effect=fake_chown):
+                    next(step[2] for step in steps if step[0] == 'harden-owner')()
+        self.assertEqual(chowns, [(self.monitoring / 'mariadb.env', 0, 0)])
+
+    def test_missing_password_file_is_not_handover_to_root(self):
+        # Pliku, ktorego nie ma, nie ma czego przekazywac: krok nie moze dotyczyc
+        # pliku env, ktorego nie ma na dysku.
+        with patch.object(m, 'owner_of', return_value=(1234, 1234)), \
+                patch.object(m.os, 'geteuid', return_value=0):
+            with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                          volumes=('blocky_cache',)) as state:
+                steps = m.plan(state)
+                chowns = []
+
+                def fake_chown(path, uid, gid):
+                    chowns.append((Path(path), uid, gid))
+
+                with patch.object(m.os, 'chown', side_effect=fake_chown):
+                    next(step[2] for step in steps if step[0] == 'harden-owner')()
+        self.assertFalse((self.monitoring / 'grafana.env').exists())
+        self.assertNotIn(self.monitoring / 'grafana.env', chowns)
 
     def test_owner_handover_needs_root(self):
         with self.env({'blocky': container('blocky', config_source=self.config_source)},

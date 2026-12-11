@@ -391,7 +391,8 @@ class UpdateTests(unittest.TestCase):
                  dns=(True, 'example.com: 1 rekord(ów) w odpowiedzi'), dns_after=None, pprof_backup=None,
                  create_failure_for=None, dump_content=None, restore_config_failure=False,
                  cp_failure_for=None, return_markers=False, stop_failure=False,
-                 stop_interrupt=False, rename_interrupt=False):
+                 stop_interrupt=False, rename_interrupt=False, stop_keyboard_interrupt=False,
+                 await_stopped_result=None):
         calls = []
         containers = {name: container(name) for name in u.SERVICES}
         failed = set()
@@ -402,6 +403,7 @@ class UpdateTests(unittest.TestCase):
         self.violations = []
         self.state_reads = 0
         self.backup_root_mode = None
+        self.await_stopped_calls = []
         # `docker rename` zmienia nazwę, ale identyfikator zostaje: po ID widać, gdzie
         # kontener jest naprawdę, nawet po przerwaniu w trakcie zmiany nazwy.
         ids = {name: containers[name]['Id'] for name in u.SERVICES}
@@ -473,6 +475,10 @@ class UpdateTests(unittest.TestCase):
                     # Sygnał w trakcie zatrzymywania: skrypt ma wejść w ścieżkę wycofania.
                     finishing[args[-1]] = 1
                     u.signal.getsignal(u.signal.SIGTERM)(u.signal.SIGTERM, None)
+                if stop_keyboard_interrupt:
+                    # Ctrl+C w trakcie zatrzymywania: skrypt ma wejść w ścieżkę wycofania.
+                    finishing[args[-1]] = 1
+                    raise KeyboardInterrupt()
             if args[0] == 'start' and args[1] in finishing:
                 # Start w trakcie zatrzymywania: usługa zostałaby zatrzymana.
                 self.violations.append(args[1])
@@ -497,6 +503,16 @@ class UpdateTests(unittest.TestCase):
             if ready_failure or (ready_failure_for == name and name not in failed):
                 failed.add(name)
                 raise RuntimeError('not ready')
+
+        # `await_stopped` sprawdza, czy kontener naprawdę się zatrzymał: bez niego start
+        # w trakcie zatrzymywania zostawiłby usługę zatrzymaną.
+        real_await_stopped = u.await_stopped
+
+        def fake_await_stopped(name, *args, **kwargs):
+            self.await_stopped_calls.append(name)
+            if await_stopped_result is not None:
+                return await_stopped_result
+            return real_await_stopped(name, *args, **kwargs)
 
         tags = releases or {'blocky': 'v1.2.4', 'prometheus': 'v1.2.4', 'grafana': 'v1.2.4'}
 
@@ -523,6 +539,7 @@ class UpdateTests(unittest.TestCase):
                  patch.object(u, 'require_free_space'), patch.object(u, 'prune_history'), \
                  patch.object(u, 'create_container', side_effect=fake_create), \
                  patch.object(u, 'ready', side_effect=fake_ready), \
+                 patch.object(u, 'await_stopped', side_effect=fake_await_stopped), \
                  patch.object(u, 'dns_status', side_effect=fake_dns_status), \
                  patch.object(u, 'harden_pprof', side_effect=fake_harden_pprof), \
                  patch.object(u, 'restore_config', side_effect=fake_restore_config), \
@@ -532,9 +549,9 @@ class UpdateTests(unittest.TestCase):
                         or ready_failure or ready_failure_for or expect_failure or rename_failure
                         or policy_failure or rollback_failure or cp_failure_for
                         or restore_config_failure or stop_failure or stop_interrupt
-                        or rename_interrupt):
+                        or rename_interrupt or stop_keyboard_interrupt):
                     with self.assertRaises((subprocess.CalledProcessError, RuntimeError, ValueError,
-                                           u.UpdateInterrupted)) as caught:
+                                           u.UpdateInterrupted, KeyboardInterrupt)) as caught:
                         u.run_update(args)
                     self.last_error = caught.exception
                 else:
@@ -1078,9 +1095,41 @@ class UpdateTests(unittest.TestCase):
         # Zatrzymanie jest w tej samej osłonie co kopiowanie danych: błąd demona nie może
         # zostawić usługi zatrzymanej ani utwardzonej konfiguracji na dysku.
         marker = Path('/tmp/config.yml.backup-test')
-        calls = self.simulate(stop_failure=True, pprof_backup=marker)
+        # Kontener naprawdę się zatrzymał, więc wolno go uruchomić ponownie.
+        calls = self.simulate(stop_failure=True, pprof_backup=marker, await_stopped_result=True)
         self.assertEqual(self.restored, [marker])
         self.assertIn(('start', 'blocky-db'), calls)
+
+    def test_failed_stop_waits_until_the_container_really_stops(self):
+        # Błąd demona przy zatrzymywaniu też może zostawić kontener zatrzymywający się:
+        # skrypt musi poczekać na zatrzymanie, zanim odważy się go uruchomić ponownie.
+        marker = Path('/tmp/config.yml.backup-test')
+        calls = self.simulate(stop_failure=True, pprof_backup=marker, await_stopped_result=True)
+        self.assertEqual(self.restored, [marker])
+        self.assertIn('blocky-db', self.await_stopped_calls)
+        self.assertIn(('start', 'blocky-db'), calls)
+
+    def test_container_that_does_not_stop_is_not_started_again(self):
+        # Kontener, który nie zatrzymał się w wyznaczonym czasie, nie może zostać
+        # uruchomiony ponownie: start w trakcie zatrzymywania zostawiłby usługę zatrzymaną.
+        marker = Path('/tmp/config.yml.backup-test')
+        with patch.object(u.sys, 'stderr', io.StringIO()) as errors:
+            calls = self.simulate(stop_failure=True, pprof_backup=marker, await_stopped_result=False)
+        self.assertNotIn(('start', 'blocky-db'), calls)
+        self.assertIn('nie uruchamiam go ponownie', errors.getvalue())
+
+    def test_keyboard_interrupt_during_stop_waits_until_the_container_really_stops(self):
+        # Ctrl+C w trakcie `docker stop` musi wejść w tę samą ścieżkę co sygnał:
+        # kontener musi naprawdę się zatrzymać, zanim zostanie uruchomiony ponownie.
+        marker = Path('/tmp/config.yml.backup-test')
+        calls = self.simulate(stop_keyboard_interrupt=True, pprof_backup=marker)
+        self.assertEqual(self.restored, [marker])
+        self.assertIn('blocky-db', self.await_stopped_calls)
+        self.assertIn(('start', 'blocky-db'), calls)
+        self.assertIsInstance(self.last_error, KeyboardInterrupt)
+        # Start w trakcie zatrzymywania zostawiłby usługę zatrzymaną.
+        self.assertEqual(self.violations, [])
+        self.assertGreater(self.state_reads, 0)
 
     def test_sigterm_during_stop_restarts_the_container_and_restores_the_config(self):
         marker = Path('/tmp/config.yml.backup-test')

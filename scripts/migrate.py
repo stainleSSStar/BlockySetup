@@ -52,7 +52,7 @@ WIDEN_ID_SQL = 'ALTER TABLE log_entries MODIFY id BIGINT NOT NULL AUTO_INCREMENT
 
 
 class MigrationInterrupted(BaseException):
-    """Migracja przerwana sygnalem (SIGTERM/SIGHUP).
+    """Migracja przerwana sygnalem (SIGTERM/SIGHUP/SIGINT).
 
     Wyjatek dziedziczy po BaseException, a nie po Exception: sciezki wycofania lapia
     `except BaseException`, a zwykly `except Exception` nie moze przeklac przerwania
@@ -73,14 +73,15 @@ def _interrupt(number, frame):
 
 
 def install_signal_handlers():
-    """SIGTERM i SIGHUP przerywaja migracje i uruchamiaja wycofanie.
+    """SIGTERM, SIGHUP i SIGINT przerywaja migracje i uruchamiaja wycofanie.
 
     Przerwanie w trakcie `docker rename` zostawiloby kontener pod nazwa kanoniczna
-    z `--restart=unless-stopped`, bez mozliwosci cofniecia odzysku.
+    z `--restart=unless-stopped`, bez mozliwosci cofniecia odzysku. SIGINT (Ctrl+C)
+    musi wejsc w te sama droge wycofania co pozostale sygnaly.
     """
     global _INTERRUPTED
     _INTERRUPTED = False
-    for number in (signal.SIGTERM, signal.SIGHUP):
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(number, _interrupt)
 
 
@@ -116,6 +117,30 @@ def require_local_docker():
 def container_state(name):
     code, output = run('inspect', name)
     return json.loads(output)[0] if code == 0 else None
+
+
+def container_name_by_id(container_id):
+    """Aktualna nazwa kontenera po ID (bez wiodacego '/'); None, gdy kontenera nie ma.
+
+    `docker rename` zmienia nazwe, ale zostawia identyfikator: po ID widac, czy kontener
+    zdazyl sie juz przemianowac, nawet gdy przerwanie wpadlo dokladnie w tym oknie.
+    """
+    if not container_id:
+        return None
+    code, output = run('inspect', '--format', '{{.Name}}', container_id)
+    if code != 0:
+        return None
+    name = output.strip().lstrip('/')
+    return name or None
+
+
+def owner_paths():
+    """Sciezki, ktorych wlascicielem musi byc root: katalog, config.yml i pliki env.
+
+    Katalog /opt/blocky, config.yml oraz pliki env z haslami bazy i Grafany musza nalezyc
+    do roota: inny uzytkownik hosta podmienilby je albo odczytal sekret.
+    """
+    return [BASE, BASE / 'config.yml', MONITORING / 'mariadb.env', MONITORING / 'grafana.env']
 
 
 def restart_policy(container):
@@ -206,8 +231,9 @@ def detect():
     # lokalni użytkownicy je przeczytają.
     state['base_mode'] = BASE.stat().st_mode & 0o777 if BASE.exists() else None
     # Wlasciciel plikow z haslem bazy musi byc rootem: inny uzytkownik hosta podmienilby
-    # config.yml mimo ciasnego trybu albo odczytal DSN z haslem.
-    state['owners'] = {str(path): owner_of(path) for path in (BASE, BASE / 'config.yml')}
+    # config.yml mimo ciasnego trybu albo odczytal DSN z haslem. Pliki env z haslami bazy
+    # i Grafany tez musza nalezyc do roota.
+    state['owners'] = {str(path): owner_of(path) for path in owner_paths()}
     config_path = BASE / 'config.yml'
     if config_path.exists():
         configure = load('configure')
@@ -377,9 +403,10 @@ def plan(state, bind_api_local=False, recover_data=False):
     owners = state.get('owners') or {}
     if os.geteuid() == 0:
         # Wlasciciel plikow z haslem bazy musi byc rootem: inny uzytkownik hosta podmienilby
-        # config.yml mimo ciasnego trybu albo odczytal DSN z haslem.
-        foreign = [path for path in (BASE, BASE / 'config.yml')
-                   if (owners.get(str(path)) or (0, 0)) != (0, 0)]
+        # config.yml mimo ciasnego trybu albo odczytal DSN z haslem. Pliki env z haslami
+        # bazy i Grafany niosa sekret takze — ich wlascicielem musi byc root.
+        foreign = [path for path in owner_paths()
+                   if path.exists() and (owners.get(str(path)) or (0, 0)) != (0, 0)]
         if foreign:
             steps.append(('harden-owner',
                           'przekaz wlasnosc plikow z haslem bazy rootowi: '
@@ -473,6 +500,9 @@ def _recover(retired, name):
         original = restart_policy(container)
         target = original if original != 'no' else 'unless-stopped'
         renamed = False
+        # Identyfikator zapamietujemy przed zmiana nazwy: po nim odnajdemy kontener,
+        # gdy przerwanie wpadnie w oknie miedzy `docker rename` a ustawieniem flagi.
+        container_id = container.get('Id')
         try:
             # Zmiana nazwy musi byc w tej samej oslonie co start: przerwanie po niej
             # zostawiloby kontener pod nazwa kanoniczna, bez mozliwosci cofniecia odzysku.
@@ -485,6 +515,11 @@ def _recover(retired, name):
             # wraca do stanu sprzed kroku razem z nazwą, pod którą go odzyskali.
             load('update').ready(name)
         except BaseException:
+            # Przerwanie wpadlo miedzy `docker rename` a ustawieniem flagi: wtedy flaga
+            # klamie, a nazwa kontenera jest nieznana. Ustalmy ja po ID — cudzego
+            # kontenera pod nazwa kanoniczna nie cofamy.
+            if not renamed:
+                renamed = container_name_by_id(container_id) == name
             # Zostawiamy stan jak zastany, żeby kolejne uruchomienie znów zaplanowało odzysk.
             # Polityka restartu wraca do wlasnej: archiwalny kontener z `unless-stopped` wstalby
             # sam po restarcie hosta, zanim operator rozstrzygnie, co zrobić z odzyskiem.
@@ -544,8 +579,9 @@ def _harden_permissions():
 def _handover_to_root(paths):
     """Przekaz wlasnosc plikow z haslem bazy rootowi.
 
-    Katalog /opt/blocky i config.yml niosa haslo bazy w DSN: ich wlascicielem musi byc
-    root, inaczej inny uzytkownik hosta podmienilby plik albo odczytal sekret.
+    Katalog /opt/blocky, config.yml oraz pliki env z haslami bazy i Grafany niosa sekret:
+    ich wlascicielem musi byc root, inaczej inny uzytkownik hosta podmienilby plik albo
+    odczytal sekret.
     """
     def action():
         for path in paths:
@@ -688,7 +724,7 @@ def report(state, steps, issues):
     config_mode = state['files'][str(BASE / 'config.yml')]
     print(f'  config.yml: {config_mode:04o}' if config_mode is not None else '  config.yml: brak')
     owners = state.get('owners') or {}
-    for path in (BASE, BASE / 'config.yml'):
+    for path in owner_paths():
         owner = owners.get(str(path))
         if owner is not None and owner != (0, 0):
             print(f'  uwaga: {path} nalezy do uid {owner[0]} (gid {owner[1]}), a powinno do roota')
@@ -807,10 +843,22 @@ def main():
     return 0
 
 
-if __name__ == '__main__':
+def cli():
+    """Punkt wejscia skryptu: blad i przerwanie koncza komunikatem, bez tracebacku.
+
+    Ctrl+C (SIGINT) nie moze zostawic migracji w polowce: wycofanie wykonuja sciezki
+    krokow (`except BaseException`), a tu zostaje tylko czysty komunikat i kod wyjscia.
+    """
     try:
-        sys.exit(main())
+        return main()
+    except KeyboardInterrupt:
+        print('Migracja przerwana (Ctrl+C); stan wycofany.', file=sys.stderr)
+        return 1
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError,
             MigrationInterrupted) as error:
         print(f'Migracja przerwana ({type(error).__name__}): {error}', file=sys.stderr)
-        sys.exit(1)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(cli())
