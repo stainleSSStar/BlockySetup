@@ -2,7 +2,9 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import types
@@ -23,7 +25,8 @@ REAL_DUMP = (b'-- MariaDB dump 11.4.13-MariaDB\n'
 
 
 def container(name, image=None, running=True, network='host', volume=None,
-             config_source='/opt/blocky/config.yml', env=None, mounts=None, labels=None):
+             config_source='/opt/blocky/config.yml', env=None, mounts=None, labels=None,
+             restart=None):
     image = image or {'blocky': 'ghcr.io/0xerr0r/blocky:v0.35.0', 'blocky-db': 'mariadb:11.4.13',
                       'blocky-prometheus': 'prom/prometheus:v3.5.0',
                       'blocky-grafana': 'grafana/grafana:12.1.1'}[name]
@@ -37,7 +40,10 @@ def container(name, image=None, running=True, network='host', volume=None,
     config = {'Image': image, 'Env': env or []}
     if labels is not None:
         config['Labels'] = labels
-    return {'Config': config, 'HostConfig': {'NetworkMode': network},
+    host_config = {'NetworkMode': network}
+    if restart is not None:
+        host_config['RestartPolicy'] = restart
+    return {'Config': config, 'HostConfig': host_config,
             'Mounts': mounts, 'State': {'Running': running}, 'Image': f'sha256:image-{name}'}
 
 
@@ -729,13 +735,20 @@ class MigrateTests(unittest.TestCase):
             return (1, '')
 
         self.recorded = recorded
-        with patch.object(m, 'BASE', self.base), patch.object(m, 'MONITORING', self.monitoring), \
-                patch.object(m, 'container_state', side_effect=lambda name: containers.get(name)), \
-                patch.object(m, 'run', side_effect=fake_run), \
-                patch.object(m, 'load', side_effect=lambda name: modules[name]), \
-                patch.object(m.os, 'geteuid', return_value=0 if root else 501), \
-                patch.object(m.sys, 'argv', list(argv)):
-            result = m.main()
+        # `migrate --apply` rejestruje obsluge sygnalow: stan globalny Pythona nie moze
+        # wyciec do nastepnych testow.
+        handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        try:
+            with patch.object(m, 'BASE', self.base), patch.object(m, 'MONITORING', self.monitoring), \
+                    patch.object(m, 'container_state', side_effect=lambda name: containers.get(name)), \
+                    patch.object(m, 'run', side_effect=fake_run), \
+                    patch.object(m, 'load', side_effect=lambda name: modules[name]), \
+                    patch.object(m.os, 'geteuid', return_value=0 if root else 501), \
+                    patch.object(m.sys, 'argv', list(argv)):
+                result = m.main()
+        finally:
+            signal.signal(signal.SIGTERM, handlers[0])
+            signal.signal(signal.SIGHUP, handlers[1])
         return result, recorded
 
     def test_preview_reports_the_plan_without_touching_the_host(self):
@@ -854,6 +867,322 @@ class MigrateTests(unittest.TestCase):
                            config_source=self.config_source)
         with self.env({'blocky': blocky}, volumes=('blocky_cache',)) as state:
             self.assertTrue(any('nieoczekiwany obraz' in issue for issue in m.blocking_issues(state)))
+
+
+
+    # --- T16: naprawa uprawnien przed startem kontenerow -----------------------------
+
+    def test_prepare_steps_are_separated_from_the_recovery_steps(self):
+        steps = [('harden-permissions', 'zamknij katalog', None),
+                 ('normalize-config-mode', 'ustaw tryb', None),
+                 ('harden-owner', 'przekaz wlasnosc', None),
+                 ('start-blocky-db', 'uruchom', None),
+                 ('recover-blocky', 'odzyskaj', None),
+                 ('harden-config', 'utwardz', None)]
+        prepared = [step[0] for step in m.prepare_steps(steps)]
+        recovery = [step[0] for step in m.recovery_steps(steps)]
+        self.assertEqual(prepared, ['harden-permissions', 'normalize-config-mode', 'harden-owner'])
+        self.assertEqual(recovery, ['start-blocky-db', 'recover-blocky'])
+        # Zbiory musza byc rozlacne: przygotowanie i odzysk wykluczaja sie,
+        # bo naprawa uprawnien ma wybiec przed startem kontenerow.
+        self.assertEqual(set(prepared) & set(recovery), set())
+
+    def test_permission_fix_runs_before_the_recovery(self):
+        # UID 100 w kontenerze nie odczyta config.yml o trybie 0600: kontener wstanie,
+        # ale nie osiagnie gotowosci, a naprawa uprawnien zaplanowana dopiero po odzysku
+        # nigdy by nie doszla do skutku.
+        (self.base / 'config.yml').chmod(0o600)
+        retired = 'blocky-before-20260101T000000000000Z'
+        recovered = container('blocky', image='ghcr.io/0xerr0r/blocky:v0.38.0',
+                             config_source=self.config_source)
+        containers = {retired: recovered}
+
+        def fake_run(command, **kwargs):
+            if command[:2] == ['docker', 'rename']:
+                containers[command[3]] = containers.pop(command[2])
+            return types.SimpleNamespace(returncode=0)
+
+        with patch.object(m.subprocess, 'run', side_effect=fake_run), \
+                patch.object(m, 'db_password_works', return_value=True), \
+                patch.object(m.os, 'chown'), \
+                patch.object(m.sys, 'stdout', io.StringIO()) as output, \
+                patch.object(m.sys, 'stderr', io.StringIO()):
+            self.run_main(('migrate.py', '--apply'),
+                          lock=types.SimpleNamespace(close=lambda: None), containers=containers)
+        printed = output.getvalue()
+        self.assertIn('== normalize-config-mode:', printed)
+        self.assertIn('== recover-blocky:', printed)
+        self.assertLess(printed.index('== normalize-config-mode:'),
+                        printed.index('== recover-blocky:'))
+
+    # --- T17: polityka restartu kontenera nie moze zginac -----------------------------
+
+    def test_restart_policy_is_read_from_the_container(self):
+        self.assertEqual(m.restart_policy({'HostConfig': {'RestartPolicy': {'Name': 'always'}}}),
+                         'always')
+        self.assertEqual(m.restart_policy({'HostConfig': {'RestartPolicy': {
+            'Name': 'on-failure', 'MaximumRetryCount': 3}}}), 'on-failure:3')
+        # Kontener bez zapisanej polityki (albo archiwalny z --restart=no) to `no`.
+        self.assertEqual(m.restart_policy({'HostConfig': {'NetworkMode': 'host'}}), 'no')
+        self.assertEqual(m.restart_policy({}), 'no')
+
+    def test_start_step_keeps_the_operator_restart_policy(self):
+        recorded = []
+
+        def fake_run(command, **kwargs):
+            recorded.append(tuple(command))
+            return types.SimpleNamespace(returncode=0)
+
+        with self.env({'blocky': container('blocky', config_source=self.config_source)}):
+            with patch.object(m.subprocess, 'run', side_effect=fake_run):
+                m._start('blocky-db', 'always')()
+        self.assertIn(('docker', 'update', '--restart=always', 'blocky-db'), recorded)
+        # Krok podnosi tylko `no` do `unless-stopped`; polityka operatora zostaje.
+        self.assertFalse(any('--restart=unless-stopped' in ' '.join(call) for call in recorded))
+
+    def test_start_step_restores_the_operator_policy_after_a_failure(self):
+        recorded = []
+
+        def fake_run(command, **kwargs):
+            recorded.append(tuple(command))
+            return types.SimpleNamespace(returncode=0)
+
+        with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                      ready_failure=True):
+            with patch.object(m.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaises(RuntimeError):
+                    m._start('blocky-db', 'always')()
+        # Kontener, ktory nie osiagnal gotowosci, wraca ze swoja polityka restartu.
+        self.assertIn(('docker', 'update', '--restart=always', 'blocky-db'), recorded)
+        self.assertNotIn(('docker', 'update', '--restart=no', 'blocky-db'), recorded)
+        self.assertIn(('docker', 'stop', 'blocky-db'), recorded)
+
+    def test_plan_keeps_the_restart_policy_of_a_stopped_container(self):
+        stopped = container('blocky-db', running=False, volume='blocky_db_data',
+                            restart={'Name': 'on-failure', 'MaximumRetryCount': 3})
+        recorded = []
+
+        def fake_run(command, **kwargs):
+            recorded.append(tuple(command))
+            return types.SimpleNamespace(returncode=0)
+
+        with self.env({'blocky': container('blocky', config_source=self.config_source),
+                       'blocky-db': stopped}, volumes=('blocky_cache', 'blocky_db_data')) as state:
+            action = next(step[2] for step in m.plan(state) if step[0] == 'start-blocky-db')
+            with patch.object(m.subprocess, 'run', side_effect=fake_run):
+                action()
+        self.assertIn(('docker', 'update', '--restart=on-failure:3', 'blocky-db'), recorded)
+
+    def test_recovery_keeps_the_operator_restart_policy(self):
+        name = 'blocky-db-before-20260101T000000000000Z'
+        retired = self.retired_db(name)
+        retired['HostConfig']['RestartPolicy'] = {'Name': 'always'}
+        recorded = []
+
+        def fake_run(command, **kwargs):
+            recorded.append(tuple(command))
+            return types.SimpleNamespace(returncode=0)
+
+        with self.env({name: retired}, volumes=('blocky_db_data',), retired=(name,)):
+            with patch.object(m.subprocess, 'run', side_effect=fake_run):
+                m._recover(name, 'blocky-db')()
+        self.assertIn(('docker', 'update', '--restart=always', 'blocky-db'), recorded)
+        self.assertFalse(any('--restart=unless-stopped' in ' '.join(call) for call in recorded))
+
+    def test_recovery_restores_the_operator_policy_after_a_failure(self):
+        name = 'blocky-db-before-20260101T000000000000Z'
+        retired = self.retired_db(name)
+        retired['HostConfig']['RestartPolicy'] = {'Name': 'always'}
+        recorded = []
+
+        def fake_run(command, **kwargs):
+            recorded.append(tuple(command))
+            if command[:2] == ['docker', 'start']:
+                raise subprocess.CalledProcessError(1, command)
+            return types.SimpleNamespace(returncode=0)
+
+        with self.env({name: retired}, volumes=('blocky_db_data',), retired=(name,)):
+            with patch.object(m.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    m._recover(name, 'blocky-db')()
+        # Polityka restartu wraca wlasna: archiwalny kontener z `unless-stopped`
+        # wstalby sam po restarcie hosta.
+        self.assertIn(('docker', 'update', '--restart=always', 'blocky-db'), recorded)
+        self.assertNotIn(('docker', 'update', '--restart=no', 'blocky-db'), recorded)
+        self.assertIn(('docker', 'rename', 'blocky-db', name), recorded)
+
+    # --- T18: przerwanie sygnalem nie zostawia kontenera bez powrotu ------------------
+
+    def test_signal_handlers_turn_sigterm_and_sighup_into_an_exception(self):
+        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        self.addCleanup(signal.signal, signal.SIGTERM, previous[0])
+        self.addCleanup(signal.signal, signal.SIGHUP, previous[1])
+        m.install_signal_handlers()
+        self.assertIs(signal.getsignal(signal.SIGTERM), m._interrupt)
+        self.assertIs(signal.getsignal(signal.SIGHUP), m._interrupt)
+        # Wyjatek musi wejsc w sciezki `except BaseException`, a nie `except Exception`.
+        self.assertTrue(issubclass(m.MigrationInterrupted, BaseException))
+        self.assertFalse(issubclass(m.MigrationInterrupted, Exception))
+        with self.assertRaises(m.MigrationInterrupted):
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+    def test_interrupted_recovery_leaves_no_container_under_the_canonical_name(self):
+        # Sygnal w trakcie startu odzyskiwanego kontenera nie moze zostawic go pod
+        # nazwa kanoniczna z --restart=unless-stopped: taki kontener wstalby sam po
+        # restarcie hosta, zanim operator rozstrzygnie, co zrobic z odzyskiem.
+        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        self.addCleanup(signal.signal, signal.SIGTERM, previous[0])
+        self.addCleanup(signal.signal, signal.SIGHUP, previous[1])
+        m.install_signal_handlers()
+        name = 'blocky-db-before-20260101T000000000000Z'
+        recorded = []
+
+        def fake_run(command, **kwargs):
+            recorded.append(tuple(command))
+            if command[:2] == ['docker', 'start']:
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            return types.SimpleNamespace(returncode=0)
+
+        with self.env({name: self.retired_db(name)}, volumes=('blocky_db_data',), retired=(name,)):
+            with patch.object(m.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaises(m.MigrationInterrupted):
+                    m._recover(name, 'blocky-db')()
+        # Powrot nazwy i zatrzymanie kontenera musza nastapic po przerwaniu.
+        self.assertIn(('docker', 'stop', 'blocky-db'), recorded)
+        self.assertLess(recorded.index(('docker', 'start', 'blocky-db')),
+                        recorded.index(('docker', 'rename', 'blocky-db', name)))
+        # Polityka wraca do wlasnej, wiec kontener nie zostaje z `unless-stopped`.
+        updates = [call for call in recorded if call[:2] == ('docker', 'update')]
+        self.assertEqual(updates[-1], ('docker', 'update', '--restart=no', 'blocky-db'))
+
+    def test_apply_installs_the_signal_handlers(self):
+        (self.base / 'config.yml').write_text(
+            'ports: {dns: 53, http: 4000}\n'
+            'blocking: {loading: {strategy: fast}}\n'
+            'queryLog: {type: mysql}\n')
+        installed = []
+        original = m.install_signal_handlers
+
+        def recording_install():
+            original()
+            installed.append((signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)))
+
+        with patch.object(m, 'install_signal_handlers', side_effect=recording_install), \
+                patch.object(m.os, 'chown'), \
+                patch.object(m.sys, 'stdout', io.StringIO()), \
+                patch.object(m.sys, 'stderr', io.StringIO()):
+            self.run_main(('migrate.py', '--apply'), lock=types.SimpleNamespace(close=lambda: None))
+        # SIGTERM i SIGHUP musza przerywac migracje i uruchamiac wycofanie.
+        self.assertEqual(installed, [(m._interrupt, m._interrupt)])
+
+    def test_preview_does_not_install_the_signal_handlers(self):
+        installed = []
+
+        def recording_install():
+            installed.append(True)
+
+        with patch.object(m, 'install_signal_handlers', side_effect=recording_install), \
+                patch.object(m.os, 'chown'), \
+                patch.object(m.sys, 'stdout', io.StringIO()), \
+                patch.object(m.sys, 'stderr', io.StringIO()):
+            self.run_main(('migrate.py',))
+        # Podglad niczego nie zmienia, wiec nie przechwytuje sygnalow.
+        self.assertEqual(installed, [])
+
+    # --- T19: zapis konfiguracji pod oslona wycofania -------------------------------
+
+    def test_harden_keeps_the_previous_configuration_when_the_mode_change_fails(self):
+        # Bledny tryb pliku musi cofnac tresc do poprzedniej: inaczej zostawialby nowa
+        # konfiguracje bez mozliwosci powrotu.
+        original = (self.base / 'config.yml').read_text()
+        blocky = container('blocky', image='ghcr.io/0xerr0r/blocky:v0.38.0',
+                           config_source=self.config_source)
+        real_chmod = configure.os.chmod
+
+        def failing_chmod(target, mode):
+            if Path(target) == self.base / 'config.yml':
+                raise PermissionError('brak uprawnien')
+            return real_chmod(target, mode)
+
+        with self.env({'blocky': blocky}, volumes=('blocky_cache',)) as state:
+            action = next(step[2] for step in m.plan(state) if step[0] == 'harden-config')
+            with patch.object(configure.os, 'chmod', side_effect=failing_chmod), \
+                    patch.object(m.sys, 'stderr', io.StringIO()):
+                with self.assertRaises(PermissionError):
+                    action()
+        self.assertEqual((self.base / 'config.yml').read_text(), original)
+        self.assertEqual(list(self.base.glob('config.yml.backup-*')), [])
+
+    # --- T30: wlasciciel plikow z haslem bazy musi byc rootem ------------------------
+
+    def test_owner_mismatch_is_reported_in_the_preview(self):
+        with patch.object(m, 'owner_of', return_value=(1234, 1234)):
+            with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                          volumes=('blocky_cache',)) as state:
+                with patch.object(m.sys, 'stdout', io.StringIO()) as output:
+                    m.report(state, m.plan(state), m.blocking_issues(state))
+        printed = output.getvalue()
+        self.assertIn('uid 1234', printed)
+        self.assertIn('powinno do roota', printed)
+
+    def test_foreign_owner_is_handover_to_root(self):
+        with patch.object(m, 'owner_of', return_value=(1234, 1234)), \
+                patch.object(m.os, 'geteuid', return_value=0):
+            with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                          volumes=('blocky_cache',)) as state:
+                steps = m.plan(state)
+                self.assertIn('harden-owner', [step[0] for step in steps])
+                chowns = []
+
+                def fake_chown(path, uid, gid):
+                    chowns.append((Path(path), uid, gid))
+
+                with patch.object(m.os, 'chown', side_effect=fake_chown):
+                    next(step[2] for step in steps if step[0] == 'harden-owner')()
+        self.assertEqual(chowns, [(self.base, 0, 0), (self.base / 'config.yml', 0, 0)])
+
+    def test_owner_handover_needs_root(self):
+        with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                      volumes=('blocky_cache',)) as state:
+            with patch.object(m.os, 'geteuid', return_value=501):
+                self.assertNotIn('harden-owner', [step[0] for step in m.plan(state)])
+
+    def test_owner_handover_reports_a_failure_without_aborting(self):
+        with patch.object(m, 'owner_of', return_value=(1234, 1234)), \
+                patch.object(m.os, 'geteuid', return_value=0):
+            with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                          volumes=('blocky_cache',)) as state:
+                action = next(step[2] for step in m.plan(state) if step[0] == 'harden-owner')
+                with patch.object(m.os, 'chown', side_effect=PermissionError('brak uprawnien')), \
+                        patch.object(m.sys, 'stderr', io.StringIO()) as errors:
+                    action()
+        # Brak mozliwosci przekazania wlasnosci nie moze przerwac migracji.
+        self.assertIn('nie udalo sie przekazac wlasnosci', errors.getvalue())
+
+    # --- T38: katalog ze zrzutem bazy zamkniety dla innych uzytkownikow --------------
+
+    def test_backup_root_is_closed_even_when_it_already_exists(self):
+        self.hardened()
+        containers, volumes = self.with_database()
+        backups = self.base / 'backups'
+        backups.mkdir(mode=0o755)
+        backups.chmod(0o755)
+        with self.env(containers, volumes=volumes, id_types=('int', 'int', 'bigint')) as state:
+            m.plan(state)[0][2]()
+        self.assertEqual(backups.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.dumps[0].parent.stat().st_mode & 0o777, 0o700)
+
+    def test_dump_directory_is_closed_even_under_a_restrictive_umask(self):
+        # `mkdir(mode=0o700)` podlega umaskowi procesu: przy umask 0400 katalog powstalby
+        # bez prawa odczytu dla wlasciciela. Tryb ustawiamy wiec jawnie.
+        self.hardened()
+        containers, volumes = self.with_database()
+        previous = os.umask(0o400)
+        self.addCleanup(os.umask, previous)
+        with self.env(containers, volumes=volumes, id_types=('int', 'int', 'bigint')) as state:
+            m.plan(state)[0][2]()
+        self.assertEqual((self.base / 'backups').stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.dumps[0].parent.stat().st_mode & 0o777, 0o700)
 
 
 if __name__ == '__main__':

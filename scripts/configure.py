@@ -33,6 +33,11 @@ QUERY_LOG_DEFAULTS = {
 # MariaDB na pustym wolumenie wymaga jednej z tych opcji; na zainicjowanym wolumenie są ignorowane.
 ROOT_OPTIONS = ("MARIADB_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD_FILE", "MARIADB_RANDOM_ROOT_PASSWORD",
                 "MARIADB_ALLOW_EMPTY_ROOT_PASSWORD")
+# Stan katalogu danych bazy MariaDB: "fresh" (katalog pusty — baza inicjalizuje się od zera
+# i wymaga opcji hasła root), "initialised" (dane już są, więc opcje root są ignorowane)
+# oraz "unknown" (nie da się stwierdzić — wymagamy root, chyba że operator odzyskuje
+# gotową bazę i sam to potwierdza stanem "initialised").
+DB_STATES = ("fresh", "initialised", "unknown")
 
 # `config.yml` musi być czytelny dla UID 100, którym w kontenerze działa Blocky (0600 wywala start),
 # a katalog nadrzędny zamknięty: plik niesie hasło bazy w DSN `queryLog.target`.
@@ -112,7 +117,13 @@ def write_env(path, values):
         raise
 
 
-def credentials(directory, require_root=False):
+def credentials(directory, require_root=False, db_state=None):
+    """Przygotuj pliki z hasłami bazy.
+
+    `db_state` opisuje stan katalogu danych MariaDB, a nie obecność kontenera: baza
+    inicjalizowana od zera wymaga opcji hasła root, a zainicjalizowana ją ignoruje.
+    `require_root` wymusza tę opcję niezależnie od stanu.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     db_path = directory / "mariadb.env"
     if db_path.exists():
@@ -120,7 +131,8 @@ def credentials(directory, require_root=False):
         if db.get("MARIADB_DATABASE") != "blocky" or db.get("MARIADB_USER") != "blocky":
             raise ValueError("Istniejący mariadb.env musi wskazywać bazę i użytkownika blocky")
         password = validated_password(db_path)
-        if require_root and not any(db.get(option) for option in ROOT_OPTIONS):
+        if (require_root or db_state in ("fresh", "unknown")) \
+                and not any(db.get(option) for option in ROOT_OPTIONS):
             raise ValueError("mariadb.env nie ma opcji hasła root (MARIADB_ROOT_PASSWORD, "
                              "MARIADB_RANDOM_ROOT_PASSWORD albo MARIADB_ALLOW_EMPTY_ROOT_PASSWORD); "
                              "nowy kontener na pustym wolumenie zakończy start błędem")
@@ -219,6 +231,13 @@ def write_with_backup(path, original, config):
     os.chmod(backup, 0o600)
     try:
         write_in_place(path, dump_config(config))
+        # Katalog zamykamy pierwszy: dopóki jest przechodni dla innych użytkowników, plik
+        # z hasłem bazy w DSN (0644, bo UID 100 musi go czytać) byłby dla nich czytelny.
+        # Tryby normalizujemy dopiero po udanym zapisie, ale w tej samej osłonie: błędny
+        # tryb musi cofnąć treść do poprzedniej, inaczej zostawiałby nową konfigurację
+        # bez możliwości powrotu.
+        os.chmod(path.parent, DIRECTORY_MODE)
+        os.chmod(path, CONFIG_MODE)
     except BaseException as error:
         # Przerwany zapis zostawia plik w nieznanym stanie: wracamy do treści sprzed zmiany.
         try:
@@ -228,11 +247,6 @@ def write_with_backup(path, original, config):
                           f"treści; kopia: {backup}") from error
         backup.unlink(missing_ok=True)
         raise
-    # Katalog zamykamy pierwszy: dopóki jest przechodni dla innych użytkowników, plik
-    # z hasłem bazy w DSN (0644, bo UID 100 musi go czytać) byłby dla nich czytelny.
-    # Tryby normalizujemy dopiero po udanym zapisie.
-    os.chmod(path.parent, DIRECTORY_MODE)
-    os.chmod(path, CONFIG_MODE)
     return backup
 
 
@@ -340,7 +354,11 @@ if __name__ == "__main__":
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--require-root", action="store_true",
-                        help="Wymagaj opcji hasła root w mariadb.env (nowy kontener na pustym wolumenie)")
+                        help="Wymagaj opcji hasła root w mariadb.env (niezależnie od stanu bazy)")
+    parser.add_argument("--db-state", choices=DB_STATES,
+                        help="Stan katalogu danych MariaDB: fresh (pusty — baza inicjalizuje się "
+                             "od zera i wymaga opcji hasła root), initialised (dane już są, więc "
+                             "opcje root są ignorowane) albo unknown (nie da się stwierdzić)")
     parser.add_argument("--blocky-version",
                         help="Wersja obrazu Blocky, który będzie używał tej konfiguracji")
     parser.add_argument("--bind-api-local", action="store_true",
@@ -349,7 +367,7 @@ if __name__ == "__main__":
     if args.mode == "config" and args.config is None:
         parser.error("tryb config wymaga --config")
     try:
-        password = credentials(args.directory, args.require_root)
+        password = credentials(args.directory, args.require_root, args.db_state)
         if args.mode == "config":
             backup = configure(args.config, password, args.blocky_version, args.bind_api_local)
             print(backup or "")

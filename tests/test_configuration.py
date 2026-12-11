@@ -349,5 +349,87 @@ class ConfigurationTests(unittest.TestCase):
                 configure.disable_pprof(path)
 
 
+
+    # --- T25: opcja hasla root zalezy od stanu katalogu danych, nie od kontenera ------
+
+    def test_root_option_is_required_for_a_fresh_data_directory(self):
+        # Stan katalogu danych, nie obecnosc kontenera: na pustym wolumenie baza
+        # inicjalizuje sie od zera i wymaga opcji hasla root.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "mariadb.env").write_text(
+                "MARIADB_DATABASE=blocky\nMARIADB_USER=blocky\nMARIADB_PASSWORD=old-secret\n")
+            with self.assertRaises(ValueError) as caught:
+                configure.credentials(folder, db_state="fresh")
+            self.assertIn("hasła root", str(caught.exception))
+            # Zainicjowany katalog danych ignoruje opcje root, wiec ich brak jest w porzadku.
+            self.assertEqual(configure.credentials(folder, db_state="initialised"), "old-secret")
+
+    def test_unknown_data_state_requires_the_root_option(self):
+        # Nie da sie stwierdzic stanu katalogu: wymagamy root, chyba ze operator
+        # potwierdzi stan jawnie.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "mariadb.env").write_text(
+                "MARIADB_DATABASE=blocky\nMARIADB_USER=blocky\nMARIADB_PASSWORD=old-secret\n")
+            with self.assertRaises(ValueError) as caught:
+                configure.credentials(folder, db_state="unknown")
+            self.assertIn("hasła root", str(caught.exception))
+
+    def test_root_option_satisfies_the_fresh_data_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "mariadb.env").write_text(
+                "MARIADB_DATABASE=blocky\nMARIADB_USER=blocky\nMARIADB_PASSWORD=old-secret\n"
+                "MARIADB_RANDOM_ROOT_PASSWORD=1\n")
+            self.assertEqual(configure.credentials(folder, db_state="fresh"), "old-secret")
+            self.assertEqual(configure.credentials(folder, db_state="unknown"), "old-secret")
+
+    def test_db_state_can_be_given_on_the_command_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "mariadb.env").write_text(
+                "MARIADB_DATABASE=blocky\nMARIADB_USER=blocky\nMARIADB_PASSWORD=old-secret\n")
+            failed = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/configure.py"), "credentials",
+                 "--directory", str(folder), "--db-state", "fresh"],
+                capture_output=True, text=True)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("hasła root", failed.stderr)
+            ok = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/configure.py"), "credentials",
+                 "--directory", str(folder), "--db-state", "initialised"],
+                capture_output=True, text=True)
+            self.assertEqual(ok.returncode, 0)
+            unknown_state = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/configure.py"), "credentials",
+                 "--directory", str(folder), "--db-state", "gdzie"],
+                capture_output=True, text=True)
+            self.assertEqual(unknown_state.returncode, 2)
+
+    # --- T19: tryb pliku zmieniamy w tej samej oslonie co tresc ---------------------
+
+    def test_failed_mode_change_restores_the_previous_content(self):
+        # Tryb pliku z haslem bazy zmieniamy w tej samej oslonie co zapis tresci:
+        # bledny tryb musi cofnac tresc do poprzedniej, inaczej zostawialby nowa
+        # konfiguracje bez mozliwosci powrotu.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            original = "ports: {dns: 53, http: 4000}\n"
+            path.write_text(original)
+            real_chmod = configure.os.chmod
+
+            def failing_chmod(target, mode):
+                if Path(target) == path:
+                    raise PermissionError("brak uprawnien")
+                return real_chmod(target, mode)
+
+            with patch.object(configure.os, "chmod", side_effect=failing_chmod):
+                with self.assertRaises(PermissionError):
+                    configure.configure(path, "abc123")
+            self.assertEqual(path.read_text(), original)
+            self.assertEqual(list(Path(tmp).glob("*.backup-*")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

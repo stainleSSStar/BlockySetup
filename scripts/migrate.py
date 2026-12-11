@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 
@@ -21,6 +22,9 @@ BASE = Path('/opt/blocky')
 MONITORING = BASE / 'monitoring'
 TARGET_BLOCKY_VERSION = 'v0.38.0'
 SERVICES = ('blocky', 'blocky-db', 'blocky-prometheus', 'blocky-grafana')
+# Kroki przygotowujace: naprawa uprawnien musi wybiec przed startem kontenerow,
+# bo UID 100 w kontenerze nie odczyta config.yml o trybie 0600.
+PREPARE_STEPS = ('harden-permissions', 'normalize-config-mode', 'harden-owner')
 VOLUMES = ('blocky_cache', 'blocky_db_data', 'blocky_prometheus_data', 'blocky_grafana_data')
 DATA_VOLUME = {'blocky': 'blocky_cache', 'blocky-db': 'blocky_db_data',
                'blocky-prometheus': 'blocky_prometheus_data', 'blocky-grafana': 'blocky_grafana_data'}
@@ -45,6 +49,39 @@ DATA_SERVICES = ('blocky-db', 'blocky-grafana')
 ID_TYPE_SQL = ("SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
                "AND TABLE_NAME = 'log_entries' AND COLUMN_NAME = 'id'")
 WIDEN_ID_SQL = 'ALTER TABLE log_entries MODIFY id BIGINT NOT NULL AUTO_INCREMENT'
+
+
+class MigrationInterrupted(BaseException):
+    """Migracja przerwana sygnalem (SIGTERM/SIGHUP).
+
+    Wyjatek dziedziczy po BaseException, a nie po Exception: sciezki wycofania lapia
+    `except BaseException`, a zwykly `except Exception` nie moze przeklac przerwania
+    w trakcie `docker start`.
+    """
+
+
+_INTERRUPTED = False
+
+
+def _interrupt(number, frame):
+    """Podnij przerwanie jako wyjatek; kolejny sygnal nie robi nic, zeby wycofanie szlo raz."""
+    global _INTERRUPTED
+    if _INTERRUPTED:
+        return
+    _INTERRUPTED = True
+    raise MigrationInterrupted(f'Przerwano sygnalem {signal.Signals(number).name}')
+
+
+def install_signal_handlers():
+    """SIGTERM i SIGHUP przerywaja migracje i uruchamiaja wycofanie.
+
+    Przerwanie w trakcie `docker rename` zostawiloby kontener pod nazwa kanoniczna
+    z `--restart=unless-stopped`, bez mozliwosci cofniecia odzysku.
+    """
+    global _INTERRUPTED
+    _INTERRUPTED = False
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, _interrupt)
 
 
 def load(name):
@@ -79,6 +116,24 @@ def require_local_docker():
 def container_state(name):
     code, output = run('inspect', name)
     return json.loads(output)[0] if code == 0 else None
+
+
+def restart_policy(container):
+    """Polityka restartu kontenera w skladni `docker update --restart=`."""
+    policy = (container.get('HostConfig') or {}).get('RestartPolicy') or {}
+    name = policy.get('Name') or 'no'
+    if name == 'on-failure' and policy.get('MaximumRetryCount'):
+        return f"on-failure:{policy['MaximumRetryCount']}"
+    return name
+
+
+def owner_of(path):
+    """(uid, gid) wlasciciela pliku albo None, gdy pliku nie ma."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_uid, info.st_gid
 
 
 def image_version(image):
@@ -131,7 +186,8 @@ def log_entries_id_type():
 
 def detect():
     state = {'containers': {}, 'volumes': {}, 'files': {}, 'retired': [], 'retired_containers': {},
-             'config': None, 'config_error': None, 'base_mode': None, 'log_entries_id_type': None}
+             'config': None, 'config_error': None, 'base_mode': None, 'log_entries_id_type': None,
+             'owners': {}}
     for name in SERVICES:
         state['containers'][name] = container_state(name)
     if state['containers']['blocky-db'] is not None:
@@ -149,6 +205,9 @@ def detect():
     # config.yml niesie hasło bazy w DSN, więc tryb samego katalogu decyduje, czy inni
     # lokalni użytkownicy je przeczytają.
     state['base_mode'] = BASE.stat().st_mode & 0o777 if BASE.exists() else None
+    # Wlasciciel plikow z haslem bazy musi byc rootem: inny uzytkownik hosta podmienilby
+    # config.yml mimo ciasnego trybu albo odczytal DSN z haslem.
+    state['owners'] = {str(path): owner_of(path) for path in (BASE, BASE / 'config.yml')}
     config_path = BASE / 'config.yml'
     if config_path.exists():
         configure = load('configure')
@@ -315,6 +374,17 @@ def plan(state, bind_api_local=False, recover_data=False):
                       f'ustaw tryb {BASE / "config.yml"} na {config_mode_target:04o} '
                       f'(teraz {config_mode:04o}; UID 100 w kontenerze musi go odczytać)',
                       _normalize_config_mode(config_mode_target)))
+    owners = state.get('owners') or {}
+    if os.geteuid() == 0:
+        # Wlasciciel plikow z haslem bazy musi byc rootem: inny uzytkownik hosta podmienilby
+        # config.yml mimo ciasnego trybu albo odczytal DSN z haslem.
+        foreign = [path for path in (BASE, BASE / 'config.yml')
+                   if (owners.get(str(path)) or (0, 0)) != (0, 0)]
+        if foreign:
+            steps.append(('harden-owner',
+                          'przekaz wlasnosc plikow z haslem bazy rootowi: '
+                          + ', '.join(str(path) for path in foreign),
+                          _handover_to_root(foreign)))
     live = {name for name in SERVICES if state['containers'][name] is not None}
     for name in SERVICES:
         container = state['containers'][name]
@@ -323,7 +393,7 @@ def plan(state, bind_api_local=False, recover_data=False):
         if container is not None and not container.get('State', {}).get('Running', True):
             steps.append((f'start-{name}',
                           f'uruchom zatrzymany kontener {name} i przywróć autostart (unless-stopped)',
-                          _start(name)))
+                          _start(name, restart_policy(container))))
     for name in SERVICES:
         if name in live:
             continue
@@ -367,6 +437,16 @@ def plan(state, bind_api_local=False, recover_data=False):
     return steps
 
 
+def prepare_steps(steps):
+    """Kroki przygotowujace kontenery: naprawa uprawnien wybiega przed startem.
+
+    Blocky dziala w kontenerze jako UID 100 i nie odczyta config.yml o trybie 0600:
+    kontener wstanie, ale nie osiagnie gotowosci, a krok naprawiajacy uprawnienia
+    zaplanowany dopiero po odzysku nigdy by nie doszedl do skutku.
+    """
+    return [step for step in steps if step[0] in PREPARE_STEPS]
+
+
 def recovery_steps(steps):
     """Kroki zmieniające stan kontenerów: odzysk i start zatrzymanych.
 
@@ -388,10 +468,17 @@ def _recover(retired, name):
             raise ValueError(f'{retired}: nieoczekiwany wolumen danych; nie odtwarzam')
         if name == 'blocky-db' and not _password_matches(container):
             raise ValueError(f'{retired}: hasło bazy różni się od mariadb.env; nie odtwarzam')
-        subprocess.run(['docker', 'rename', retired, name], check=True)
+        # Archiwalne kontenery maja --restart=no; odtworzone musi wstac po zaniku pradu.
+        # Inna polityka nalezy do operatora i musi przetrwac odzysk.
+        original = restart_policy(container)
+        target = original if original != 'no' else 'unless-stopped'
+        renamed = False
         try:
-            # Archiwalne kontenery mają --restart=no; odtworzone musi wstać po zaniku prądu.
-            subprocess.run(['docker', 'update', '--restart=unless-stopped', name], check=True)
+            # Zmiana nazwy musi byc w tej samej oslonie co start: przerwanie po niej
+            # zostawiloby kontener pod nazwa kanoniczna, bez mozliwosci cofniecia odzysku.
+            subprocess.run(['docker', 'rename', retired, name], check=True)
+            renamed = True
+            subprocess.run(['docker', 'update', f'--restart={target}', name], check=True)
             subprocess.run(['docker', 'start', name], check=True)
             # Start bez błędu nie znaczy zdrowa usługa: ten sam test gotowości co w `_start`.
             # Gotowość sprawdzamy w tej samej osłonie: kontener, który wstał, ale nie działa,
@@ -399,28 +486,31 @@ def _recover(retired, name):
             load('update').ready(name)
         except BaseException:
             # Zostawiamy stan jak zastany, żeby kolejne uruchomienie znów zaplanowało odzysk.
-            # Archiwalny kontener musi wrócić z --restart=no: z `unless-stopped` wstałby sam po
-            # restarcie hosta, zanim operator rozstrzygnie, co zrobić z odzyskiem.
-            subprocess.run(['docker', 'update', '--restart=no', name], check=False)
-            # Kontener, który wstał, ale nie osiągnął gotowości, zostaje zatrzymany: inaczej
-            # następny odzysk próbowałby go uruchomić ponownie i zakończył się błędem demona.
-            subprocess.run(['docker', 'stop', name], check=False)
-            subprocess.run(['docker', 'rename', name, retired], check=False)
+            # Polityka restartu wraca do wlasnej: archiwalny kontener z `unless-stopped` wstalby
+            # sam po restarcie hosta, zanim operator rozstrzygnie, co zrobić z odzyskiem.
+            if renamed:
+                subprocess.run(['docker', 'update', f'--restart={original}', name], check=False)
+                # Kontener, który wstał, ale nie osiągnął gotowości, zostaje zatrzymany: inaczej
+                # następny odzysk próbowałby go uruchomić ponownie i zakończył się błędem demona.
+                subprocess.run(['docker', 'stop', name], check=False)
+                subprocess.run(['docker', 'rename', name, retired], check=False)
             raise
     return action
 
 
-def _start(name):
+def _start(name, policy='no'):
     def action():
+        # Polityka operatora (`always`, `on-failure:N`) nie moze zniknac: krok podnosi tylko
+        # `no` do `unless-stopped`, bo zatrzymany kontener ma wstac po zaniku pradu.
+        target = policy if policy != 'no' else 'unless-stopped'
         try:
-            # Zatrzymany kontener z --restart=no (przerwany odzysk) nie wstanie po restarcie hosta.
-            subprocess.run(['docker', 'update', '--restart=unless-stopped', name], check=True)
+            subprocess.run(['docker', 'update', f'--restart={target}', name], check=True)
             subprocess.run(['docker', 'start', name], check=True)
             load('update').ready(name)
         except BaseException:
-            # Kontener, który nie osiągnął gotowości, wraca do stanu sprzed kroku: zatrzymany
-            # i bez autostartu, żeby kolejne uruchomienie znów zaplanowało jego start.
-            subprocess.run(['docker', 'update', '--restart=no', name], check=False)
+            # Kontener, ktory nie osiagnal gotowosci, wraca do stanu sprzed kroku: zatrzymany
+            # i ze swoja polityka restartu, zeby kolejne uruchomienie znow zaplanowalo jego start.
+            subprocess.run(['docker', 'update', f'--restart={policy}', name], check=False)
             subprocess.run(['docker', 'stop', name], check=False)
             raise
     return action
@@ -451,6 +541,28 @@ def _harden_permissions():
     return action
 
 
+def _handover_to_root(paths):
+    """Przekaz wlasnosc plikow z haslem bazy rootowi.
+
+    Katalog /opt/blocky i config.yml niosa haslo bazy w DSN: ich wlascicielem musi byc
+    root, inaczej inny uzytkownik hosta podmienilby plik albo odczytal sekret.
+    """
+    def action():
+        for path in paths:
+            owner = owner_of(path)
+            if owner is None or owner == (0, 0):
+                continue
+            try:
+                os.chown(path, 0, 0)
+            except PermissionError:
+                print(f'  {path}: nie udalo sie przekazac wlasnosci rootowi '
+                      f'(wlasciciel uid {owner[0]}); uprawnienia pozostaja bez zmian',
+                      file=sys.stderr)
+                continue
+            print(f'  {path}: wlasciciel uid {owner[0]} -> root')
+    return action
+
+
 def db_password_works(password):
     """Sprawdź hasło z mariadb.env względem żywej bazy.
 
@@ -478,12 +590,15 @@ def _harden(version, bind_api_local=False):
         else:
             print('  ostrzeżenie: brak działającej bazy — hasła z mariadb.env nie da się zweryfikować',
                   file=sys.stderr)
-        backup = configure.configure(BASE / 'config.yml', password, version, bind_api_local)
-        print(f'  kopia konfiguracji: {backup}' if backup else '  konfiguracja bez zmian')
-        blocky = container_state('blocky')
-        if blocky is None:
-            return
+        backup = None
         try:
+            # Zapis nowej tresci musi byc w tej samej oslonie co walidacja: przerwanie
+            # miedzy nimi zostawiloby utwardzona konfiguracje bez restartu Blocky.
+            backup = configure.configure(BASE / 'config.yml', password, version, bind_api_local)
+            print(f'  kopia konfiguracji: {backup}' if backup else '  konfiguracja bez zmian')
+            blocky = container_state('blocky')
+            if blocky is None:
+                return
             image = blocky['Config']['Image']
             subprocess.run(['docker', 'run', '--rm', '--network', 'host',
                             '--mount', f'type=bind,src={BASE / "config.yml"},dst=/app/config.yml,readonly',
@@ -516,10 +631,14 @@ def _safety_dump():
     """
     update = load('update')
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
-    BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
+    # `mkdir(mode=...)` dziala tylko przy tworzeniu katalogu i podlega umaskowi procesu:
+    # istniejacy katalog 0755 zostalby przechodni dla innych uzytkownikow. Tryb ustawiamy
+    # wiec jawnie: katalog ze zrzutem bazy ma byc zamkniety dla wszystkich poza rootem.
+    BACKUP_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(BACKUP_ROOT, 0o700)
     directory = BACKUP_ROOT / f'pre-migrate-{stamp}'
     directory.mkdir(mode=0o700)
+    os.chmod(directory, 0o700)
     dump = directory / 'mariadb.sql'
     # Znacznik zakresu piszemy przed zrzutem: przerwany zrzut zostawi katalog, który sam
     # restore.sh rozpozna jako niekompletną kopię i odmówi użycia go do odtworzenia.
@@ -568,6 +687,11 @@ def report(state, steps, issues):
     print(f'  katalog {BASE}: {base_mode:04o}' if base_mode is not None else f'  katalog {BASE}: brak')
     config_mode = state['files'][str(BASE / 'config.yml')]
     print(f'  config.yml: {config_mode:04o}' if config_mode is not None else '  config.yml: brak')
+    owners = state.get('owners') or {}
+    for path in (BASE, BASE / 'config.yml'):
+        owner = owners.get(str(path))
+        if owner is not None and owner != (0, 0):
+            print(f'  uwaga: {path} nalezy do uid {owner[0]} (gid {owner[1]}), a powinno do roota')
     print(f'  zachowane kontenery: {", ".join(state["retired"]) or "brak"}')
     if state['config']:
         config = state['config']
@@ -620,6 +744,9 @@ def main():
         lock = load('retention').acquire_lock()
         if lock is None:
             raise ValueError('Inna aktualizacja BlockySetup już działa; nic nie zmieniono')
+        # SIGTERM i SIGHUP musza wejsc w sciezke wycofania: przerwanie po `docker rename`
+        # zostawiloby kontener pod nazwa kanoniczna z `--restart=unless-stopped`.
+        install_signal_handlers()
     try:
         # Zdalny demon sprawdzamy przed kontrolą zegara: `--ensure-deps` potrafi doinstalować
         # pakiety, a hosta nie wolno zmieniać, jeśli w ogóle nie sterujemy tą maszyną.
@@ -640,6 +767,20 @@ def main():
             return 1 if issues else 0
         if issues:
             raise ValueError('Wykryto nieznany stan; nic nie zmieniono')
+        # Uprawnienia naprawiamy przed startem kontenerow: UID 100 w kontenerze nie odczyta
+        # config.yml o trybie 0600, wiec kontener nigdy by nie osiagnal gotowosci, a naprawa
+        # uprawnien zaplanowana dopiero po odzysku nigdy by nie doszla do skutku.
+        prepared = prepare_steps(steps)
+        for step_id, description, action in prepared:
+            print(f'== {step_id}: {description}')
+            action()
+        if prepared:
+            state = detect()
+            issues = blocking_issues(state, args.recover_data)
+            if issues:
+                raise ValueError('Wykryto nieznany stan po naprawie uprawnien; nic wiecej nie zmieniono')
+            steps = plan(state, args.bind_api_local, args.recover_data)
+            report(state, steps, issues)
         # Odzysk i start zmieniają stan kontenerów, a wersja odzyskanego Blocky bywa
         # w pierwszym planie nieznana: te kroki idą pierwsze, a potem planujemy resztę
         # na nowo wykrytym stanie (w tej samej blokadzie).
@@ -669,6 +810,7 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError,
+            MigrationInterrupted) as error:
         print(f'Migracja przerwana ({type(error).__name__}): {error}', file=sys.stderr)
         sys.exit(1)
