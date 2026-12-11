@@ -289,9 +289,15 @@ przeczytają hasła bazy z DSN. Sama baza jest wystawiona tylko na `127.0.0.1:33
 
 **Właściciel `/opt/blocky` i `config.yml` musi być rootem** — nie tylko tryb pliku, ale i to, kto
 nim posiada. Inny właściciel podmieniłby plik przed startem kontenera albo odczytał DSN z
-hasłem bazy, mimo ciasnego trybu katalogu. Instalator sprawdza to **bezwarunkowo, w każdym
-trybie i przed pierwszą zmianą**: przy obcym właścicielu kończy się błędem
-(`/opt/blocky musi należeć do roota`). `migrate.sh` w takiej sytuacji planuje krok
+hasłem bazy, mimo ciasnego trybu katalogu. Kontrola działa **przed utworzeniem kontenerów**, ale
+nie przed pierwszą zmianą na hoście: wcześniej instalator uruchamia `time-sync.sh --ensure-deps`
+(może doinstalować pakiety zegara), włącza Dockera (`systemctl enable --now docker`), tworzy
+`/opt/blocky/monitoring` i ustawia `chmod 0700 /opt/blocky`. Przy obcym właścicielu instalator
+kończy się błędem (`/opt/blocky należy do <kto>, a musi należeć do roota (plik z hasłem bazy).`)
+— te wcześniejsze kroki pozostają wykonane. `config.yml` jest zapisywany i dostaje tryb 0644
+przed kontrolą własnego właściciela. Tryb `--units-only` w ogóle nie dotyka `/opt/blocky`, więc
+tej kontroli nie wykonuje. Własność **repozytorium** (`require_root_owned_paths`) sprawdzana
+jest jako pierwsza, przed jakąkolwiek zmianą. `migrate.sh` przy obcym właścicielu planuje krok
 **`harden-owner`**, który przekazuje własność `/opt/blocky` i `config.yml` rootowi. Ten sam
 wymóg dotyczy plików z hasłami: `mariadb.env` i `grafana.env` powinny należeć do roota
 i mieć tryb 0600.
@@ -338,7 +344,10 @@ więc równoległa aktualizacja kończy się odmową bez zmian.
 Plan zawiera też krok `start-NAZWA` dla kontenera, który istnieje, ale nie działa (np. odzysk
 przerwany między zmianą nazwy a startem, z `--restart=no`). `--apply` uruchamia go, przywraca
 autostart `unless-stopped` i czeka na gotowość. Jeśli kontener zatrzymałeś celowo, sprawdź plan
-przed wykonaniem.
+przed wykonaniem. Kroków `start-blocky-db` i `recover-blocky-db` plan **nie zawiera**, dopóki na
+wolumenie `blocky_db_data` działa kontener archiwalny `blocky-db-before-DATA`: dwie MariaDB na
+jednym katalogu danych się wykluczają, więc migracja odmawia i wypisuje, który kontener trzyma
+wolumen.
 
 Krok `widen-log-entries-id` poszerza kolumnę `log_entries.id` z `INT` do `BIGINT`. Blocky tworzy ją
 jako `INT AUTO_INCREMENT` i sam nigdy jej nie poszerza, a retencja kasuje wiersze bez resetowania
@@ -357,7 +366,8 @@ docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky
 ```
 
 Skrypt **odmawia** automatycznej zmiany przy nieznanym stanie (obcy obraz Blocky, inna sieć,
-brak wolumenu `blocky_cache`, wolumen bazy bez kontenera i bez zachowanego kontenera, hasło
+brak wolumenu `blocky_cache`, wolumen bazy bez kontenera i bez zachowanego kontenera, działający
+kontener archiwalny na wolumenie bazy, hasło
 zachowanego kontenera inne niż w `mariadb.env`, zbyt szerokie uprawnienia `mariadb.env`
 lub `grafana.env`, uszkodzony lub nieparsowalny `config.yml`) i wypisuje powód.
 Kontener `blocky` utworzony przez `update.sh` ma referencję obrazu po identyfikatorze i etykietę
@@ -447,6 +457,29 @@ silnika bazy na istniejącym katalogu danych jest nieodwracalne — nie podstawi
 Ta sama zasada obowiązuje teraz w `install.sh`: bez `--recover-data` instalator odmawia
 automatycznego odtworzenia kontenera bazy z zachowanego kontenera — dlatego w kroku 2 powyżej
 uruchamiamy instalator właśnie z tą flagą.
+
+Odzysk w `install.sh` zatrzymuje działające kontenery archiwalne na wolumenie, **wyłącza im
+autostart** (`docker update --restart=no`; niepowodzenie kończy się odmową) i zapisuje ich nazwy
+w dzienniku odzysku `/opt/blocky/.db-recovery-stopped.tmp`. Dziennik zostaje na dysku do
+wycofania: przy błędzie albo przerwaniu wycofanie podnosi archiwa z powrotem — najpierw
+wyłączając autostart nowemu `blocky-db`, żeby dwa kontenery nie wstały na jednym wolumenie —
+i przywraca im `unless-stopped`. Nazwy, których nie udało się podnieść, zostają w dzienniku, żeby
+następny przebieg dokończył odzysk. Po udanej instalacji dziennik znika, a archiwa zostają
+zatrzymane z wyłączonym autostartem: archiwum z ręcznie ustawionym `--restart always` wstałoby po
+restarcie demona obok nowej bazy.
+
+Dwa stany pokrewne, których powyższa procedura nie obejmuje:
+
+- **Kontener `blocky-db` istnieje, ale jest zatrzymany** (np. po przerwanej instalacji wycofanie
+  zatrzymało świeży kontener i wyłączyło mu autostart). Instalator traktuje go jak zwykły
+  kontener do wymiany: zachowuje go pod nazwą `blocky-db-before-DATA` z wyłączonym autostartem
+  i tworzy nowy na tym samym wolumenie, z obrazu zatrzymanego kontenera (bez podnoszenia wersji
+  silnika). `--recover-data` nie jest tu potrzebne.
+- **Na wolumenie działa kontener archiwalny `blocky-db-before-DATA`** (wycofanie podniosło go
+  z powrotem), a `blocky-db` nie ma albo jest zatrzymany. Instalator odmawia: port 3307 jest
+  zajęty przez kontener bazy BlockySetup — zatrzymaj archiwum przed instalacją
+  (`docker stop NAZWA_ARCHIWUM`). `migrate.sh` w tym stanie też odmawia i nie planuje kroków
+  `start-blocky-db` ani `recover-blocky-db`.
 
 ## Aktualizacja istniejącego środowiska
 
@@ -661,11 +694,21 @@ obowiązującego po odtworzeniu (ze środowiska kontenera tylko wtedy, gdy pliku
 odczytać; źródło hasła skrypt wypisuje), a pusty schemat — zero tabel — kończy się błędem,
 chyba że podasz `--allow-empty-schema`. Przed usunięciem schematu skrypt wymaga też, żeby
 zrzut zawierał tabelę `log_entries`, jeśli żywa baza ją ma: odtworzenie kopii bez historii
-DNS nie może przejść jako sukces. Liczy się **definicja** tabeli — zrzut musi zawierać
-`CREATE TABLE log_entries` (ewentualnie `CREATE TABLE IF NOT EXISTS log_entries`); komentarz
-`-- CREATE TABLE log_entries (...)` ani sama instrukcja `INSERT` definicji nie zastępują.
-Bez definicji skrypt kończy pracę błędem, a `--allow-missing-log-entries` omija tę bramkę:
-skrypt wypisuje ostrzeżenie, że historia DNS zniknie z bazy, i odtwarza mimo to.
+DNS nie może przejść jako sukces. Liczy się **definicja** tabeli w schemacie `blocky` — zrzut
+musi zawierać `CREATE TABLE log_entries` (ewentualnie `CREATE TABLE IF NOT EXISTS log_entries`).
+Komentarze SQL (`--` do końca linii i `/* … */`, także wieloliniowe) są przed dopasowaniem
+usuwane, więc definicja w komentarzu się nie liczy; sama instrukcja `INSERT` definicji nie
+zastępuje. O schemacie decyduje ostatnie `USE` przed definicją, a zrzut bez żadnego `USE`
+importujemy do `blocky`. Definicja `log_entries` w **innym** schemacie nie unieważnia definicji
+w `blocky`, ale sama nie wystarcza. Dwie definicje w `blocky` albo definicja, której schematu nie
+da się ustalić, oznaczają odmowę — także z `--allow-missing-log-entries`, bo nie wiadomo, która
+definicja trafi do odtworzonego schematu.
+Bez definicji w `blocky` skrypt kończy pracę błędem, a `--allow-missing-log-entries` omija tę
+bramkę: skrypt wypisuje ostrzeżenie, że historia DNS zniknie z bazy, i odtwarza mimo to.
+Po imporcie skrypt sprawdza w odtworzonej bazie (`information_schema.tables`), czy tabela
+`blocky.log_entries` naprawdę jest: brak tabeli albo nieczytelna odpowiedź kończy pracę błędem
+i zostawia Blocky zatrzymany ze ścieżką zrzutu bezpieczeństwa. Ta kontrola jest pomijana, gdy
+użyto `--allow-missing-log-entries` — tabela i tak zniknie.
 Kopia katalogu danych `blocky-db-data` nie jest używana przez `restore.sh` — to surowa
 kopia na wypadek ręcznego odzysku (opis: „Aktualizacja istniejącego środowiska");
 `blocky-grafana-data` jest używana przez `--grafana`.
@@ -673,9 +716,12 @@ kopia na wypadek ręcznego odzysku (opis: „Aktualizacja istniejącego środowi
 Przed importem bazy skrypt zatrzymuje Blocky i wykonuje **zrzut bezpieczeństwa** bieżącego stanu
 do `/opt/blocky-backups/pre-restore-DATA/` (katalog 0700; `mariadb.sql.scope` powstaje najpierw jako
 `incomplete`). Nieudany zrzut albo brak znacznika `-- Dump completed on` kończy pracę bez importu
-i z uruchomionym Blocky. **Nieudany import zostawia Blocky zatrzymany** — baza może być częściowo
-odtworzona, a start na niepełnych tabelach utrudniłby powrót; skrypt wypisuje wtedy ścieżkę zrzutu
-bezpieczeństwa i polecenie powrotu
+i z uruchomionym Blocky. Po `docker stop blocky` skrypt czeka, aż kontener naprawdę się zatrzyma
+(`State.Running` = `false`, budżet 30 s) — `docker stop` wraca, gdy kontener jest dopiero w trakcie
+zatrzymywania. Brak potwierdzenia przerywa pracę **przed** importem: baza pozostaje nietknięta,
+a Blocky nie jest uruchamiany automatycznie. **Nieudany import zostawia Blocky zatrzymany** — baza
+może być częściowo odtworzona, a start na niepełnych tabelach utrudniłby powrót; skrypt wypisuje
+wtedy ścieżkę zrzutu bezpieczeństwa i polecenie powrotu
 (`bash restore.sh --backup /opt/blocky-backups/pre-restore-DATA --database --yes`).
 
 Katalog bezpieczeństwa zawiera też `mariadb.env` opisujący **żywą** bazę w chwili zrzutu: w trybie
@@ -696,20 +742,40 @@ Po udanym odtworzeniu bazy skrypt porównuje hasło z `/opt/blocky/monitoring/ma
 odtworzonej bazy. Gdy się różnią, a `config.yml` ma sekcję `queryLog`, skrypt **nie uruchamia
 Blocky** i kończy pracę błędem z instrukcją naprawy — zamiast zostawiać usługę z DSN-em, który nie
 zapisuje historii DNS. Odtworzona para `config.yml` + `mariadb.env` zostaje wtedy na miejscu.
+Sekcję `queryLog` skrypt rozpoznaje parserem YAML, więc zapis `"queryLog":` (poprawny YAML) też
+uruchamia tę kontrolę; gdy obecności sekcji nie da się ustalić, skrypt odmawia i nie uruchamia
+Blocky.
 
-Nieudany import w trybie `--all` cofa parę `config.yml` + `mariadb.env` do kopii sprzed odtworzenia,
-więc `/opt/blocky` znów opisuje bazę, którą opisuje zrzut bezpieczeństwa. Przed operacją na bazie
+Nieudany import w trybie `--all` cofa parę `config.yml` + `mariadb.env` do kopii sprzed odtworzenia
+**zanim** podniesie Blocky'ego z powrotem — proces ma czytać pliki, które wróciły na dysk, a nie te
+z odtwarzanej kopii. Przed operacją na bazie
 skrypt rozróżnia cztery stany kontenera `blocky` — działa, zatrzymany, nie ma go albo stan nieznany —
 i nieznany stan przerywa odtwarzanie, zamiast uznawać go za „zatrzymany". Przerwanie skryptu albo
 błąd przed rozpoczęciem importu podnosi Blocky z powrotem; po rozpoczęciu importu Blocky zostaje
-zatrzymany, a skrypt wypisuje polecenie `docker start blocky`.
+zatrzymany, a skrypt wypisuje polecenie `docker start blocky`. Przed każdym `docker start blocky`
+skrypt czeka na faktyczne zatrzymanie kontenera (to samo okno zatrzymywania, co wyżej); bez
+potwierdzenia Blocky zostaje zatrzymany, a komunikat mówi, że DNS pozostaje wyłączony.
 
 Odtworzenie wolumenu Grafany ma cztery kroki: kopia trafia do `.restore-tmp` i tam dostaje
 właściciela z obrazu kontenera (dzięki temu działają też kopie zrobione `docker cp` bez `-a`), stare
 dane jadą do `.restore-old`, nowe zajmują ich miejsce samymi `rename`, a Grafana startuje — dopiero
 potwierdzone `/api/health` pozwala usunąć `.restore-old`. Jeśli Grafana nie wstanie albo podmiana
-się wyłoży, skrypt wraca do `.restore-old`. Pozostałości `.restore-old` albo `.restore-tmp`
-z przerwanego odtwarzania zatrzymują kolejną próbę: mogą być jedyną ocalałą kopią danych.
+się wyłoży, skrypt wraca do `.restore-old`. Przebieg podmiany zapisują na wolumenie dwa znaczniki:
+`.restore-phase` (stare dane leżą w całości w `.restore-old`) i `.restore-commit` (podmiana
+dokończona) — po nich przerwany skrypt wie, czy ma dokończyć, czy wycofać. Pozostałości
+`.restore-old`, `.restore-tmp`, `.restore-phase` albo `.restore-commit` z przerwanego odtwarzania
+zatrzymują kolejną próbę: mogą być jedyną ocalałą kopią danych.
+
+Przed podmianą skrypt musi znać stan kontenera `blocky-grafana`: działa, zatrzymany albo stan
+nieznany — nieznany stan (błąd `docker inspect`) przerywa odtwarzanie **zanim** cokolwiek zmieni
+na wolumenie, bo „nieznany" to nie „zatrzymany". Kontener celowo zatrzymany przed odtwarzaniem
+zostaje zatrzymany także po nim. Po zatrzymaniu Grafany skrypt sprawdza, czy wolumen jest wolny:
+inny kontener, który go trzyma, albo błąd `docker ps` / `docker inspect` przerywa podmianę — nic
+na wolumenie nie zostaje zmienione, a komunikat wypisuje nazwę trzymającego. Powrót do
+`.restore-old` następuje wyłącznie po potwierdzonym zatrzymaniu Grafany i potwierdzonym wolnym
+wolumenie; gdy powrót się nie powiedzie, `.restore-old` zostaje, a **Grafana nie jest uruchamiana**
+— na wolumenie leżałyby dane, których nie da się cofnąć. Uzgodnienie wolumenu po przerwaniu
+wykonuje się co najwyżej raz na przebieg.
 
 Odtworzenie konfiguracji przywraca parę `config.yml` + `monitoring/mariadb.env` z chwili kopii, więc DSN
 `queryLog` znów niesie hasło z tamtej kopii. Jeśli żywa baza ma już inne hasło, Blocky wstanie, ale
@@ -739,10 +805,26 @@ w `/app/config.yml` — inaczej odtwarzałby plik, którego Blocky nie używa. P
 (INT/TERM) cofa parę `config.yml` + `mariadb.env` razem, tak samo jak błąd zapisu, a po udanym
 zapisie tryb pliku wraca do 0644 (katalog 0700).
 
+Przed odtworzeniem pary skrypt sprawdza jej **spójność**: hasło z DSN w `config.yml` kopii musi
+się zgadzać z `MARIADB_PASSWORD` w `monitoring/mariadb.env` kopii. Niespójna para oznaczałaby, że
+po odtworzeniu Blocky dostałby DSN, który nic nie zapisuje, więc skrypt odmawia, zanim cokolwiek
+zmieni i zanim ruszy import bazy. Porównywane jest **wyłącznie hasło** — użytkownik, host, port
+i nazwa bazy w DSN nie są sprawdzane, więc kopia z innym hostem czy portem, ale tym samym hasłem,
+przejdzie kontrolę. Gdy z `config.yml` nie da się odczytać hasła DSN (sekcja `queryLog` jest
+obecna, ale hasła nie ma), skrypt odmawia: nie potrafi potwierdzić spójności pary. Hasło może
+zawierać `@` — separatorem jest ostatni `@` w DSN, tak jak bierze go sterownik bazy. Na hoście bez
+PyYAML skrypt rozpoznaje sekcję skanem tekstowym, który widzi też klucze w cudzysłowach
+(`"queryLog":`, `"target":`); w trybie `--config` porównanie portów jest wtedy niemożliwe, więc
+skrypt wymaga `--yes`.
+
 Przed importem skrypt **usuwa schemat `blocky`** (`DROP DATABASE IF EXISTS blocky`, a gdy zrzut nie
 zawiera `CREATE DATABASE` — zakłada pusty): import na istniejący schemat zostawiłby tabele i wiersze,
-których nie ma w kopii. Nieudane usunięcie schematu kończy pracę z uruchomionym Blocky'm i bez
-importu; nieudane ponowne utworzenie zostawia Blocky zatrzymany i wskazuje zrzut bezpieczeństwa.
+których nie ma w kopii. Błąd klienta przy `DROP` nie mówi, czy schemat zniknął, więc skrypt sprawdza
+`information_schema.schemata`: schemat **jest** → nic nie zaimportowano, para wraca na miejsce,
+a Blocky jest podnoszony z powrotem; schemat **zniknął** → baza jest zniszczona, więc Blocky
+zostaje zatrzymany, a skrypt wskazuje zrzut bezpieczeństwa; stanu **nie da się ustalić** → Blocky
+nie jest uruchamiany automatycznie, a komunikat podaje polecenie ręcznego sprawdzenia. Nieudane
+ponowne utworzenie schematu zostawia Blocky zatrzymany i wskazuje zrzut bezpieczeństwa.
 
 Zrzut bez znacznika końca (`-- Dump completed on`) jest traktowany jako ucięty: `restore.sh`
 odmawia, chyba że podasz `--allow-incomplete-dump`. Kopia `blocky-grafana-data` musi zawierać
@@ -757,8 +839,9 @@ nigdy by nie zadziałała, bo provisioning tworzy dwa datasource. Częściowej u
 porównanie nie wykrywa. Kontrolę rozmiaru stosuje wyłącznie wtedy, gdy liczb wierszy nie da
 się odczytać. W pierwszym przypadku skrypt wraca do `.restore-old`, a legalna kompakcja bazy
 go nie wywołuje. Skrypt wymaga lokalnego Dockera i programu `python3`: `--config` potrzebuje
-PyYAML (porównanie sekcji `ports`), a `--grafana` tylko modułu `sqlite3` z biblioteki
-standardowej.
+PyYAML (porównanie sekcji `ports`), `--database` — `python3` **i** PyYAML (bramka DSN i parser
+zrzutu; brak któregokolwiek kończy pracę odmową przed pierwszą zmianą), a `--grafana` tylko modułu
+`sqlite3` z biblioteki standardowej.
 
 ## Wdrożenie na produkcji — procedura
 
@@ -802,8 +885,12 @@ PY
    kopiuje przed zmianą ich obrazów sam `update.sh`.
    Gdy kontener nie zna hasła root (starsze instalacje z `MARIADB_RANDOM_ROOT_PASSWORD`), zrzut
    wykonuje właściciel bazy: `docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD"
-   mariadb-dump -u blocky --single-transaction blocky' > "$DATA/mariadb.sql"` — `scope` zostaje
-   `blocky-only`.
+   mariadb-dump -u blocky --single-transaction blocky' > "$DATA/mariadb.sql"` — taki zrzut nie
+   zawiera procedur, zdarzeń ani wyzwalaczy, więc w pliku `scope` wpisz
+   **`blocky-only-no-routines`** (dokładnie tę wartość zapisuje `update.sh` dla zrzutu właściciela).
+   `blocky-only` zarezerwuj dla zrzutu roota wykonanego z `--routines`. `restore.sh` ostrzega
+   o niepełnym zakresie tylko dla `blocky-only-no-routines`, więc kopia oznaczona jako
+   `blocky-only` nie dostanie ostrzeżenia, mimo że procedur nie zawiera.
 
 2. Obejrzyj plan: `bash migrate.sh` (nic nie zmienia, także zegara) i `bash update.sh --check`
    (wymaga działających czterech kontenerów).
@@ -982,7 +1069,9 @@ w `/opt/docker-engine-backups/DATA/` (tylko root). To kopia konfiguracji, nie da
 ani plików DEB do automatycznego downgrade. Pakiety mogą zrestartować daemon i kontenery,
 co powoduje krótką przerwę DNS. Skrypt sprawdza działanie silnika, gotowość czterech usług
 BlockySetup i powrót wcześniej działających **usług BlockySetup** (tej samej czwórki). Nie
-uruchamia kontenerów, które były zatrzymane przed aktualizacją. Wspólna blokada zapobiega
+uruchamia kontenerów, które były zatrzymane przed aktualizacją. Gdy stanu usługi nie da się
+potwierdzić (`docker inspect` zwraca błąd), skrypt sprawdza jej gotowość, ale **nie** zgłasza
+sukcesu: kończy się kodem 1 także wtedy, gdy sonda gotowości przeszła. Wspólna blokada zapobiega
 równoczesnemu uruchomieniu aktualizacji silnika i kontenerów. Gdy `apt-get install` się nie powiedzie, skrypt **próbuje
 ponownie uruchomić demona** (nieudany `postinst` mógł go zatrzymać) i, o ile demon odpowiada,
 **przywraca wcześniej działające usługi BlockySetup**; bez odpowiedzi demona kończy się
