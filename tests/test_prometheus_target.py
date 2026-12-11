@@ -36,7 +36,7 @@ BLOCK_TEMPLATE = """scrape_configs:
       - targets: ['127.0.0.1:9090']
 """
 
-# Lista inline z dwoma celami — drugiego nie wolno zgubić przy renderowaniu.
+# Lista inline z dwoma celami — drugi cel to druga instancja Blocky.
 MULTI_TEMPLATE = """scrape_configs:
   - job_name: blocky
     static_configs:
@@ -45,6 +45,56 @@ MULTI_TEMPLATE = """scrape_configs:
     static_configs:
       - targets: ['127.0.0.1:9090']
 """
+
+# Komentarz po nazwie zadania: nie wolno zepsuć renderowania ani maski.
+COMMENTED_TEMPLATE = """scrape_configs:
+  - job_name: blocky  # glowna instancja
+    static_configs:
+      - targets: ['127.0.0.1:4000']
+  - job_name: prometheus
+    static_configs:
+      - targets: ['127.0.0.1:9090']
+"""
+
+# Komentarz wewnątrz listy blokowej: maska nie może zostawić za sobą surowego YAML-a.
+BLOCK_COMMENT_TEMPLATE = """scrape_configs:
+  - job_name: blocky
+    static_configs:
+      - targets:
+        # pierwszy cel
+        - '127.0.0.1:4000'
+        - '10.0.0.7:4000'
+"""
+
+# Komentarz z nawiasem kwadratowym: stary parser zachłannie brał go za część listy.
+BRACKET_COMMENT_TEMPLATE = """scrape_configs:
+  - job_name: blocky
+    static_configs:
+      - targets: ['127.0.0.1:4000']  # patrz [uwaga]
+"""
+
+# Dwa zadania o tej samej nazwie: bierzemy pierwsze, drugie zostaje nietkniete.
+TWO_JOBS_TEMPLATE = """scrape_configs:
+  - job_name: blocky
+    static_configs:
+      - targets: ['127.0.0.1:4000']
+  - job_name: blocky
+    static_configs:
+      - targets: ['10.0.0.7:4000']
+"""
+
+
+def yaml_parses(text):
+    """Czy tekst jest poprawnym YAML-em (albo brak PyYAML — wtedy nie oceniamy)."""
+    try:
+        import yaml
+    except ImportError:
+        return True
+    try:
+        yaml.safe_load(text)
+    except yaml.YAMLError:
+        return False
+    return True
 
 
 class RenderTests(unittest.TestCase):
@@ -88,12 +138,82 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn('127.0.0.1:4000', rendered)
         self.assertIn("- targets: ['127.0.0.1:9090']", rendered)
 
-    def test_additional_targets_are_not_dropped(self):
+    def test_whole_target_list_is_replaced(self):
+        # Zadanie ma scrapeować jeden adres z ports.http: pozostałe cele na starym
+        # adresie zostałyby w pliku i nigdy nie zniknęłyby.
         rendered = prometheus_target.render(MULTI_TEMPLATE, '192.168.1.5:4000')
-        self.assertIn("- targets: ['192.168.1.5:4000', '10.0.0.7:4000']", rendered)
-        self.assertEqual(prometheus_target.blocky_target(rendered), '192.168.1.5:4000')
-        self.assertEqual(prometheus_target.blocky_targets(rendered),
-                         ['192.168.1.5:4000', '10.0.0.7:4000'])
+        self.assertIn("- targets: ['192.168.1.5:4000']", rendered)
+        self.assertNotIn('10.0.0.7:4000', rendered)
+        self.assertEqual(prometheus_target.blocky_targets(rendered), ['192.168.1.5:4000'])
+
+    def test_whole_block_style_list_is_replaced(self):
+        rendered = prometheus_target.render(BLOCK_TEMPLATE, '192.168.1.5:4000')
+        self.assertEqual(prometheus_target.blocky_targets(rendered), ['192.168.1.5:4000'])
+        self.assertNotIn('10.0.0.7:4000', rendered)
+
+    def test_comment_after_job_name_does_not_break_render(self):
+        # Komentarz za `job_name` nie może ukryć zadania — inaczej instalator przerywa
+        # wdrożenie, bo nie ma czego podmienić.
+        rendered = prometheus_target.render(COMMENTED_TEMPLATE, '192.168.1.5:4000')
+        self.assertIn("- targets: ['192.168.1.5:4000']", rendered)
+        self.assertIn('# glowna instancja', rendered)
+        self.assertEqual(prometheus_target.blocky_targets(rendered), ['192.168.1.5:4000'])
+
+    def test_comment_after_job_name_does_not_break_the_mask(self):
+        masked = prometheus_target.mask_blocky_target(COMMENTED_TEMPLATE)
+        self.assertTrue(yaml_parses(masked), masked)
+        self.assertEqual(prometheus_target.blocky_targets(masked), [])
+
+    def test_mask_of_a_list_with_a_comment_is_valid_yaml(self):
+        masked = prometheus_target.mask_blocky_target(BLOCK_COMMENT_TEMPLATE)
+        self.assertTrue(yaml_parses(masked), masked)
+        self.assertEqual(prometheus_target.blocky_targets(masked), [])
+
+    def test_mask_covers_every_target_list_of_the_job(self):
+        # Dwa zestawy `static_configs` w zadaniu blocky: maska musi wyczyścić oba,
+        # inaczej adres z ports.http wypłynąłby jako dryf plików monitoringu.
+        text = ("scrape_configs:\n  - job_name: blocky\n    static_configs:\n"
+                "      - targets: ['127.0.0.1:4000']\n"
+                "      - targets: ['10.0.0.7:4000']\n")
+        masked = prometheus_target.mask_blocky_target(text)
+        self.assertTrue(yaml_parses(masked), masked)
+        self.assertEqual(prometheus_target.blocky_targets(masked), [])
+
+    def test_only_the_first_job_of_that_name_is_touched(self):
+        rendered = prometheus_target.render(TWO_JOBS_TEMPLATE, '192.168.1.5:4000')
+        self.assertIn("- targets: ['192.168.1.5:4000']", rendered)
+        self.assertIn("- targets: ['10.0.0.7:4000']", rendered)
+
+    def test_inline_targets_ignore_a_comment_with_a_bracket(self):
+        # Stary parser brał zachłannie do ostatniego `]`, więc komentarz z nawiasem
+        # zamieniał cel w śmieci i zgłaszał fałszywy rozjazd.
+        self.assertEqual(
+            prometheus_target._inline_targets("- targets: ['127.0.0.1:4000']  # patrz [uwaga]"),
+            ['127.0.0.1:4000'])
+        self.assertEqual(
+            prometheus_target.blocky_targets(BRACKET_COMMENT_TEMPLATE), ['127.0.0.1:4000'])
+
+    def test_inline_targets_keep_an_ipv6_address(self):
+        self.assertEqual(prometheus_target._inline_targets("- targets: ['[::1]:4000']"),
+                         ['[::1]:4000'])
+
+
+class ComparisonTests(unittest.TestCase):
+    def test_the_whole_list_is_compared(self):
+        # Adres z ports.http bywa drugim celem na liście: sama pierwsza pozycja
+        # nie może zgłaszać rozjazdu.
+        text = ("scrape_configs:\n  - job_name: blocky\n    static_configs:\n"
+                "      - targets: ['10.0.0.7:4000', '192.168.1.5:4000']\n")
+        self.assertTrue(prometheus_target.targets_match(text, '192.168.1.5:4000'))
+        self.assertFalse(prometheus_target.targets_match(text, '127.0.0.1:4000'))
+
+    def test_a_missing_target_is_a_drift(self):
+        text = ("scrape_configs:\n  - job_name: blocky\n    static_configs:\n"
+                "      - targets: ['10.0.0.7:4000']\n")
+        self.assertFalse(prometheus_target.targets_match(text, '192.168.1.5:4000'))
+
+    def test_no_targets_at_all_is_a_drift(self):
+        self.assertFalse(prometheus_target.targets_match('scrape_configs: []\n', '127.0.0.1:4000'))
 
 
 class EndpointTests(unittest.TestCase):
@@ -165,6 +285,28 @@ class CommandTests(unittest.TestCase):
         with contextlib.redirect_stderr(stderr):
             self.assertEqual(prometheus_target.main(args + ['--check']), 0)
         self.assertEqual(stderr.getvalue(), '')
+
+    def test_check_compares_the_whole_target_list(self):
+        # Endpoint jest drugim celem na liście: check nie może zgłaszać rozjazdu.
+        self.output.write_text(TEMPLATE.replace("['127.0.0.1:4000']",
+                                                "['10.0.0.7:4000', '192.168.1.5:4000']"))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = prometheus_target.main(['--config', str(self.config), '--output', str(self.output),
+                                           '--check'])
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.getvalue(), '')
+
+    def test_check_lists_every_deployed_target(self):
+        self.output.write_text(TEMPLATE.replace("['127.0.0.1:4000']",
+                                                "['10.0.0.7:4000', '192.168.2.2:4000']"))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = prometheus_target.main(['--config', str(self.config), '--output', str(self.output),
+                                           '--check'])
+        self.assertEqual(code, 1)
+        self.assertIn('10.0.0.7:4000', stderr.getvalue())
+        self.assertIn('192.168.2.2:4000', stderr.getvalue())
 
     def test_render_writes_in_place_with_mode_0644(self):
         inode = self.output.stat().st_ino

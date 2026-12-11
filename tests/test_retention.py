@@ -206,16 +206,48 @@ class RetentionTests(unittest.TestCase):
             self.assertFalse((root / 'config.yml.pre-restore-20260101T000000Z').exists())
             self.assertFalse((root / 'mariadb.env.pre-restore-20260101T000000Z').exists())
 
-    def test_safety_dirs_cover_the_monitoring_backup(self):
-        # Katalog z kopią monitoringu z instalacji (`monitoring.pre-install-*`) musi być
-        # sprzątany razem z katalogami bezpieczeństwa.
+    def test_safety_dirs_leave_the_monitoring_backup_to_the_config_rule(self):
+        # Katalog z kopią monitoringu z instalacji (`monitoring.pre-install-*`) leży w katalogu
+        # instalacji, a nie w katalogu kopii bezpieczeństwa — reguła `--safety-dirs` nie może go
+        # ruszać, bo nigdy by go tam nie znalazła.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'monitoring.pre-install-20260101T000000Z').mkdir()
             (root / 'pre-restore-20260102T000000Z').mkdir()
-            removed = r.prune_named(root, (r.SAFETY_DIR, r.MONITORING_BACKUP), 1)
-            self.assertEqual(removed, [str(root / 'monitoring.pre-install-20260101T000000Z')])
+            removed = r.prune_named(root, r.SAFETY_DIR, 1)
+            self.assertEqual(removed, [])
+            self.assertTrue((root / 'monitoring.pre-install-20260101T000000Z').exists())
             self.assertTrue((root / 'pre-restore-20260102T000000Z').exists())
+
+    def test_cli_safety_dirs_ignore_the_monitoring_backup(self):
+        # Ta sama kopia monitoringu w katalogu instalacji podlega retencji (sprzątana przez
+        # regułę kopii konfiguracji), a ta sama nazwa w katalogu kopii bezpieczeństwa
+        # zostaje nietknięta — reguła `--safety-dirs` jej nie szuka.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = str(root / 'lock')
+            install = root / 'install'
+            install.mkdir()
+            (install / 'config.yml.backup-20260101T000000Z').write_text('x')
+            (install / 'monitoring.pre-install-20260102T000000Z').mkdir()
+            safety = root / 'safety'
+            safety.mkdir()
+            (safety / 'monitoring.pre-install-20260101T000000Z').mkdir()
+            (safety / 'pre-restore-20260103T000000Z').mkdir()
+            argv = ['retention.py',
+                    '--config-backups', str(install), '--keep-config-backups', '1',
+                    '--safety-dirs', str(safety), '--keep-safety', '1']
+            original = r.acquire_lock
+            with patch.object(r, 'acquire_lock', lambda: original(lock)), \
+                    patch.object(r.sys, 'argv', argv), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                r.main()
+            # Reguła kopii konfiguracji sprząta oba wzorce w katalogu instalacji, zostawiając nowszy.
+            self.assertFalse((install / 'config.yml.backup-20260101T000000Z').exists())
+            self.assertTrue((install / 'monitoring.pre-install-20260102T000000Z').exists())
+            # Reguła katalogów bezpieczeństwa nie rusza kopii monitoringu.
+            self.assertTrue((safety / 'monitoring.pre-install-20260101T000000Z').exists())
+            self.assertTrue((safety / 'pre-restore-20260103T000000Z').exists())
 
     def test_cli_prunes_the_new_patterns_and_keeps_the_newest(self):
         with tempfile.TemporaryDirectory() as tmp:

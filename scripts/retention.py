@@ -33,7 +33,8 @@ SAFETY_DIR = re.compile(r"^pre-(?:restore|migrate)-(\d{8}T\d{6,18}Z)$")
 # żaden dotychczasowy wzorzec ich nie obejmował, więc rosły bez limitu.
 CONFIG_RESTORE_COPY = re.compile(r"^(?:config\.yml|mariadb\.env)\.pre-restore-(\d{8}T\d{6,18}Z)$")
 # install.sh odkłada kopię monitoringu jako katalog `monitoring.pre-install-*` w katalogu
-# instalacji — reguła katalogów bezpieczeństwa go nie widziała, więc zrósł bez limitu.
+# instalacji — obejmuje go reguła kopii konfiguracji (`--config-backups`), bo leży obok
+# `config.yml`, a nie w katalogu kopii bezpieczeństwa.
 MONITORING_BACKUP = re.compile(r"^monitoring\.pre-install-(\d{8}T\d{6,18}Z)$")
 
 
@@ -196,8 +197,9 @@ def main():
                                                     args.keep_config_backups, args.dry_run)
         if args.safety_dirs is not None:
             # Katalog kopii monitoringu (`monitoring.pre-install-*`) leży w katalogu
-            # instalacji, więc wzór pasuje do obu reguł: znajdziemy go tam, gdzie jest.
-            report["safety_dirs"] = prune_named(args.safety_dirs, (SAFETY_DIR, MONITORING_BACKUP),
+            # instalacji, a nie w katalogu kopii bezpieczeństwa — sprząta go reguła
+            # kopii konfiguracji (`--config-backups`), więc tutaj go nie ruszamy.
+            report["safety_dirs"] = prune_named(args.safety_dirs, SAFETY_DIR,
                                                 args.keep_safety, args.dry_run)
     finally:
         if lock is not None:

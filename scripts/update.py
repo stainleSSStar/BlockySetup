@@ -335,7 +335,8 @@ def prune_history(args):
         # obejmuje też pliki z hasłem, które zostawia restore.sh (`config.yml.pre-restore-*`,
         # `monitoring/mariadb.env.pre-restore-*`), oraz katalog `monitoring.pre-install-*`
         # z instalatora — dokładnie tak, jak robi to retention.py z linii poleceń.
-        # Wzorca `MONITORING_BACKUP` nie ma już w retention.py — nie wolno na nim polegać.
+        # Wzorzec `MONITORING_BACKUP` należy do reguły kopii konfiguracji w retention.py;
+        # `getattr` jest tylko zabezpieczeniem na wypadek, gdyby stała zniknęła z modułu.
         config_patterns = (retention.CONFIG_BACKUP, retention.CONFIG_RESTORE_COPY)
         monitoring_backup = getattr(retention, 'MONITORING_BACKUP', None)
         if monitoring_backup is not None:

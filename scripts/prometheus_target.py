@@ -7,13 +7,17 @@ być scrapowany, a statystyki znikają bez żadnego błędu. Instalator renderuj
 plik z szablonu repo, a aktualizator ostrzega, gdy wdrożony cel przestał pasować do
 konfiguracji.
 
+Zadanie `blocky` ma jeden cel: adres z `ports.http`. Renderer podmienia CAŁĄ listę celów
+zadania (nie tylko pierwszy element), a porównanie obejmuje całą listę — inaczej pozostałe
+cele zostałyby na starym adresie, a `--check` zgłaszałby rozjazd, którego sam nie umiałby
+naprawić. Komentarze i pozostałe zadania pliku zostają bez zmian.
+
 Cel zadania `blocky` czytamy z YAML (`static_configs`), bo poprzednia analiza wiersza nie
 widziała listy blokowej (`- targets:` z elementami w kolejnych wierszach) ani drugiego celu na
 liście inline. Adres IPv6 trzeba podać w nawiasach — `fd00::5:4000` nie jest poprawnym celem.
 """
 import argparse
 from pathlib import Path
-import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -73,6 +77,37 @@ def _yaml_targets(text):
     return None
 
 
+def _strip_comment(text):
+    """Tekst bez komentarza końcowego — cudzysłowy chronią `#` wewnątrz wartości.
+
+    Cytat zaczyna wartość tylko na początku tokenu: `it's` nie jest cudzysłowem,
+    a `#` zaczyna komentarz tylko po odstępie (tak jak w YAML).
+    """
+    quote = None
+    for index, char in enumerate(text):
+        if quote:
+            if char == quote:
+                quote = None
+            continue
+        if char in '"\'' and (index == 0 or text[index - 1] in ' \t[],{:-'):
+            quote = char
+            continue
+        if char == '#' and (index == 0 or text[index - 1] in ' \t'):
+            return text[:index].strip()
+    return text.strip()
+
+
+def _job_name(line):
+    """Nazwa zadania z wiersza `- job_name: ...` — bez komentarza i bez cudzysłowów."""
+    _, _, value = line.partition(':')
+    text = value.strip()
+    if text[:1] in ('"', "'"):
+        quote = text[0]
+        end = text.find(quote, 1)
+        return text[1:end] if end > 0 else text[1:]
+    return _strip_comment(text)
+
+
 def _job_bounds(lines):
     """(pierwszy wiersz, wiersz za końcem) zadania `blocky`; None, gdy pliku go nie ma."""
     start = None
@@ -80,8 +115,7 @@ def _job_bounds(lines):
         stripped = line.strip()
         if not stripped.startswith('- job_name:'):
             continue
-        name = stripped.split(':', 1)[1].strip().strip('\'"')
-        if name == BLOCKY_JOB:
+        if _job_name(stripped) == BLOCKY_JOB:
             start = index
             break
     if start is None:
@@ -94,54 +128,104 @@ def _job_bounds(lines):
     return start, end
 
 
-def _targets_region(text):
-    """Pozycja listy celów zadania `blocky` w tekście pliku.
+def _inline_targets(line):
+    """Elementy listy celów zapisanej w jednym wierszu: `['a', 'b']`.
 
-    Zwraca słownik z wierszem `- targets:`, trybem zapisu ('inline' albo 'block'), wierszami
-    elementów listy i wcięciem wiersza `- targets:`; None, gdy zadania nie ma.
+    Lista bywa zakomentowana albo zawiera adres IPv6 w nawiasach (`['[::1]:4000']`),
+    dlatego parsujemy ją znak po znaku: nawiasy wewnątrz cudzysłowów nie zamykają listy,
+    a komentarz za listą nie jest jej częścią.
+    """
+    text = _strip_comment(line)
+    start = text.find('[')
+    if start < 0:
+        return []
+    items = []
+    current = []
+    depth = 1
+    quote = None
+    index = start + 1
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == quote:
+                if quote == "'" and text[index + 1:index + 2] == "'":
+                    current.append("''")
+                    index += 2
+                    continue
+                quote = None
+            else:
+                current.append(char)
+            index += 1
+            continue
+        if char in '"\'':
+            quote = char
+            index += 1
+            continue
+        if char == '[':
+            depth += 1
+            current.append(char)
+        elif char == ']':
+            depth -= 1
+            if depth == 0:
+                items.append(''.join(current))
+                break
+            current.append(char)
+        elif char == ',' and depth == 1:
+            items.append(''.join(current))
+            current = []
+        else:
+            current.append(char)
+        index += 1
+    else:
+        # Niezamknięta lista — nie mamy pewności, gdzie się kończy.
+        return []
+    return [item.strip().strip('\'"') for item in items if item.strip()]
+
+
+def _item_target(line):
+    """Cel z wiersza listy blokowej: `- '127.0.0.1:4000'`."""
+    text = _strip_comment(line.strip())
+    if text.startswith('- '):
+        text = text[2:]
+    return text.strip().strip('\'"')
+
+
+def _targets_regions(text):
+    """Listy celów zadania `blocky` w tekście pliku.
+
+    Zwraca listę słowników z wierszem `- targets:`, trybem zapisu ('inline' albo 'block'),
+    wierszami elementów listy i wcięciem wiersza `- targets:`; pusta lista, gdy zadania nie ma.
     """
     lines = text.splitlines(keepends=True)
     bounds = _job_bounds(lines)
     if bounds is None:
-        return None
+        return []
     start, end = bounds
+    regions = []
     for index in range(start, end):
         stripped = lines[index].strip()
         if not stripped.startswith('- targets:'):
             continue
         indent = len(lines[index]) - len(lines[index].lstrip())
-        inline = stripped[len('- targets:'):].strip()
+        value = _strip_comment(stripped[len('- targets:'):])
         items = []
-        if not inline:
+        if not value:
             # Lista blokowa: elementy leżą w wierszach poniżej, zawsze wciętych głębiej.
+            # Komentarz nie kończy listy, więc zbieramy elementy także po nim.
             probe = index + 1
             while probe < end:
-                candidate = lines[probe]
-                stripped = candidate.strip()
-                if not stripped.startswith('- '):
+                candidate = lines[probe].strip()
+                if not candidate or candidate.startswith('#'):
+                    probe += 1
+                    continue
+                if len(lines[probe]) - len(lines[probe].lstrip()) <= indent:
                     break
-                if len(candidate) - len(candidate.lstrip()) <= indent:
+                if not candidate.startswith('- '):
                     break
                 items.append(probe)
                 probe += 1
-        return {'line': index, 'inline': bool(inline), 'items': items, 'indent': indent}
-    return None
-
-
-def _inline_targets(line):
-    """Elementy listy celów zapisanej w jednym wierszu: `['a', 'b']`."""
-    match = re.search(r'\[(.*)\]', line)
-    if match is None:
-        return []
-    return [item.strip().strip('\'"') for item in match.group(1).split(',') if item.strip()]
-
-
-def _item_target(line):
-    """Cel z wiersza listy blokowej: `- '127.0.0.1:4000'`."""
-    text = line.strip()
-    if text.startswith('- '):
-        text = text[2:]
-    return text.strip().strip('\'"')
+        regions.append({'line': index, 'inline': bool(value), 'items': items, 'indent': indent})
+    return regions
 
 
 def _region_targets(text, region):
@@ -157,50 +241,60 @@ def blocky_targets(text):
     targets = _yaml_targets(text)
     if targets is not None:
         return targets
-    region = _targets_region(text)
-    if region is None:
-        return []
-    return _region_targets(text, region)
+    targets = []
+    for region in _targets_regions(text):
+        targets.extend(_region_targets(text, region))
+    return targets
 
 
 def blocky_target(text):
-    """Cel zadania `blocky` we wdrożonym pliku (None, gdy go nie ma)."""
+    """Pierwszy cel zadania `blocky` we wdrożonym pliku (None, gdy go nie ma).
+
+    Do porównań używaj `blocky_targets()`: zadanie może mieć kilka celów, a porównanie
+    tylko pierwszego pomijałoby rozjazd pozostałych.
+    """
     targets = blocky_targets(text)
     return targets[0] if targets else None
 
 
 def _replace_targets(text, endpoint):
-    """Podmienia cele zadania `blocky` na `endpoint`, zostawiając pozostałe cele i komentarze.
+    """Podmienia listy celów zadania `blocky` na adres z `ports.http`.
 
+    Zadanie ma scrapeować Blocky pod jednym adresem, więc podmieniamy CAŁĄ listę, a nie
+    tylko jej pierwszy element — inaczej pozostałe cele zostałyby na starym adresie.
     Zwraca None, gdy plik nie ma zadania `blocky` albo listy celów.
     """
-    region = _targets_region(text)
-    if region is None:
+    regions = _targets_regions(text)
+    if not regions:
         return None
     lines = text.splitlines(keepends=True)
+    quoted = f"'{endpoint}'"
+    # Idziemy od najdalszej listy: usuwanie wierszy przesuwa indeksy wcześniejszych.
+    for region in reversed(regions[1:]):
+        index = region['line']
+        line = lines[index]
+        indent = line[:len(line) - len(line.lstrip())]
+        newline = '\n' if line.endswith('\n') else ''
+        for item in reversed(region['items']):
+            del lines[item]
+        lines[index] = f'{indent}- targets: []{newline}'
+    region = regions[0]
     index = region['line']
     line = lines[index]
     indent = line[:len(line) - len(line.lstrip())]
     newline = '\n' if line.endswith('\n') else ''
-    quoted = f"'{endpoint}'"
     if region['inline']:
-        existing = _region_targets(text, region)
-        # Dodatkowe cele z listy inline zostają — nie zgubimy drugiej instancji Blocky.
-        targets = [quoted] + [f"'{item}'" for item in existing[1:]]
-        lines[index] = f'{indent}- targets: [{", ".join(targets)}]{newline}'
+        lines[index] = f'{indent}- targets: [{quoted}]{newline}'
         return ''.join(lines)
-    # Lista blokowa: podmieniamy pierwszy element, kolejne zostają bez zmian.
+    # Lista blokowa: zostaje jeden element z adresem z `ports.http`.
+    item_indent = ' ' * (region['indent'] + 2)
+    if region['items']:
+        first = lines[region['items'][0]]
+        item_indent = first[:len(first) - len(first.lstrip())]
+    for item in reversed(region['items']):
+        del lines[item]
     lines[index] = f'{indent}- targets:{newline}'
-    items = region['items']
-    if not items:
-        item_indent = ' ' * (region['indent'] + 2)
-        lines.insert(index + 1, f'{item_indent}- {quoted}{newline}')
-    else:
-        first = items[0]
-        item_line = lines[first]
-        item_indent = item_line[:len(item_line) - len(item_line.lstrip())]
-        item_newline = '\n' if item_line.endswith('\n') else ''
-        lines[first] = f'{item_indent}- {quoted}{item_newline}'
+    lines.insert(index + 1, f'{item_indent}- {quoted}{newline}')
     return ''.join(lines)
 
 
@@ -212,26 +306,105 @@ def render(text, endpoint):
     return rendered
 
 
-def _mask_targets(text):
-    """Zamienia listę celów zadania `blocky` na pustą; None, gdy pliku go nie ma."""
-    region = _targets_region(text)
-    if region is None:
+def _mask_valid(text):
+    """Czy zmaskowany plik jest poprawnym YAML-em bez celów zadania `blocky`."""
+    try:
+        import yaml
+    except ImportError:
+        return True
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return False
+    if not isinstance(document, dict):
+        return False
+    for job in document.get('scrape_configs') or []:
+        if not isinstance(job, dict) or job.get('job_name') != BLOCKY_JOB:
+            continue
+        for entry in job.get('static_configs') or []:
+            if isinstance(entry, dict) and entry.get('targets'):
+                return False
+    return True
+
+
+def _yaml_mask(text):
+    """Maska przez YAML: puste listy celów zadania `blocky` w zserializowanym dokumencie.
+
+    None, gdy brak PyYAML, pliku nie da się sparsować albo zadania `blocky` nie ma w pliku.
+    """
+    try:
+        import yaml
+    except ImportError:
+        return None
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(document, dict):
+        return None
+    jobs = document.get('scrape_configs')
+    if not isinstance(jobs, list):
+        return None
+    found = False
+    for job in jobs:
+        if not isinstance(job, dict) or job.get('job_name') != BLOCKY_JOB:
+            continue
+        found = True
+        static = job.get('static_configs')
+        for entry in static if isinstance(static, list) else []:
+            if isinstance(entry, dict) and entry.get('targets') is not None:
+                entry['targets'] = []
+    if not found:
+        return None
+    try:
+        return yaml.safe_dump(document, default_flow_style=False, sort_keys=True)
+    except (yaml.YAMLError, TypeError, ValueError):
+        return None
+
+
+def _text_mask(text):
+    """Maska tekstowa: zamienia listy celów zadania `blocky` na puste.
+
+    Bez PyYAML (albo przy pliku, którego nie da się sparsować) zostaje operacja na tekście
+    — dlatego sprawdzamy potem, czy wynik nadal jest poprawnym YAML-em.
+    """
+    regions = _targets_regions(text)
+    if not regions:
         return None
     lines = text.splitlines(keepends=True)
-    index = region['line']
-    line = lines[index]
-    indent = line[:len(line) - len(line.lstrip())]
-    newline = '\n' if line.endswith('\n') else ''
-    lines[index] = f'{indent}- targets: []{newline}'
-    for item in reversed(region['items']):
-        del lines[item]
+    for region in reversed(regions):
+        index = region['line']
+        line = lines[index]
+        indent = line[:len(line) - len(line.lstrip())]
+        newline = '\n' if line.endswith('\n') else ''
+        for item in reversed(region['items']):
+            del lines[item]
+        lines[index] = f'{indent}- targets: []{newline}'
     return ''.join(lines)
 
 
 def mask_blocky_target(text):
-    """Zamienia cel zadania `blocky` na znacznik: adres z `ports.http` nie jest dryfem plików."""
-    masked = _mask_targets(text)
-    return text if masked is None else masked
+    """Zamienia cel zadania `blocky` na znacznik: adres z `ports.http` nie jest dryfem plików.
+
+    Maskę robimy przez YAML: plik po maskowaniu musi być poprawnym YAML-em, inaczej
+    porównanie plików zgłaszałoby fałszywy dryf. Gdy PyYAML nie ma, zostaje maska
+    tekstowa — ale tylko taka, która daje poprawny YAML.
+    """
+    masked = _yaml_mask(text)
+    if masked is None:
+        masked = _text_mask(text)
+        if masked is None or not _mask_valid(masked):
+            return text
+    return masked
+
+
+def targets_match(deployed_text, endpoint):
+    """Czy wdrożony plik zbiera metryki Blocky pod adresem z `ports.http`.
+
+    Porównujemy CAŁĄ listę celów zadania `blocky`: adres z `ports.http` musi się w niej
+    znaleźć, a ostrzeżenie wymienia wszystkie wdrożone cele, nie tylko pierwszy.
+    """
+    return endpoint in blocky_targets(deployed_text)
 
 
 def main(argv=None):
@@ -244,10 +417,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     endpoint = endpoint_from_config(args.config)
     if args.check:
-        deployed = blocky_target(args.output.read_text())
-        if deployed == endpoint:
+        deployed = blocky_targets(args.output.read_text())
+        if endpoint in deployed:
             return 0
-        print(f'Prometheus zbiera metryki Blocky z {deployed or "brak"}, a ports.http w '
+        print(f'Prometheus zbiera metryki Blocky z {", ".join(deployed) or "brak"}, a ports.http w '
               f'{args.config} to {endpoint}.', file=sys.stderr)
         return 1
     rendered = render(args.template.read_text(), endpoint)
