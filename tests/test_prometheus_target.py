@@ -266,6 +266,25 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(prometheus_target._inline_targets("- targets: ['[::1]:4000']"),
                          ['[::1]:4000'])
 
+    def test_scalar_scrape_configs_is_reported_with_a_readable_error(self):
+        # Skalarny `scrape_configs` to nie lista zadań: iterowanie po nim wywracało się
+        # wyjątkiem TypeError, który przerywał aktualizację bez żadnego komunikatu.
+        text = ("scrape_configs: 5\njobs:\n  - job_name: blocky\n    static_configs:\n"
+                "      - targets: ['127.0.0.1:4000']\n")
+        with self.assertRaises(ValueError) as caught:
+            prometheus_target.mask_blocky_target(text)
+        self.assertIn('scrape_configs musi być listą', str(caught.exception))
+
+    def test_scalar_scrape_configs_without_a_job_is_also_reported(self):
+        with self.assertRaises(ValueError) as caught:
+            prometheus_target.mask_blocky_target('scrape_configs: 5\n')
+        self.assertIn('scrape_configs musi być listą', str(caught.exception))
+
+    def test_a_list_of_scrape_configs_is_still_masked(self):
+        masked = prometheus_target.mask_blocky_target(TEMPLATE)
+        self.assertNotEqual(masked, TEMPLATE)
+        self.assertEqual(prometheus_target.blocky_targets(masked), [])
+
 
 class ComparisonTests(unittest.TestCase):
     def test_the_whole_list_is_compared(self):

@@ -440,8 +440,13 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("pusty", configure.config_problem("   \n"))
         # Ucięty plik: parser YAML nie potrafi go odczytać.
         self.assertIsNotNone(configure.config_problem("ports: {dns: 53, http: 4000\n"))
-        # Plik bez wymaganych sekcji: Blocky nie wstaje z taką konfiguracją.
-        self.assertIn("mapami YAML", configure.config_problem("ports: {dns: 53, http: 4000}\n"))
+        # Plik bez opcjonalnych sekcji jest poprawny: Blocky użyje wartości domyślnych,
+        # więc nie jest to powód do odtworzenia pliku z kopii.
+        self.assertIsNone(configure.config_problem("ports: {dns: 53, http: 4000}\n"))
+        # Sekcja, która nie jest mapą YAML, to już uszkodzenie.
+        self.assertIn("mapą YAML", configure.config_problem("ports: 5\n"))
+        self.assertIn("mapą YAML", configure.config_problem("blocking: true\n"))
+        self.assertIn("mapą YAML", configure.config_problem("blocking: {loading: 7}\n"))
         self.assertIn("nie jest mapą YAML", configure.config_problem("just a string\n"))
 
     def test_broken_config_is_restored_from_the_newest_backup(self):
@@ -500,6 +505,193 @@ class ConfigurationTests(unittest.TestCase):
             (Path(tmp) / "config.yml.backup-20260101T000000123456Z").write_text("starszy\n")
             self.assertEqual(configure.newest_backup(path),
                              Path(tmp) / "config.yml.backup-20260102T000000Z")
+
+    # --- R6: brak sekcji to ostrzeżenie, uszkodzona struktura to powód do odtworzenia ---
+
+    def test_config_without_the_optional_sections_is_only_a_warning(self):
+        # Schemat Blocky nie wymaga żadnej sekcji (`ports.dns` ma wartość domyślną 53),
+        # więc brak `ports` albo `blocking.loading` to ostrzeżenie: pliku nie nadpisujemy
+        # treścią kopii i aktualizacji nie odmawiamy.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            original = "upstreams:\n  - 1.1.1.1\n"
+            path.write_text(original)
+            (Path(tmp) / "config.yml.backup-20260101T000000000000Z").write_text(
+                "ports: {dns: 53, http: 4000}\n")
+            with patch.object(configure.sys, "stderr", io.StringIO()) as errors:
+                restored = configure.recover_config(path)
+            self.assertIsNone(restored)
+            self.assertEqual(path.read_text(), original)
+            self.assertIn("nie ma sekcji", errors.getvalue())
+            self.assertIn("wartości domyślnych", errors.getvalue())
+
+    def test_missing_sections_are_named(self):
+        self.assertEqual(configure.missing_sections("upstreams: [1.1.1.1]\n"),
+                         ["ports", "blocking.loading"])
+        self.assertEqual(configure.missing_sections("ports: {dns: 53}\n"), ["blocking.loading"])
+        self.assertEqual(configure.missing_sections("ports: {dns: 53}\nblocking: {loading: {}}\n"), [])
+
+    # --- R6: uszkodzona najnowsza kopia nie blokuje odzysku ---------------------------
+
+    def test_older_good_backup_is_used_when_the_newest_one_is_broken(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("")
+            (Path(tmp) / "config.yml.backup-20260101T000000000000Z").write_text(
+                "ports: {dns: 53, http: 4000}\nblocking: {loading: {strategy: fast}}\n")
+            (Path(tmp) / "config.yml.backup-20260102T000000000000Z").write_text("ports: {")
+            with patch.object(configure.sys, "stderr", io.StringIO()) as errors:
+                restored = configure.recover_config(path)
+            self.assertEqual(restored, Path(tmp) / "config.yml.backup-20260101T000000000000Z")
+            self.assertIn("blocking", path.read_text())
+            self.assertIn("przywrócono", errors.getvalue())
+
+    def test_restored_config_gets_the_password_from_mariadb_env(self):
+        # Przywracana treść niesie DSN z hasłem sprzed zmiany: hasło przepisujemy
+        # z mariadb.env, bo inaczej dziennik zapytań przestałby działać po cichu.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "blocky"
+            (base / "monitoring").mkdir(parents=True)
+            (base / "monitoring" / "mariadb.env").write_text(
+                "MARIADB_DATABASE=blocky\nMARIADB_USER=blocky\nMARIADB_PASSWORD=nowe-haslo\n")
+            path = base / "config.yml"
+            path.write_text("")
+            (base / "config.yml.backup-20260101T000000000000Z").write_text(
+                "ports: {dns: 53, http: 4000}\n"
+                "queryLog: {type: mysql, target: 'blocky:stare-haslo@tcp(127.0.0.1:3307)/blocky'}\n")
+            with patch.object(configure.sys, "stderr", io.StringIO()) as errors:
+                configure.recover_config(path)
+            self.assertIn("nowe-haslo", path.read_text())
+            self.assertNotIn("stare-haslo", path.read_text())
+            self.assertIn("mariadb.env", errors.getvalue())
+
+    def test_a_url_dsn_gets_the_password_rewritten_in_place(self):
+        # DSN w formie URL ma dwukropek w schemacie. Parser biorący pierwszy dwukropek z całego
+        # napisu widział użytkownika `postgres` i hasło `//blocky:stare`, więc przepisanie hasła
+        # zapisywało `postgres:nowe-haslo@…` — DSN bez użytkownika, którego Blocky nie wczyta.
+        content = ("ports: {dns: 53, http: 4000}\n"
+                   "queryLog: {type: postgresql, "
+                   "target: 'postgres://blocky:stare@127.0.0.1:5432/blocky'}\n")
+        new_content, changed = configure.restore_dsn_password(content, "nowe-haslo")
+        self.assertTrue(changed)
+        self.assertIn("postgres://blocky:nowe-haslo@127.0.0.1:5432/blocky", new_content)
+        self.assertNotIn("stare", new_content)
+
+    def test_split_dsn_reads_the_url_form_like_the_restore_script(self):
+        # restore.sh rozpoznaje adres URL po `://` (dwukropek w schemacie nie jest separatorem
+        # hasła). Parser w configure.py musi dawać ten sam wynik: odtwarzanie konfiguracji
+        # przepisuje hasło w DSN-ie, który operator mógł zapisać w jednej z obu form.
+        self.assertEqual(configure.split_dsn("postgres://blocky:haslo@127.0.0.1:5432/blocky"),
+                         ("postgres://blocky", "haslo", "127.0.0.1:5432/blocky"))
+        self.assertEqual(configure.split_dsn("blocky:haslo@tcp(127.0.0.1:3307)/blocky"),
+                         ("blocky", "haslo", "tcp(127.0.0.1:3307)/blocky"))
+        # `://` w haśle nie jest schematem, a `@` w haśle i w nazwie bazy nie jest separatorem.
+        self.assertEqual(configure.split_dsn("blocky:ha://slo@tcp(127.0.0.1:3307)/blocky"),
+                         ("blocky", "ha://slo", "tcp(127.0.0.1:3307)/blocky"))
+        self.assertEqual(configure.split_dsn("blocky:has@lo@tcp(127.0.0.1:3307)/blo@cky"),
+                         ("blocky", "has@lo", "tcp(127.0.0.1:3307)/blo@cky"))
+        # Brak hasła przed `@`: format, którego nie rozumiemy — niczego nie przepisujemy.
+        self.assertIsNone(configure.split_dsn("blocky@tcp(127.0.0.1:3307)/blocky"))
+
+    def test_restored_config_without_a_password_source_keeps_the_dsn(self):
+        # Bez mariadb.env nie ma hasła do przepisania: DSN zostaje jak był, ale operator
+        # dostaje ostrzeżenie, zamiast cichego wyłączenia dziennika zapytań.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("")
+            (Path(tmp) / "config.yml.backup-20260101T000000000000Z").write_text(
+                "ports: {dns: 53, http: 4000}\n"
+                "queryLog: {type: mysql, target: 'blocky:stare-haslo@tcp(127.0.0.1:3307)/blocky'}\n")
+            with patch.object(configure.sys, "stderr", io.StringIO()) as errors:
+                configure.recover_config(path)
+            self.assertIn("stare-haslo", path.read_text())
+            self.assertIn("mariadb.env", errors.getvalue())
+
+    def test_recovery_without_a_dsn_does_not_warn_about_the_password(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("")
+            (Path(tmp) / "config.yml.backup-20260101T000000000000Z").write_text(
+                "ports: {dns: 53, http: 4000}\n")
+            with patch.object(configure.sys, "stderr", io.StringIO()) as errors:
+                configure.recover_config(path)
+            self.assertNotIn("mariadb.env", errors.getvalue())
+
+    def test_recovery_keeps_a_copy_of_the_replaced_content(self):
+        # Zastępowana treść musi zostać na dysku: bez tej kopii odzysk nie miałby skąd wrócić.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            broken = "ports: {dns: 53, http: 4000\n"
+            path.write_text(broken)
+            (Path(tmp) / "config.yml.backup-20260101T000000000000Z").write_text(
+                "ports: {dns: 53, http: 4000}\nblocking: {loading: {strategy: fast}}\n")
+            with patch.object(configure.sys, "stderr", io.StringIO()):
+                configure.recover_config(path)
+            copies = list(Path(tmp).glob("config.yml.pre-recover-*"))
+            self.assertEqual(len(copies), 1)
+            self.assertEqual(copies[0].read_text(), broken)
+            # Kopia niesie DSN z hasłem bazy, więc musi być zamknięta dla innych użytkowników.
+            self.assertEqual(copies[0].stat().st_mode & 0o777, 0o600)
+
+    # --- R6: rekurencyjny alias YAML nie może wywracać aktualizacji -------------------
+
+    def test_recursive_yaml_alias_is_rejected(self):
+        # `x: &x [*x]` tworzy prawdziwie cykliczną strukturę: porównanie dwóch takich
+        # dokumentów kończyło się RecursionError.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yml"
+            path.write_text("x: &x [*x]\nports: {dns: 53, http: 4000}\n")
+            with self.assertRaises(ValueError) as caught:
+                configure.configure(path, "abc123")
+            self.assertIn("Rekurencyjny alias", str(caught.exception))
+            self.assertEqual(path.read_text(), "x: &x [*x]\nports: {dns: 53, http: 4000}\n")
+
+    def test_recursive_yaml_alias_is_reported_as_an_unreadable_config(self):
+        problem = configure.config_problem("x: &x [*x]\nports: {dns: 53, http: 4000}\n")
+        self.assertIsNotNone(problem)
+        self.assertIn("rekurencyjny alias", problem)
+
+    def test_recursive_yaml_alias_does_not_crash_the_command_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "config.yml").write_text("x: &x [*x]\nports: {dns: 53, http: 4000}\n")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/configure.py"), "config",
+                 "--directory", str(base), "--config", str(base / "config.yml")],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertIn("Rekurencyjny alias", result.stderr)
+
+    # --- R6: duplikat klucza hasła w pliku env jest odmową ----------------------------
+
+    def test_single_password_key_still_works(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mariadb.env"
+            path.write_text("MARIADB_DATABASE=blocky\nMARIADB_USER=blocky\n"
+                            "MARIADB_PASSWORD=jedyne\n")
+            self.assertEqual(configure.read_env(path)["MARIADB_PASSWORD"], "jedyne")
+            self.assertEqual(configure.validated_password(path), "jedyne")
+
+    def test_duplicate_password_key_is_rejected_with_the_line_number(self):
+        # Dwa wpisy `MARIADB_PASSWORD` dają dwa różne hasła zależnie od tego, który
+        # czytający weźmie (configure.py bierze ostatni, restore.sh pierwszy).
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mariadb.env"
+            path.write_text("MARIADB_DATABASE=blocky\nMARIADB_USER=blocky\n"
+                            "MARIADB_PASSWORD=pierwsze\nMARIADB_PASSWORD=drugie\n")
+            with self.assertRaises(ValueError) as caught:
+                configure.read_env(path)
+            self.assertIn("mariadb.env", str(caught.exception))
+            self.assertIn("linia 4", str(caught.exception))
+            self.assertIn("MARIADB_PASSWORD", str(caught.exception))
+
+    def test_duplicate_of_another_key_is_still_allowed(self):
+        # Odrzucamy tylko duplikaty kluczy haseł: pozostałe zmienne są nieszkodliwe.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grafana.env"
+            path.write_text("GF_SECURITY_ADMIN_PASSWORD=raz\nGF_SECURITY_ADMIN_PASSWORD=dwa\n")
+            self.assertEqual(configure.read_env(path)["GF_SECURITY_ADMIN_PASSWORD"], "dwa")
 
 
 if __name__ == "__main__":

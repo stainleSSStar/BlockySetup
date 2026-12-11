@@ -327,7 +327,12 @@ def _mask_valid(text):
         return False
     if not isinstance(document, dict):
         return False
-    for job in document.get('scrape_configs') or []:
+    jobs = document.get('scrape_configs')
+    if jobs is not None and not isinstance(jobs, list):
+        # Skalarny `scrape_configs` to nie lista zadań: iterowanie po nim wywracałoby się
+        # wyjątkiem TypeError i przerywało aktualizację. Zgłaszamy to czytelnym błędem.
+        raise ValueError('scrape_configs musi być listą zadań scrape, a jest skalarem')
+    for job in jobs or []:
         if not isinstance(job, dict) or job.get('job_name') != BLOCKY_JOB:
             continue
         for entry in job.get('static_configs') or []:
@@ -352,8 +357,12 @@ def _yaml_mask(text):
     if not isinstance(document, dict):
         return None
     jobs = document.get('scrape_configs')
-    if not isinstance(jobs, list):
+    if jobs is None:
         return None
+    if not isinstance(jobs, list):
+        # Skalarny `scrape_configs` to nie lista zadań: iterowanie po nim wywracałoby się
+        # wyjątkiem TypeError i przerywało aktualizację. Zgłaszamy to czytelnym błędem.
+        raise ValueError('scrape_configs musi być listą zadań scrape, a jest skalarem')
     found = False
     for job in jobs:
         if not isinstance(job, dict) or job.get('job_name') != BLOCKY_JOB:

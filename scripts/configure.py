@@ -54,10 +54,17 @@ CONFIG_HEADER = (
 # zmianą treści, więc najnowsza z nich to ostatnia znana dobra treść pliku — z niej odtwarzamy
 # config.yml, gdy zapis przerwał się w połowie.
 BACKUP_SUFFIX = ".backup-"
+# Nazwa kopii treści zastąpionej przy odtworzeniu: `config.yml.pre-recover-<znacznik czasu>`.
+# Bez niej odzysk kasowałby jedyną treść, którą jeszcze miał plik.
+PRE_RECOVER_SUFFIX = ".pre-recover-"
 # Znacznik czasu kopii: data i czas mają stałą szerokość, a ułamek sekundy bywa różny.
 # Klucz sortowania jest taki sam jak w retention.py (ułamek dopełniony do stałej szerokości),
 # bo kopie o różnej szerokości znacznika muszą się sortować chronologicznie.
 BACKUP_STAMP = re.compile(r"^(\d{8})T(\d{6})(\d{0,12})Z$")
+# Klucze haseł w plikach env: powtórzony wpis oznacza dwa różne hasła do tej samej zmiennej,
+# a czytnicy env różnią się tym, który wpis biorą (configure.py — ostatni, restore.sh — pierwszy).
+# Dla haseł duplikat odrzucamy; pozostałe klucze zostają bez zmian.
+PASSWORD_KEYS = ("MARIADB_PASSWORD", "MARIADB_ROOT_PASSWORD", "BLOCKY_DB_PASSWORD")
 
 
 class UniqueLoader(yaml.SafeLoader):
@@ -84,14 +91,26 @@ UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, uni
 
 
 def read_env(path):
-    """Plik `ZMIENNA=wartość` jako słownik; śmieciowa linia podaje nazwę pliku i numer."""
+    """Plik `ZMIENNA=wartość` jako słownik; śmieciowa linia podaje nazwę pliku i numer.
+
+    Powtórzony klucz hasła odrzucamy: plik z dwoma wpisami `MARIADB_PASSWORD` daje dwa
+    różne hasła zależnie od tego, który wpis czytający weźmie (configure.py bierze ostatni,
+    restore.sh pierwszy). Duplikaty pozostałych zmiennych zostają bez zmian.
+    """
     values = {}
+    first_line = {}
     for number, line in enumerate(path.read_text().splitlines(), start=1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         key, separator, value = line.partition("=")
         if not separator or not key or any(char.isspace() for char in key):
             raise ValueError(f"{path.name}: linia {number} nie jest wpisem ZMIENNA=wartość")
+        if key in PASSWORD_KEYS:
+            if key in values:
+                raise ValueError(f"{path.name}: linia {number} powtarza klucz hasła {key} "
+                                 f"(pierwszy wpis w linii {first_line[key]}) — plik env nie może "
+                                 "mieć dwóch haseł do tej samej zmiennej")
+            first_line[key] = number
         values[key] = value
     return values
 
@@ -183,11 +202,39 @@ def ports_of(value):
     return ports if ports and all(port is not None for port in ports) else None
 
 
+def _has_cycle(document):
+    """Czy w strukturze jest cykl (alias YAML wskazujący samego siebie).
+
+    PyYAML buduje prawdziwie cykliczną strukturę (`x: &x [*x]`), a porównanie dwóch takich
+    dokumentów kończy się RecursionError. Cykl oznacza, że treści nie da się poprawnie
+    odczytać — odrzucamy ją przy wczytywaniu, zamiast przerywać aktualizację tracebackiem.
+    """
+    stack = set()
+
+    def walk(node):
+        if not isinstance(node, (dict, list)):
+            return False
+        marker = id(node)
+        if marker in stack:
+            return True
+        stack.add(marker)
+        if isinstance(node, dict):
+            found = any(walk(key) or walk(value) for key, value in node.items())
+        else:
+            found = any(walk(item) for item in node)
+        stack.discard(marker)
+        return found
+
+    return walk(document)
+
+
 def load_config(text):
-    """Parsuje konfigurację Blocky; duplikaty kluczy i nie-mapę zgłasza jako ValueError."""
+    """Parsuje konfigurację Blocky; duplikaty kluczy, cykle i nie-mapę zgłasza jako ValueError."""
     config = yaml.load(text, Loader=UniqueLoader)
     if not isinstance(config, dict):
         raise ValueError("Konfiguracja Blocky musi być mapą YAML")
+    if _has_cycle(config):
+        raise ValueError("Rekurencyjny alias YAML: konfiguracja odwołuje się do siebie")
     return config
 
 
@@ -267,21 +314,27 @@ def backup_key(path):
     return (int(date), int(time), int(fraction.ljust(12, "0")))
 
 
-def newest_backup(path):
-    """Najnowsza kopia `config.yml.backup-*` obok pliku konfiguracji (None, gdy nie ma żadnej)."""
+def backups_in_order(path):
+    """Kopie `config.yml.backup-*` obok pliku konfiguracji, od najnowszej do najstarszej."""
     path = Path(path)
     backups = [item for item in path.parent.glob(f"{path.name}{BACKUP_SUFFIX}*") if item.is_file()]
-    if not backups:
-        return None
-    return max(backups, key=backup_key)
+    return sorted(backups, key=backup_key, reverse=True)
+
+
+def newest_backup(path):
+    """Najnowsza kopia `config.yml.backup-*` obok pliku konfiguracji (None, gdy nie ma żadnej)."""
+    backups = backups_in_order(path)
+    return backups[0] if backups else None
 
 
 def config_problem(text):
     """Opis problemu z treścią konfiguracji (None, gdy treść jest poprawna).
 
-    Pusta treść, błąd parsera YAML i brak wymaganych sekcji to trzy różne powody, dla których
-    Blocky nie wstaje — rozróżniamy je w komunikacie dla operatora. Kryterium struktury jest
-    takie samo, jak w migrate.py: `ports` i `blocking.loading` muszą być mapami YAML.
+    Pusta treść, błąd parsera YAML i uszkodzona struktura to trzy różne powody, dla których
+    Blocky nie wstaje — rozróżniamy je w komunikacie dla operatora. Braku sekcji `ports`
+    albo `blocking.loading` NIE jest problemem: oficjalny schemat Blocky nie wymaga żadnej
+    sekcji (`ports.dns` ma wartość domyślną 53), więc taki plik jest poprawny — brak sekcji
+    zgłaszamy jako ostrzeżenie (patrz `missing_sections`), a nie odtwarzamy z kopii.
     """
     if not text.strip():
         return "plik jest pusty"
@@ -292,12 +345,127 @@ def config_problem(text):
         return f"nie udało się odczytać konfiguracji ({type(error).__name__})"
     if not isinstance(document, dict):
         return "konfiguracja nie jest mapą YAML"
+    if _has_cycle(document):
+        return "nie udało się odczytać konfiguracji (rekurencyjny alias YAML)"
     ports = document.get("ports")
+    if ports is not None and not isinstance(ports, dict):
+        return "ports musi być mapą YAML"
     blocking = document.get("blocking")
+    if blocking is not None and not isinstance(blocking, dict):
+        return "blocking musi być mapą YAML"
     loading = blocking.get("loading") if isinstance(blocking, dict) else None
-    if not isinstance(ports, dict) or not isinstance(loading, dict):
-        return "ports i blocking.loading muszą być mapami YAML"
+    if loading is not None and not isinstance(loading, dict):
+        return "blocking.loading musi być mapą YAML"
     return None
+
+
+def missing_sections(text):
+    """Sekcje, których brak nie psuje pliku (lista nazw).
+
+    Schemat Blocky nie wymaga żadnej sekcji, więc brak `ports` albo `blocking.loading`
+    oznacza wartości domyślne. Nadpisanie pliku treścią kopii skasowałoby ustawienia
+    świadomie usunięte przez operatora, więc taki stan to ostrzeżenie, nie powód do odtworzenia.
+    """
+    try:
+        document = yaml.load(text, Loader=UniqueLoader)
+    except (yaml.YAMLError, ValueError, RecursionError):
+        return []
+    if not isinstance(document, dict) or _has_cycle(document):
+        return []
+    blocking = document.get("blocking")
+    if blocking is not None and not isinstance(blocking, dict):
+        return []
+    missing = []
+    if "ports" not in document:
+        missing.append("ports")
+    if not isinstance(blocking, dict) or "loading" not in blocking:
+        missing.append("blocking.loading")
+    return missing
+
+
+def split_dsn(target):
+    """(użytkownik, hasło, reszta) z DSN-u `użytkownik:hasło@tcp(host:port)/baza`; None, gdy inny format.
+
+    Ostatnie `@` przed ostatnim `/` rozdziela hasło od reszty DSN-u, więc hasło z własnym `@`
+    zostaje w całości, a `@` w nazwie bazy nie jest separatorem. Formę URL
+    (`schemat://użytkownik:hasło@host:port/baza`) czytamy tak samo jak `restore.sh`.
+    """
+    if not isinstance(target, str):
+        return None
+    slash = target.rfind('/')
+    at = target.rfind('@', 0, slash if slash > 0 else len(target))
+    # Forma URL ma dwukropek w schemacie: separator hasła szukamy dopiero za `://`,
+    # tak jak robi to restore.sh. Bez tego `postgres://u:hasło@h/baza` dawało użytkownika
+    # `postgres` i hasło `//u:hasło`, a przepisanie hasła gubiło użytkownika.
+    scheme_at = target.find('://')
+    colon_at = target.find(':')
+    start = scheme_at + 3 if scheme_at >= 0 and scheme_at <= colon_at else 0
+    colon = target.find(':', start)
+    if at < 0 or colon < 0 or colon > at:
+        return None
+    return target[:colon], target[colon + 1:at], target[at + 1:]
+
+
+def dsn_target(content):
+    """Target z `queryLog.target` (None, gdy plik nie ma takiej sekcji albo nie da się go sparsować)."""
+    try:
+        document = yaml.load(content, Loader=UniqueLoader)
+    except (yaml.YAMLError, ValueError, RecursionError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    query_log = document.get('queryLog')
+    if not isinstance(query_log, dict):
+        return None
+    target = query_log.get('target')
+    return target if isinstance(target, str) else None
+
+
+def restore_dsn_password(content, password):
+    """Treść z DSN-em `queryLog.target` przepisanym na hasło z mariadb.env.
+
+    Zwraca (treść, czy_zmieniono). Gdy hasła są już te same, treść wraca bez zmian.
+    Hasła nigdzie nie wypisujemy.
+    """
+    target = dsn_target(content)
+    parts = split_dsn(target)
+    if parts is None or parts[1] == password:
+        return content, False
+    user, _, rest = parts
+    new_target = f"{user}:{password}@{rest}"
+    # Podmiana w tekście zachowuje komentarze operatora; gdy treść nie zawiera DSN-u
+    # dosłownie, przepisujemy plik przez YAML.
+    if target in content:
+        return content.replace(target, new_target), True
+    document = yaml.load(content, Loader=UniqueLoader)
+    document['queryLog']['target'] = new_target
+    return dump_config(document), True
+
+
+def db_password(config_path):
+    """Hasło bazy z mariadb.env obok konfiguracji (None, gdy pliku nie ma albo hasło jest złe)."""
+    env_path = Path(config_path).parent / 'monitoring' / 'mariadb.env'
+    try:
+        return validated_password(env_path)
+    except (OSError, ValueError):
+        return None
+
+
+def keep_pre_recover(path, content):
+    """Kopia treści zastępowanej przy odtworzeniu: `config.yml.pre-recover-<znacznik>`.
+
+    Kopia niesie DSN z hasłem bazy, więc powstaje od razu jako 0600.
+    """
+    path = Path(path)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    copy = path.with_name(f"{path.name}{PRE_RECOVER_SUFFIX}{stamp}")
+    descriptor = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chmod(copy, 0o600)
+    return copy
 
 
 def recover_config(path, read_only=False):
@@ -306,7 +474,11 @@ def recover_config(path, read_only=False):
     Zapis idzie w miejscu, bo kontener montuje plik po inode: śmierć procesu (SIGKILL, utrata
     zasilania) w trakcie zapisu zostawia plik pusty albo ucięty, a Blocky wtedy nie wstaje.
     Kopie `config.yml.backup-*` powstają przed każdą zmianą treści, więc najnowsza z nich to
-    ostatnia znana dobra treść.
+    ostatnia znana dobra treść. Gdy najnowsza kopia jest uszkodzona, szukamy starszej
+    poprawnej — inaczej odzysk blokowałby aktualizację mimo działającej kopii.
+
+    Przywracana treść niesie DSN z hasłem sprzed zmiany, więc hasło przepisujemy z mariadb.env.
+    Treść, którą zastępujemy, zachowujemy w `config.yml.pre-recover-<znacznik>`.
 
     W trybie tylko do odczytu niczego nie przywracamy — raportujemy tylko problem. Zwraca
     ścieżkę przywróconej kopii albo None (plik poprawny, brak kopii albo tryb odczytu).
@@ -314,26 +486,49 @@ def recover_config(path, read_only=False):
     path = Path(path)
     if not path.exists():
         return None
-    problem = config_problem(path.read_text())
+    text = path.read_text()
+    problem = config_problem(text)
     if problem is None:
+        # Brak sekcji to nie uszkodzenie: Blocky użyje wartości domyślnych, więc pliku nie
+        # nadpisujemy i aktualizacji nie odmawiamy — ostrzegamy tylko operatora.
+        for name in missing_sections(text):
+            _warn(f"{path}: plik nie ma sekcji {name}; Blocky użyje wartości domyślnych")
         return None
-    backup = newest_backup(path)
+    backups = backups_in_order(path)
     if read_only:
         _warn(f"{path}: {problem}"
-              + (f"; kopia {backup} pozwoliłaby go przywrócić" if backup is not None
+              + (f"; kopia {backups[0]} pozwoliłaby go przywrócić" if backups
                  else "; brak kopii do przywrócenia"))
         return None
-    if backup is None:
+    if not backups:
         raise ValueError(f"{path}: {problem}; brak kopii {path.name}{BACKUP_SUFFIX}* "
                          "do przywrócenia — przywróć konfigurację ręcznie")
-    content = backup.read_text()
-    broken = config_problem(content)
-    if broken is not None:
-        raise ValueError(f"{path}: {problem}; najnowsza kopia {backup} też jest uszkodzona "
-                         f"({broken}) — przywróć konfigurację ręcznie")
+    broken = []
+    for backup in backups:
+        content = backup.read_text()
+        issue = config_problem(content)
+        if issue is None:
+            break
+        broken.append((backup, issue))
+    else:
+        details = "; ".join(f"{item.name} ({issue})" for item, issue in broken)
+        raise ValueError(f"{path}: {problem}; kopia {broken[0][0]} też jest uszkodzona — "
+                         f"żadna z {len(broken)} kopii nie nadaje się do przywrócenia "
+                         f"({details}); przywróć konfigurację ręcznie")
+    password = db_password(path)
+    rewritten = False
+    if password is None:
+        if split_dsn(dsn_target(content)) is not None:
+            _warn(f"{path}: nie znalazłem hasła bazy w mariadb.env — hasła w DSN nie przepisuję")
+    else:
+        content, rewritten = restore_dsn_password(content, password)
+    # Zastępowaną treść zachowujemy przed zapisem: bez tej kopii odzysk nie miałby skąd wrócić.
+    pre_recover = keep_pre_recover(path, text)
     # Zapis w miejscu: kontener montuje config.yml po inode, podmiana zerwałaby montowanie.
     write_in_place(path, content)
-    _warn(f"{path}: {problem} — przywrócono najnowszą kopię: {backup}")
+    _warn(f"{path}: {problem} — przywrócono kopię: {backup}"
+          + (" (hasło w DSN przepisane z mariadb.env)" if rewritten else "")
+          + f"; zastąpiona treść: {pre_recover}")
     return backup
 
 
@@ -403,7 +598,13 @@ def configure(path, password, blocky_version=None, bind_api_local=False):
     for key, value in QUERY_LOG_DEFAULTS.items():
         query_log.setdefault(key, value)
     config["queryLog"] = query_log
-    if config == before:
+    try:
+        unchanged = config == before
+    except RecursionError:
+        # Porównanie głęboko zagnieżdżonej struktury może wyczerpać stos: wtedy treść
+        # uznajemy za zmienioną i zapisujemy ją znowu (zapis jest bezpieczny).
+        unchanged = False
+    if unchanged:
         return None
     return write_with_backup(path, original, config)
 
@@ -458,7 +659,7 @@ if __name__ == "__main__":
         if args.mode == "config":
             backup = configure(args.config, password, args.blocky_version, args.bind_api_local)
             print(backup or "")
-    except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
+    except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError) as error:
         # YAML parser errors may contain a DSN/password; do not print their excerpts.
         print("Błąd przygotowania konfiguracji: " + (str(error) if isinstance(error, ValueError)
               and not isinstance(error, yaml.YAMLError) else type(error).__name__), file=sys.stderr)

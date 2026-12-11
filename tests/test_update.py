@@ -45,6 +45,18 @@ def container(name):
             'Mounts': mounts, 'State': {'Running': True}}
 
 
+class ReadyResponse:
+    """Odpowiedź HTTP 200 dla sondy `urlopen` w `ready()` (używana jako kontekst)."""
+
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
 class UpdateTests(unittest.TestCase):
     def test_payload_preserves_lists_credentials_network_and_volumes(self):
         c = container('blocky')
@@ -304,6 +316,42 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(path.read_text(), original)
             self.assertEqual(list(Path(tmp).glob('*.backup-*')), [])
 
+    # --- R6: odtworzona konfiguracja nie może zostawić włączonego profilera Go -------
+
+    def test_recovered_config_is_hardened_when_the_images_do_not_change(self):
+        # Odwrócona kopia może mieć włączony profiler Go (`pprof.enable: true`):
+        # utwardzenie nie może zależeć od tego, czy obrazy się zmieniły.
+        self.simulate(unchanged=True,
+                      recovered=Path('/opt/blocky/config.yml.backup-20260101T000000000000Z'))
+        self.assertIn('harden', self.events)
+
+    def test_config_is_not_hardened_when_nothing_was_recovered(self):
+        self.simulate(unchanged=True)
+        self.assertNotIn('harden', self.events)
+
+    def test_hardening_after_recovery_validates_the_running_image(self):
+        # Walidujemy na obrazie, który działa teraz: to on wczyta konfigurację.
+        containers = {'blocky': container('blocky')}
+        with patch.object(u, 'harden_pprof', return_value=None) as harden:
+            u.harden_pprof_after_recovery(Path('/kopia'), containers, {'blocky': {'RepoTags': []}},
+                                           {'blocky': 'ghcr.io/0xerr0r/blocky:v0.38.0'})
+        harden.assert_called_once()
+        self.assertEqual(harden.call_args.args[1], containers['blocky']['Image'])
+
+    def test_hardening_after_recovery_skips_an_image_without_pprof(self):
+        # Blocky < v0.36 odrzuca nieznany klucz `pprof` przy starcie: dopisanie go
+        # do konfiguracji zatrzymałoby kontener, więc nie ruszamy pliku.
+        containers = {'blocky': container('blocky')}
+        containers['blocky']['Config']['Image'] = 'ghcr.io/0xerr0r/blocky:v0.35.0'
+        with patch.object(u, 'harden_pprof') as harden, \
+                patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+            result = u.harden_pprof_after_recovery(Path('/kopia'), containers,
+                                                   {'blocky': {'RepoTags': []}},
+                                                   {'blocky': 'ghcr.io/0xerr0r/blocky:v0.38.0'})
+        self.assertIsNone(result)
+        harden.assert_not_called()
+        self.assertIn('pprof', stderr.getvalue())
+
     def test_verify_dns_raises_only_on_a_regression(self):
         with patch.object(u, 'dns_status', return_value=(False, 'SERVFAIL dla example.com')):
             with self.assertRaises(RuntimeError) as caught:
@@ -384,6 +432,16 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 u.require_free_space(2)
 
+    def test_copy_reserves_the_space_the_operator_asked_for(self):
+        # Druga kontrola miejsca (przed `docker cp`) musi używać tego samego progu
+        # co pierwsza: `--min-free-gb` inaczej byłoby ignorowane.
+        self.simulate(min_free_gb=10)
+        self.assertIn((1024 * 1024 + 10 * 1024 ** 3, ('/opt',)), self.free_bytes)
+
+    def test_copy_reserves_the_default_space_threshold(self):
+        self.simulate()
+        self.assertIn((1024 * 1024 + u.DEFAULT_MIN_FREE_GB * 1024 ** 3, ('/opt',)), self.free_bytes)
+
     def simulate(self, backup_failure=False, validate_failure=False, create_failure=False,
                  ready_failure=False, ready_failure_for=None, unchanged=False, allow_major=False,
                  releases=None, expect_failure=False, rename_failure=False, policy_failure=False,
@@ -392,7 +450,8 @@ class UpdateTests(unittest.TestCase):
                  create_failure_for=None, dump_content=None, restore_config_failure=False,
                  cp_failure_for=None, return_markers=False, stop_failure=False,
                  stop_interrupt=False, rename_interrupt=False, stop_keyboard_interrupt=False,
-                 await_stopped_result=None, du_failure=False, daemon_error_after_stop=False):
+                 await_stopped_result=None, du_failure=False, daemon_error_after_stop=False,
+                 min_free_gb=None, recovered=None):
         calls = []
         containers = {name: container(name) for name in u.SERVICES}
         failed = set()
@@ -404,6 +463,8 @@ class UpdateTests(unittest.TestCase):
         self.state_reads = 0
         self.backup_root_mode = None
         self.await_stopped_calls = []
+        # Progi wolnego miejsca sprawdzane przed kopią danych (w bajtach).
+        self.free_bytes = []
         # Usługi, dla których `docker stop` już się nie powiódł: demon nie potwierdza ich stanu.
         self.stopped_services = set()
         # `docker rename` zmienia nazwę, ale identyfikator zostaje: po ID widać, gdzie
@@ -536,6 +597,9 @@ class UpdateTests(unittest.TestCase):
             events.append('harden')
             return pprof_backup
 
+        def fake_require_free_bytes(min_bytes, paths=()):
+            self.free_bytes.append((min_bytes, tuple(paths)))
+
         with tempfile.TemporaryDirectory() as directory:
             # Katalog kopii z poprzedniej instalacji bywa 0755 — aktualizator ma go zamknąć.
             os.chmod(directory, 0o755)
@@ -549,6 +613,8 @@ class UpdateTests(unittest.TestCase):
                  patch.object(u, 'Path', side_effect=fake_path), patch.object(u.shutil, 'copytree', side_effect=lambda *a, **k: events.append('copytree')), \
                  patch.object(u.shutil, 'copy2'), \
                  patch.object(u, 'require_free_space'), patch.object(u, 'prune_history'), \
+                 patch.object(u, 'require_free_bytes', side_effect=fake_require_free_bytes), \
+                 patch.object(u, 'recover_broken_config', return_value=recovered), \
                  patch.object(u, 'create_container', side_effect=fake_create), \
                  patch.object(u, 'ready', side_effect=fake_ready), \
                  patch.object(u, 'await_stopped', side_effect=fake_await_stopped), \
@@ -557,6 +623,8 @@ class UpdateTests(unittest.TestCase):
                  patch.object(u, 'restore_config', side_effect=fake_restore_config), \
                  patch.object(u.time, 'sleep'):
                 args = types.SimpleNamespace(check=False, allow_major=allow_major)
+                if min_free_gb is not None:
+                    args.min_free_gb = min_free_gb
                 if (backup_failure or validate_failure or create_failure or create_failure_for
                         or ready_failure or ready_failure_for or expect_failure or rename_failure
                         or policy_failure or rollback_failure or cp_failure_for
@@ -617,6 +685,35 @@ class UpdateTests(unittest.TestCase):
     def test_successful_dump_records_the_scope(self):
         _, scope = self.simulate(return_scope=True)
         self.assertEqual(scope, 'blocky-only')
+
+    def test_owner_dump_message_keeps_the_triggers(self):
+        # Zrzut właściciela nie ma procedur ani zdarzeń, ale `mariadb-dump` dołącza
+        # wyzwalacze — komunikat nie może twierdzić, że ich nie ma.
+        output = io.BytesIO()
+        with patch.object(u, 'has_root_password', return_value=False), \
+                patch.object(u, 'docker'), patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+            scope = u.dump_database(output)
+        self.assertEqual(scope, u.SCOPE_OWNER)
+        self.assertIn('wyzwalacze zostają w kopii', stderr.getvalue())
+        self.assertNotIn('bez procedur, zdarzeń i wyzwalaczy', stderr.getvalue())
+
+    def test_owner_dump_message_after_a_failed_root_dump(self):
+        output = io.BytesIO()
+        calls = []
+
+        def fake_docker(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                raise subprocess.CalledProcessError(1, args)
+            return types.SimpleNamespace(stdout='')
+
+        with patch.object(u, 'has_root_password', return_value=True), \
+                patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+            scope = u.dump_database(output)
+        self.assertEqual(scope, u.SCOPE_OWNER)
+        self.assertIn('wyzwalacze zostają w kopii', stderr.getvalue())
+        self.assertNotIn('bez procedur, zdarzeń i wyzwalaczy', stderr.getvalue())
 
     def test_truncated_dump_is_refused_before_stopping_services(self):
         calls, scope = self.simulate(
@@ -1614,6 +1711,149 @@ class UpdateTests(unittest.TestCase):
                     patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
                 u.warn_prometheus_target(target=Path(directory), config_path=config)
             self.assertIn('Nie porównano', stderr.getvalue())
+
+    def test_scalar_scrape_configs_does_not_break_the_monitoring_comparison(self):
+        # Skalarny `scrape_configs` nie może przerywać aktualizacji wyjątkiem TypeError:
+        # porównanie plików leci dalej, a operator dostaje czytelne ostrzeżenie.
+        self.assertIsNotNone(u.prometheus_target)
+        template = ("scrape_configs:\n  - job_name: blocky\n    static_configs:\n"
+                    "      - targets: ['127.0.0.1:4000']\n")
+        with tempfile.TemporaryDirectory() as directory:
+            repo_root = Path(directory) / 'repo'
+            live = Path(directory) / 'live'
+            for root in (repo_root / 'monitoring', live):
+                root.mkdir(parents=True)
+                (root / 'prometheus.yml').write_text(template)
+            (live / 'prometheus.yml').write_text(
+                "scrape_configs: 5\njobs:\n  - job_name: blocky\n    static_configs:\n"
+                "      - targets: ['192.168.1.5:4000']\n")
+            with patch.object(u.sys, 'stderr', io.StringIO()) as stderr:
+                drift = u.monitoring_drift(repo_root, live)
+            self.assertEqual(drift, ['prometheus.yml'])
+            self.assertIn('scrape_configs', stderr.getvalue())
+
+    # --- AI3-N07: sonda gotowości nie może zależeć wyłącznie od `docker inspect` ---
+
+    def test_the_readiness_probe_runs_when_inspect_fails_but_the_list_confirms_running(self):
+        # `ready()` zaczynało od `inspect()`: po awarii inspekcji niezależna sonda (HTTP albo
+        # `docker exec`) nigdy nie dochodziła do skutku, a operator dostawał surowy błąd.
+        calls = []
+
+        def fake_docker(*args, **kwargs):
+            calls.append(args)
+            if args[:2] == ('container', 'inspect'):
+                raise subprocess.CalledProcessError(
+                    1, ['docker', *args], stderr='Error response from daemon: connection refused')
+            if args[:2] == ('container', 'ls'):
+                return types.SimpleNamespace(stdout='blocky-prometheus running\n')
+            raise AssertionError(f'nieoczekiwane wywołanie dockera: {args}')
+
+        with patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u.urllib.request, 'urlopen', return_value=ReadyResponse()) as urlopen:
+            u.ready('blocky-prometheus')
+        self.assertIn(('container', 'ls'), [call[:2] for call in calls])
+        urlopen.assert_called_once()
+
+    def test_an_unknown_state_is_not_reported_as_ready(self):
+        calls = []
+
+        def fake_docker(*args, **kwargs):
+            calls.append(args)
+            raise subprocess.CalledProcessError(
+                1, ['docker', *args], stderr='Error response from daemon: connection refused')
+
+        with patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u.urllib.request, 'urlopen') as urlopen:
+            with self.assertRaises(u.DockerError) as caught:
+                u.ready('blocky-prometheus')
+        # Drugie źródło stanu też zawiodło: gotowości nie wolno ogłosić, a komunikat ma mówić,
+        # że stanu nie znamy.
+        self.assertIn(('container', 'ls'), [call[:2] for call in calls])
+        self.assertIn('stan jest nieznany', str(caught.exception))
+        urlopen.assert_not_called()
+
+    def test_a_stopped_container_confirmed_by_the_list_is_reported_as_stopped(self):
+        def fake_docker(*args, **kwargs):
+            if args[:2] == ('container', 'inspect'):
+                raise subprocess.CalledProcessError(
+                    1, ['docker', *args], stderr='Error response from daemon: connection refused')
+            if args[:2] == ('container', 'ls'):
+                return types.SimpleNamespace(stdout='blocky-db exited\n')
+            raise AssertionError(f'nieoczekiwane wywołanie dockera: {args}')
+
+        with patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u.subprocess, 'run') as run:
+            with self.assertRaises(RuntimeError) as caught:
+                u.ready('blocky-db')
+        self.assertIn('zatrzymał się', str(caught.exception))
+        # Do sondy `docker exec` nie dochodzimy: kontener stoi.
+        run.assert_not_called()
+
+    def test_a_similar_name_is_not_taken_for_the_container_state(self):
+        # Filtr `name` jest wyrażeniem regularnym, więc wynik dopasowujemy po dokładnej
+        # nazwie; szerszy wynik demona nie może uchodzić za stan naszego kontenera.
+        def fake_docker(*args, **kwargs):
+            if args[:2] == ('container', 'inspect'):
+                raise subprocess.CalledProcessError(
+                    1, ['docker', *args], stderr='Error response from daemon: connection refused')
+            if args[:2] == ('container', 'ls'):
+                return types.SimpleNamespace(
+                    stdout='blocky-prometheus-old running\nblocky-prometheus-backup running\n')
+            raise AssertionError(f'nieoczekiwane wywołanie dockera: {args}')
+
+        with patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u.urllib.request, 'urlopen') as urlopen:
+            with self.assertRaises(u.DockerError) as caught:
+                u.ready('blocky-prometheus')
+        self.assertIn('stan jest nieznany', str(caught.exception))
+        urlopen.assert_not_called()
+
+    def test_an_unrecognized_state_from_the_list_is_not_treated_as_running(self):
+        def fake_docker(*args, **kwargs):
+            if args[:2] == ('container', 'inspect'):
+                raise subprocess.CalledProcessError(
+                    1, ['docker', *args], stderr='Error response from daemon: connection refused')
+            if args[:2] == ('container', 'ls'):
+                return types.SimpleNamespace(stdout='blocky-prometheus removing\n')
+            raise AssertionError(f'nieoczekiwane wywołanie dockera: {args}')
+
+        with patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u.urllib.request, 'urlopen') as urlopen:
+            with self.assertRaises(u.DockerError) as caught:
+                u.ready('blocky-prometheus')
+        self.assertIn('stan jest nieznany', str(caught.exception))
+        urlopen.assert_not_called()
+
+    def test_a_state_without_the_running_field_falls_back_to_the_list(self):
+        calls = []
+
+        def fake_docker(*args, **kwargs):
+            calls.append(args)
+            if args[:2] == ('container', 'inspect'):
+                return types.SimpleNamespace(stdout=json.dumps([{'State': {}}]))
+            if args[:2] == ('container', 'ls'):
+                return types.SimpleNamespace(stdout='blocky-prometheus running\n')
+            raise AssertionError(f'nieoczekiwane wywołanie dockera: {args}')
+
+        with patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u.urllib.request, 'urlopen', return_value=ReadyResponse()) as urlopen:
+            u.ready('blocky-prometheus')
+        self.assertIn(('container', 'ls'), [call[:2] for call in calls])
+        urlopen.assert_called_once()
+
+    def test_the_list_is_not_consulted_when_inspect_answers(self):
+        calls = []
+
+        def fake_docker(*args, **kwargs):
+            calls.append(args)
+            if args[:2] == ('container', 'inspect'):
+                return types.SimpleNamespace(stdout=json.dumps([{'State': {'Running': True}}]))
+            raise AssertionError(f'nieoczekiwane wywołanie dockera: {args}')
+
+        with patch.object(u, 'docker', side_effect=fake_docker), \
+                patch.object(u.urllib.request, 'urlopen', return_value=ReadyResponse()):
+            u.ready('blocky-prometheus')
+        self.assertEqual([call[:2] for call in calls], [('container', 'inspect')])
 
 
 if __name__ == '__main__':

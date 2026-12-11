@@ -270,12 +270,13 @@ def dump_database(output):
             # Ustawiona zmienna MARIADB_ROOT_PASSWORD nie znaczy, że hasło zgadza się z wolumenem.
             # Zrzut właściciela obejmuje same tabele, więc zapisujemy to w znaczniku zakresu.
             print('Zrzut przez root nie powiódł się (hasło root niezgodne z wolumenem?); ponawiam '
-                  'jako właściciel bazy blocky (bez procedur, zdarzeń i wyzwalaczy).',
+                  'jako właściciel bazy blocky (bez procedur i zdarzeń; wyzwalacze zostają '
+                  'w kopii).',
                   file=sys.stderr, flush=True)
             _rewind(output)
     else:
         print('Brak MARIADB_ROOT_PASSWORD w kontenerze bazy: zrzut wykonuje właściciel bazy blocky '
-              '(bez procedur, zdarzeń i wyzwalaczy).', file=sys.stderr, flush=True)
+              '(bez procedur i zdarzeń; wyzwalacze zostają w kopii).', file=sys.stderr, flush=True)
     docker('exec', 'blocky-db', 'sh', '-c', owner_command, stdout=output)
     return SCOPE_OWNER
 
@@ -562,11 +563,60 @@ def create_container(name, payload, api):
         connection.close()
 
 
+def running_from_list(name):
+    """Czy kontener działa, według `docker container ls` — niezależnego źródła stanu.
+
+    `docker inspect` i `docker container ls` to osobne zapytania do demona: awaria pierwszego
+    nie musi oznaczać awarii drugiego, więc stan kontenera da się potwierdzić także wtedy, gdy
+    inspekcja zawiedzie. Filtr `name` jest wyrażeniem regularnym, więc bierzemy wyłącznie
+    dokładne dopasowanie nazwy; przy dwóch trafieniach albo przy braku trafienia stanu nie
+    potwierdzamy.
+
+    Zwraca True (działa) albo False (stoi). Stan, którego nie da się potwierdzić, to
+    DockerError — „nie wiem" nie jest ani „działa", ani „stoi".
+    """
+    try:
+        result = docker('container', 'ls', '-a', '--filter', f'name=^/{name}$',
+                        '--format', '{{.Names}} {{.State}}', capture_output=True, text=True)
+    except subprocess.CalledProcessError as error:
+        raise DockerError(f'Demon Dockera nie potwierdził stanu kontenera {name} ani przez '
+                          f'inspect, ani przez container ls ({type(error).__name__}); '
+                          'stan jest nieznany') from None
+    states = [line.split() for line in result.stdout.splitlines() if line.strip()]
+    exact = [parts[1] for parts in states if len(parts) == 2 and parts[0] == name]
+    if len(exact) != 1:
+        raise DockerError(f'Demon Dockera nie potwierdził stanu kontenera {name}: container ls '
+                          f'zwrócił {len(exact)} dopasowań nazwy; stan jest nieznany '
+                          '(sprawdź docker ps -a)')
+    if exact[0] in ('running', 'paused', 'restarting'):
+        return True
+    if exact[0] in ('exited', 'created', 'dead'):
+        return False
+    raise DockerError(f'Demon Dockera zwrócił nierozpoznany stan kontenera {name} '
+                      f'({exact[0]}); stan jest nieznany')
+
+
+def container_running(name):
+    """Czy kontener działa: `docker inspect`, a gdy ten nie potwierdzi — `container ls`.
+
+    Sonda gotowości nie może zależeć wyłącznie od inspekcji: jej awaria nie mówi nic o
+    kontenerze, więc pytamy demona drugą komendą, zamiast przerywać pracę surowym błędem.
+    Brak potwierdzenia z obu źródeł to stan nieznany (DockerError) — gotowości nie wolno
+    wtedy ogłosić ani uznać kontenera za zatrzymany.
+    """
+    try:
+        running = (inspect('container', name).get('State') or {}).get('Running')
+    except DockerError:
+        running = None
+    if not isinstance(running, bool):
+        return running_from_list(name)
+    return running
+
+
 def ready(name, timeout=600):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        state = inspect('container', name)['State']
-        if not state['Running']:
+        if not container_running(name):
             raise RuntimeError(f'{name} zatrzymał się; sprawdź docker logs {name}')
         if name == 'blocky-db':
             command = ['docker', 'exec', name, 'healthcheck.sh', '--connect', '--innodb_initialized']
@@ -948,6 +998,44 @@ def harden_pprof(target, image_id, config_path=CONFIG_PATH):
     return backup
 
 
+def blocky_supports_pprof(container, image):
+    """Czy obraz Blocky, który działa teraz, zna klucz `pprof` (Blocky ≥ v0.36).
+
+    Starszy obraz odrzuca nieznany klucz przy starcie, więc dopisanie `pprof.enable: false`
+    do jego konfiguracji zatrzymałoby kontener po restarcie.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import configure
+    except ImportError:
+        return False
+    versions = current_versions('blocky', container, image)
+    return bool(versions) and max(versions) >= configure.PPROF_MIN_VERSION
+
+
+def harden_pprof_after_recovery(recovered, containers, old_images, targets, config_path=CONFIG_PATH):
+    """Utwardzenie profilera po odtworzeniu konfiguracji, gdy Blocky zostaje na obecnym obrazie.
+
+    Odwrócona kopia może mieć włączony profiler Go (`pprof.enable: true`): bez utwardzenia
+    profiler wystawiłby się w LAN przy najbliższym restarcie Blocky — niezależnie od tego,
+    czy obrazy się zmieniły. Obraz, na którym działamy, musi znać klucz `pprof`; starszy
+    odrzuciłby go przy starcie i kontener by nie wstał. Zwraca ścieżkę kopii albo None.
+    """
+    if recovered is None:
+        return None
+    if not blocky_supports_pprof(containers['blocky'], old_images['blocky']):
+        print('Ostrzeżenie: odtworzona konfiguracja może mieć włączony profiler Go, a działający '
+              'obraz Blocky nie zna klucza `pprof`; nie wyłączam go, bo kontener by nie wstał.',
+              file=sys.stderr, flush=True)
+        return None
+    try:
+        return harden_pprof(targets['blocky'], containers['blocky']['Image'], config_path=config_path)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise RuntimeError('Nie udało się wyłączyć profilera Go w odtworzonej konfiguracji '
+                           f'({type(error).__name__}); kontener Blocky może nie wstać — sprawdź '
+                           'config.yml i docker logs blocky') from error
+
+
 def _read_bytes(path):
     try:
         return path.read_bytes()
@@ -966,7 +1054,13 @@ def _monitoring_bytes(name, path):
         return data
     try:
         return prometheus_target.mask_blocky_target(data.decode('utf-8')).encode('utf-8')
-    except (UnicodeDecodeError, ValueError):
+    except UnicodeDecodeError:
+        return data
+    except ValueError as error:
+        # Plik o uszkodzonej strukturze (np. `scrape_configs` jako skalar) nie da się zamaskować:
+        # porównujemy go bez maski, ale mówimy operatorowi, dlaczego.
+        print(f'Ostrzeżenie: nie zmaskowano celu zadania blocky w {path} ({error}); '
+              'plik porównujemy bez maskowania.', file=sys.stderr, flush=True)
         return data
     except RecursionError:
         # Rekurencyjny alias YAML (`x: &x [*x]`) wywołuje w parserze nieskończoną
@@ -1122,8 +1216,9 @@ def run_update(args):
     # w trakcie zapisu zostawia plik pusty albo ucięty, a Blocky wtedy nie wstaje.
     # Najnowsza kopia `config.yml.backup-*` to ostatnia znana dobra treść — przywracamy
     # ją, zanim dowiemy się czegokolwiek o kontenerach. W trybie tylko do odczytu
-    # niczego nie przywracamy, tylko zgłaszamy problem.
-    recover_broken_config(read_only=bool(getattr(args, 'check', False)))
+    # niczego nie przywracamy, tylko zgłaszamy problem. Odwrócona kopia może mieć
+    # włączony profiler Go, więc utwardzimy go niezależnie od tego, czy obrazy się zmienią.
+    recovered = recover_broken_config(read_only=bool(getattr(args, 'check', False)))
     warn_monitoring_drift()
     warn_prometheus_target()
     allow_major = getattr(args, 'allow_major', False)
@@ -1172,12 +1267,18 @@ def run_update(args):
     # Uprawnienia katalogu konfiguracji pilnujemy niezależnie od tego, czy obraz się zmienia:
     # stara instalacja z katalogiem 0755 wystawia hasło z DSN każdemu lokalnemu użytkownikowi.
     enforce_base_permissions()
-    require_free_space(getattr(args, 'min_free_gb', DEFAULT_MIN_FREE_GB))
+    # Próg wolnego miejsca jest jeden dla całej aktualizacji: operator podaje go flagą
+    # `--min-free-gb`, więc obie kontrole miejsca muszą używać tej samej wartości.
+    min_free_gb = getattr(args, 'min_free_gb', DEFAULT_MIN_FREE_GB)
+    require_free_space(min_free_gb)
     for target in targets.values():
         pull(target)
     new_images = {name: inspect('image', target) for name, target in targets.items()}
     changed = [name for name in SERVICES if containers[name]['Image'] != new_images[name]['Id']]
     if not changed:
+        # Obrazy są aktualne, ale odtworzona konfiguracja mogła przywrócić włączony
+        # profiler Go: utwardzamy go, bo i tak niczego nie zatrzymujemy.
+        harden_pprof_after_recovery(recovered, containers, old_images, targets)
         print('Wszystkie obrazy są aktualne. Nie restartowano usług.')
         return
     payloads = {name: create_payload(containers[name], old_images[name], new_images[name]) for name in changed}
@@ -1232,6 +1333,10 @@ def run_update(args):
                    'validate', '--config', '/app/config.yml')
             # Stan DNS przed wymianą: bez niego nie odróżnimy regresji obrazu od awarii upstreamu.
             baseline = dns_status()
+        else:
+            # Blocky zostaje na obecnym obrazie, a odtworzona konfiguracja mogła przywrócić
+            # włączony profiler Go: utwardzamy go, zanim zatrzymamy pozostałe usługi.
+            pprof_backup = harden_pprof_after_recovery(recovered, containers, old_images, targets)
         # Znacznik zakresu piszemy przed zrzutem: przerwany zrzut zostawia w katalogu kopii plik,
         # który restore.sh rozpozna jako niekompletną kopię i odmówi odtworzenia.
         (backup / 'mariadb.sql.scope').write_text('incomplete\n')
@@ -1264,7 +1369,7 @@ def run_update(args):
                 # Rozmiar zmierzyliśmy przed zatrzymaniem kontenera, więc jest znany:
                 # rezerwujemy miejsce na kopię danych obok progu statycznego.
                 size = data_sizes[name]
-                require_free_bytes(size * 1024 + DEFAULT_MIN_FREE_GB * 1024 ** 3, ('/opt',))
+                require_free_bytes(size * 1024 + min_free_gb * 1024 ** 3, ('/opt',))
                 # Znacznik kompletności: przerwane `docker cp` zostawia niepusty, ale niepełny
                 # katalog, który restore.sh musi odrzucić, zamiast uznać go za kopię.
                 marker = backup / (name + '-data.scope')
