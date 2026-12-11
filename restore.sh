@@ -120,6 +120,154 @@ env_password() {
     sed -n "s/^$2=//p" "$1" | head -n 1
 }
 
+# Hasło z DSN w `queryLog.target` config.yml (format user:hasło@tcp(host:port)/baza).
+# $1: plik config.yml. Na standardowym wyjściu samo hasło — nigdzie go nie wypisujemy,
+# więc DSN ani hasło nie trafiają do logu ani na terminal.
+# Kody wyjścia: 0 — hasło znalezione, 3 — w pliku nie ma sekcji queryLog,
+# 4 — sekcja jest, ale hasła z niej nie da się odczytać, 5 — pliku nie da się odczytać.
+config_dsn_password() {
+    python3 - "$1" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+try:
+    text = path.read_text()
+except OSError as error:
+    print(f'  {error}', file=sys.stderr)
+    raise SystemExit(5)
+
+
+def from_yaml():
+    """Target z queryLog: (target, czy_sekcja_jest). Gdy nie ma PyYAML albo pliku
+    nie da się sparsować, zwraca (None, False) i decyduje wersja tekstowa."""
+    try:
+        import yaml
+    except ImportError:
+        return None, False
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None, False
+    if not isinstance(document, dict) or 'queryLog' not in document:
+        return None, False
+    section = document.get('queryLog')
+    if not isinstance(section, dict):
+        return None, True
+    value = section.get('target')
+    return (value if isinstance(value, str) else None), True
+
+
+def from_text():
+    """Target z tekstu config.yml, gdy PyYAML nie ma: (target, czy_sekcja_jest)."""
+    section = False
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        if section:
+            if raw[:1] in (' ', '\t'):
+                match = re.match(r'\s*target\s*:\s*(.*)$', raw)
+                if match:
+                    return match.group(1).strip().strip('"\''), True
+                continue
+            section = False
+        match = re.match(r'^queryLog\s*:\s*(.*)$', raw)
+        if match:
+            rest = match.group(1).strip()
+            if rest.startswith('{'):
+                inner = re.search(r'''target\s*:\s*(?:"([^"]*)"|'([^']*)'|([^,}]+))''', rest)
+                if inner:
+                    return (inner.group(1) or inner.group(2) or inner.group(3)).strip(), True
+                return None, True
+            section = True
+    return None, False
+
+
+target, has_section = from_yaml()
+if target is None and not has_section:
+    target, has_section = from_text()
+if not has_section:
+    raise SystemExit(3)
+if not target:
+    raise SystemExit(4)
+# DSN bazy: user:hasło@tcp(host:port)/baza. Adres URL sprawdzamy pierwszy, bo
+# w formie postgres://user:hasło@host/dba dwukropek jest także w schemacie.
+match = re.match(r'^[a-zA-Z][\w+.-]*://[^:/]*:([^@]*)@', target)
+if not match:
+    match = re.match(r'^[^:]*:([^@]*)@', target)
+if not match:
+    raise SystemExit(4)
+print(match.group(1))
+PY
+}
+
+# Schemat, do którego należy definicja tabeli log_entries w zrzucie: $1 - plik zrzutu.
+# Wypisuje jeden z wyników:
+#   ok               — definicja należy do schematu blocky,
+#   missing          — w zrzucie nie ma definicji log_entries,
+#   foreign SCHEMAT  — definicja należy do innego schematu,
+#   ambiguous        — schematu definicji nie da się ustalić.
+# Definicja należy do schematu aktywnego w chwili jej zapisania, czyli do ostatniego
+# `USE` przed nią. Zrzut bez żadnego `USE` importujemy do schematu blocky, więc
+# definicja z takiego zrzutu też należy do blocky.
+dump_log_entries_schema() {
+    awk '
+        BEGIN { schema = ""; total_use = 0; hits = 0 }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            lower = tolower(line)
+            if (match(lower, /^[ \t]*use[ \t]+/)) {
+                rest = substr(line, RSTART + RLENGTH)
+                sub(/;.*$/, "", rest)
+                gsub(/`/, "", rest)
+                gsub(/[ \t\r]/, "", rest)
+                if (rest != "") { schema = rest; total_use = 1 }
+            }
+            if (match(lower, /^[ \t]*create[ \t]+table[ \t]+/)) {
+                rest = substr(line, RSTART + RLENGTH)
+                lower_rest = tolower(rest)
+                if (match(lower_rest, /^[ \t]*if[ \t]+not[ \t]+exists[ \t]+/)) {
+                    rest = substr(rest, RLENGTH + 1)
+                }
+                name = rest
+                if (match(name, /[ \t(]/)) name = substr(name, 1, RSTART - 1)
+                gsub(/`/, "", name)
+                if (name ~ /(^|\.)log_entries$/) {
+                    hits++
+                    hit_use[hits] = total_use
+                    hit_schema[hits] = schema
+                    hit_explicit[hits] = ""
+                    if (index(name, ".") > 0) {
+                        split(name, parts, ".")
+                        hit_explicit[hits] = parts[1]
+                    }
+                }
+            }
+        }
+        END {
+            if (hits == 0) { print "missing"; exit 0 }
+            verdict = "ok"
+            for (i = 1; i <= hits; i++) {
+                owner = hit_explicit[i]
+                if (owner == "") {
+                    if (hit_use[i] == 0) {
+                        # Definicja bez USE przed nią: schematem byłby cel importu (blocky),
+                        # ale tylko w zrzucie, który w ogóle nie zmienia schematu.
+                        if (total_use == 0) continue
+                        verdict = "ambiguous"; break
+                    }
+                    owner = hit_schema[i]
+                }
+                if (owner != "blocky") { verdict = "foreign " owner; break }
+            }
+            print verdict
+        }
+    ' "$1"
+}
+
 # Katalog roboczy z kopiami baz Grafany sprzątamy zawsze: trzyma dane, których nie ma
 # w kopii zapasowej użytkownika.
 cleanup_grafana_workdir() {
@@ -223,6 +371,28 @@ PY
         die "Kopia nie zawiera config/monitoring/mariadb.env, a config.yml ma sekcję queryLog z DSN." \
             'Hasło z kopii jest nieznane: odtworzenie samego config.yml złamałoby historię DNS.'
     fi
+    # Para z kopii musi być spójna: hasło w DSN (config.yml) i hasło w mariadb.env.
+    # Niespójna para w kopii oznacza, że po odtworzeniu Blocky dostałby DSN, który nic
+    # nie zapisuje. Odbieramy to zanim cokolwiek zmienimy i zanim ruszy import bazy.
+    if [[ -n $env_source ]]; then
+        copy_dsn_password=''
+        copy_dsn_state=''
+        if copy_dsn_password=$(config_dsn_password "$config_source"); then
+            copy_dsn_state=found
+        else
+            copy_dsn_state=$?
+        fi
+        copy_env_password=$(env_password "$env_source" MARIADB_PASSWORD)
+        if [[ $copy_dsn_state == found && -n $copy_env_password && $copy_dsn_password != "$copy_env_password" ]]; then
+            die "Kopia ma niespójne hasła: DSN w $config_source i $env_source wskazują różne hasła." \
+                'Po odtworzeniu historia DNS (queryLog) przestałaby się zapisywać.' \
+                'Popraw kopię albo odtwórz konfigurację i bazę z tego samego źródła.'
+        fi
+        if [[ $copy_dsn_state == 4 ]]; then
+            echo "Uwaga: $config_source ma sekcję queryLog, ale nie udało się z niej odczytać hasła DSN." >&2
+            echo 'Nie mogę porównać hasła DSN z hasłem z mariadb.env.' >&2
+        fi
+    fi
     # Inne porty nasłuchu zmieniają dostępność DNS dla całej sieci: wymagają jawnej zgody.
     # Bez PyYAML nie umiemy porównać portów, więc zachowujemy się zachowawczo.
     if ! python3 - "$base/config.yml" "$config_source" <<'PY'
@@ -302,8 +472,9 @@ if $do_database; then
         echo 'Jeśli hasło w mariadb.env zmieniło się po kopii, odtwórz je z katalogu kopii.' >&2
         echo 'Uwaga: zrzut przywraca hasła z mysql.user, ale grafana.env pozostaje bez zmian.' >&2
         echo 'Datasource BlockyLogs w Grafanie (monitoring/grafana/provisioning/datasources/blocky.yml) czyta' >&2
-        echo 'hasło z grafana.env i przestanie działać, dopóki hasła nie wrócą do spójności.' >&2
-        echo 'Przywracają to dane Grafany (--grafana) albo ponowne uruchomienie install.sh.' >&2
+        echo 'hasło z grafana.env (BLOCKY_DB_PASSWORD) i przestanie działać, dopóki hasła nie wrócą do spójności.' >&2
+        echo '--grafana odtwarza bazę Grafany wraz z hasłem administratora, ale hasła datasource nie zmienia.' >&2
+        echo 'Naprawa: popraw BLOCKY_DB_PASSWORD w monitoring/grafana.env i odtwórz kontener Grafany (install.sh).' >&2
         db_password_var=MARIADB_ROOT_PASSWORD
         db_user=root
         db_extra=''
@@ -365,18 +536,45 @@ if $do_database; then
     # Wzorzec musi zaczynać się od CREATE TABLE: komentarz (`-- CREATE TABLE log_entries (`)
     # i sama instrukcja INSERT nie definiują tabeli, więc zrzut bez definicji nie wystarczy.
     # Nazwa tabeli musi kończyć się na granicy słowa: `log_entries_archive` to inna tabela.
-    # Backtick bierzemy z ${bt}: w wyrażeniu regularnym jest znakiem dosłownym.
-    log_entries_pattern="^CREATE TABLE (IF NOT EXISTS )?${bt}?log_entries${bt}?([ (]|$)"
-    if [[ $live_log_entries =~ ^[1-9][0-9]*$ ]] &&
-        ! grep -qiE "$log_entries_pattern" "$dump"; then
-        if $allow_missing_log_entries; then
-            echo 'UWAGA: zrzut nie zawiera definicji tabeli log_entries, a żywa baza ją ma.' >&2
-            echo 'Odtwarzam mimo to (--allow-missing-log-entries): historia DNS zniknie z bazy.' >&2
-        else
-            die "Kopia nie zawiera tabeli log_entries, a żywa baza ją ma; nie odtwarzam." \
-                "Baza pozostaje nietknięta. Zrzut: $dump" \
-                'Jeśli kopia pochodzi sprzed włączenia queryLog, powtórz z --allow-missing-log-entries.'
-        fi
+    # Definicja musi też należeć do schematu blocky: zrzut z `USE inny_schemat;` przed
+    # `CREATE TABLE log_entries` tworzy tabelę w obcym schemacie, a po imporcie
+    # blocky.log_entries nie istnieje. Bramka wiąże definicję ze schematem aktywnym
+    # w chwili jej zapisania (ostatnie `USE` przed definicją).
+    log_entries_schema=$(dump_log_entries_schema "$dump") || log_entries_schema=''
+    if [[ $live_log_entries =~ ^[1-9][0-9]*$ ]]; then
+        case $log_entries_schema in
+            ok) ;;
+            missing)
+                if $allow_missing_log_entries; then
+                    echo 'UWAGA: zrzut nie zawiera definicji tabeli log_entries, a żywa baza ją ma.' >&2
+                    echo 'Odtwarzam mimo to (--allow-missing-log-entries): historia DNS zniknie z bazy.' >&2
+                else
+                    die "Kopia nie zawiera tabeli log_entries, a żywa baza ją ma; nie odtwarzam." \
+                        "Baza pozostaje nietknięta. Zrzut: $dump" \
+                        'Jeśli kopia pochodzi sprzed włączenia queryLog, powtórz z --allow-missing-log-entries.'
+                fi
+                ;;
+            foreign*)
+                foreign_schema=${log_entries_schema#foreign }
+                if $allow_missing_log_entries; then
+                    echo "UWAGA: zrzut definiuje tabelę log_entries w schemacie $foreign_schema, a nie w blocky." >&2
+                    echo 'Odtwarzam mimo to (--allow-missing-log-entries): historia DNS zniknie z bazy.' >&2
+                else
+                    die "Kopia definiuje tabelę log_entries w schemacie $foreign_schema, a nie w blocky; nie odtwarzam." \
+                        "Baza pozostaje nietknięta. Zrzut: $dump" \
+                        'Po odtworzeniu schemat blocky nie miałby tabeli log_entries, a historia DNS zniknęłaby.'
+                fi
+                ;;
+            ambiguous)
+                die 'Kopia definiuje tabelę log_entries poza jednoznacznym schematem blocky; nie odtwarzam.' \
+                    "Baza pozostaje nietknięta. Zrzut: $dump" \
+                    'Definicja tabeli stoi przed pierwszym USE, a zrzut zmienia schemat w trakcie.'
+                ;;
+            *)
+                die "Nie udało się ustalić schematu tabeli log_entries w zrzucie $dump; nie odtwarzam." \
+                    'Baza pozostaje nietknięta.'
+                ;;
+        esac
     fi
 fi
 
@@ -401,7 +599,9 @@ if $do_grafana; then
     # jednego, a odtworzona ma. Sam rozmiar bywa mylący — nowa Grafana potrafi skompaktować
     # bazę do rozmiaru mniejszego niż kopia. Grafana 13.x trzyma datasourcy w tabeli
     # `data_source` (nie `datasource`), więc pytanie o `datasource` zwróciłoby zero wierszy
-    # i kontrola treści cicho degenerowałaby do porównania rozmiaru.
+    # i kontrola treści cicho degenerowałaby do porównania rozmiaru. Starsze kopie mają
+    # tabelę `datasource`: bierzemy ją pod tę samą kontrolę, inaczej treść zostaje
+    # niesprawdzona.
     # Czytamy zawsze parę (grafana.db, grafana.db-wal): kopia to surowy `docker cp`, w którym
     # dane mogą być tylko w WAL-u. SQLite odtwarza WAL tylko wtedy, gdy może utworzyć plik
     # grafana.db-shm obok bazy, a takiego pliku w katalogu kopii zapasowej zostawiać nie
@@ -415,7 +615,9 @@ import sys
 import tempfile
 
 # Grafana 13.x trzyma datasourcy w `data_source`; `datasource` to nazwa z innych wersji.
+# Logiczna nazwa tabeli i nazwy, pod którymi szukamy jej w bazie.
 TABLES = ('dashboard', 'data_source')
+ALIASES = {'dashboard': ('dashboard',), 'data_source': ('data_source', 'datasource')}
 
 
 def stage(source, directory):
@@ -436,12 +638,13 @@ def counts(directory):
     try:
         names = {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
-        if not all(table in names for table in TABLES):
-            return None
         result = {}
         for table in TABLES:
+            actual = next((name for name in ALIASES[table] if name in names), None)
+            if actual is None:
+                return None
             result[table] = connection.execute(
-                'SELECT COUNT(*) FROM "' + table + '"').fetchone()[0]
+                'SELECT COUNT(*) FROM "' + actual + '"').fetchone()[0]
         return result
     finally:
         connection.close()
@@ -539,13 +742,16 @@ PY
     grafana_owner=$(docker run --rm --entrypoint sh "$grafana_image" -c 'echo "$(id -u):$(id -g)"' 2>/dev/null || true)
     [[ $grafana_owner =~ ^[0-9]+:[0-9]+$ ]] || die "Nie udało się ustalić właściciela plików obrazu $grafana_image."
     # Pozostałości przerwanego odtwarzania: .restore-old może być jedyną ocalałą kopią danych,
-    # więc kolejna próba ich nie kasuje — wymaga ręcznego rozstrzygnięcia.
+    # więc kolejna próba ich nie kasuje — wymaga ręcznego rozstrzygnięcia. Znaczniki fazy
+    # (.restore-phase) i zakończenia (.restore-commit) też zatrzymują próbę: bez nich nie
+    # wiadomo, w jakim stanie jest wolumen.
     if ! docker run --rm --user 0 --entrypoint sh \
         --mount "type=volume,src=$grafana_volume,dst=/dst" "$grafana_image" -c '
             # blockysetup:leftovers
-            [ ! -e /dst/.restore-old ] && [ ! -e /dst/.restore-tmp ]'; then
-        die "Wolumen $grafana_volume zawiera pozostałości przerwanego odtwarzania (.restore-old lub .restore-tmp)." \
-            "Sprawdź je przed ponowną próbą: docker run --rm --user 0 --entrypoint sh --mount type=volume,src=$grafana_volume,dst=/dst $grafana_image -c 'ls -la /dst/.restore-old /dst/.restore-tmp'"
+            [ ! -e /dst/.restore-old ] && [ ! -e /dst/.restore-tmp ] &&
+            [ ! -e /dst/.restore-phase ] && [ ! -e /dst/.restore-commit ]'; then
+        die "Wolumen $grafana_volume zawiera pozostałości przerwanego odtwarzania (.restore-old, .restore-tmp, .restore-phase lub .restore-commit)." \
+            "Sprawdź je przed ponowną próbą: docker run --rm --user 0 --entrypoint sh --mount type=volume,src=$grafana_volume,dst=/dst $grafana_image -c 'ls -la /dst/.restore-old /dst/.restore-tmp /dst/.restore-phase /dst/.restore-commit'"
     fi
 fi
 
@@ -571,6 +777,287 @@ write_config() {
     chmod 0700 "$base" || return 1
 }
 
+# ---------------------------------------------------------------------------
+# Podmiana wolumenu Grafany. Skrypty wykonują się w jednorazowych kontenerach:
+# /dst to wolumen Grafany, /src to kopia zapasowa.
+# Znaczniki .restore-phase i .restore-commit mówią, w której fazie podmiany skrypt
+# przerwał: dzięki temu przerwany proces umie dokończyć albo bezpiecznie wycofać
+# podmianę, zamiast zostawić wolumen w połowie i Grafanę zatrzymaną.
+# ---------------------------------------------------------------------------
+# Czy w tej rundzie w ogóle dotykamy wolumenu Grafany (pułapki uzgadniają tylko wtedy).
+grafana_swap_active=false
+# Czy odtworzone dane Grafany przeszły weryfikację (zdrowie i treść bazy). Dopiero
+# wtedy .restore-old przestaje być jedyną kopią danych sprzed odtworzenia i wolno ją
+# usunąć. Ustawiana wyłącznie w głównym przebiegu, tuż przed sprzątaniem.
+grafana_verified=false
+# Czy powrót do poprzednich danych się nie udał: wtedy .restore-old to jedyna kopia
+# danych sprzed odtworzenia i nikt nie może jej skasować.
+grafana_rollback_failed=false
+# Czy Grafana działała przed odtwarzaniem: kontener celowo zatrzymany ma zostać
+# zatrzymany, także po wycofaniu podmiany.
+grafana_was_running=false
+grafana_swap_script=$(cat <<'SWAP'
+    # blockysetup:swap
+    set -e
+    owner=$1
+    [ ! -e /dst/.restore-old ] && [ ! -e /dst/.restore-tmp ] &&
+    [ ! -e /dst/.restore-phase ] && [ ! -e /dst/.restore-commit ] || exit 3
+    mkdir /dst/.restore-tmp
+    cp -a /src/. /dst/.restore-tmp/
+    [ -n "$(ls -A /dst/.restore-tmp)" ] || exit 12
+    chown -R "$owner" /dst/.restore-tmp
+    mkdir /dst/.restore-old
+    for item in /dst/* /dst/.[!.]* /dst/..?*; do
+        case $item in /dst/.restore-tmp|/dst/.restore-old) continue ;; esac
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        mv "$item" /dst/.restore-old/
+    done
+    # Stare dane leżą teraz w całości w .restore-old. Znacznik fazy pozwala odróżnić
+    # ten stan od podmiany przerwanej w połowie: wycofanie może wtedy bezpiecznie
+    # odłożyć nowe dane i przywrócić stare.
+    printf 'old-moved\n' > /dst/.restore-phase
+    for item in /dst/.restore-tmp/* /dst/.restore-tmp/.[!.]* /dst/.restore-tmp/..?*; do
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        mv "$item" /dst/ || exit 11
+    done
+    rmdir /dst/.restore-tmp || exit 11
+    # Podmiana się skończyła: znacznik pozwala odróżnić ją od przerwania w połowie.
+    # Znacznik fazy zdejmujemy dopiero po zapisie .restore-commit. Gdyby zniknął pierwszy,
+    # przerwanie między tymi dwiema liniami zostawiłoby stan „old" (jest .restore-old, nie ma
+    # znaczników), a powrót „rollback-prepare" włożyłby stare dane między nowe. Dopóki faza
+    # leży na wolumenie, każda porażka po kroku 2 to stan „swap" i wraca przez rollback-swap.
+    printf 'committed\n' > /dst/.restore-commit || exit 11
+    rm -f /dst/.restore-phase || exit 11
+SWAP
+)
+# Po zakończeniu kroku 2 w /dst nie ma nic poza .restore-old, więc wszystko, co leży
+# w /dst, pochodzi z kopii albo dopisała to Grafana: odkładamy to, nic nie kasujemy.
+grafana_rollback_swap_script=$(cat <<'ROLLBACK_SWAP'
+    # blockysetup:rollback-swap
+    set -e
+    [ -d /dst/.restore-old ] || { echo "brak .restore-old" >&2; exit 1; }
+    [ -d /dst/.restore-tmp ] || mkdir /dst/.restore-tmp
+    for item in /dst/* /dst/.[!.]* /dst/..?*; do
+        case $item in /dst/.restore-old|/dst/.restore-tmp) continue ;; esac
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        mv "$item" /dst/.restore-tmp/
+    done
+    for item in /dst/.restore-old/* /dst/.restore-old/.[!.]* /dst/.restore-old/..?*; do
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        mv "$item" /dst/
+    done
+    rm -f /dst/.restore-phase /dst/.restore-commit
+    rmdir /dst/.restore-old
+    rm -rf /dst/.restore-tmp
+ROLLBACK_SWAP
+)
+# Porażka przed zakończeniem kroku 2: w /dst mogą zostać nieprzeniesione stare wpisy,
+# więc kasujemy wyłącznie .restore-tmp, a z .restore-old wracamy tym, co się przeniosło.
+grafana_rollback_prepare_script=$(cat <<'ROLLBACK_PREPARE'
+    # blockysetup:rollback-prepare
+    set -e
+    if [ -d /dst/.restore-old ]; then
+        for item in /dst/.restore-old/* /dst/.restore-old/.[!.]* /dst/.restore-old/..?*; do
+            [ -e "$item" ] || [ -L "$item" ] || continue
+            mv "$item" /dst/
+        done
+        rmdir /dst/.restore-old
+    fi
+    rm -f /dst/.restore-phase /dst/.restore-commit
+    rm -rf /dst/.restore-tmp
+ROLLBACK_PREPARE
+)
+grafana_cleanup_script=$(cat <<'CLEANUP'
+    # blockysetup:cleanup
+    set -e
+    rm -rf /dst/.restore-old /dst/.restore-tmp /dst/.restore-phase /dst/.restore-commit
+CLEANUP
+)
+grafana_size_script=$(cat <<'SIZE'
+    # blockysetup:size
+    stat -c %s /dst/grafana.db 2>/dev/null || echo 0
+SIZE
+)
+grafana_content_script=$(cat <<'CONTENT'
+    # blockysetup:content
+    # $1: nazwa pliku z /dst (grafana.db albo grafana.db-wal).
+    # Kod 3: pliku nie ma. Wolumen bez pliku WAL to baza zcheckpointowana;
+    # pusty plik WAL tylko by ją zepsuł.
+    if [ -f "/dst/$1" ]; then
+        cat "/dst/$1"
+    else
+        exit 3
+    fi
+CONTENT
+)
+# Faza podmiany na wolumenie. Jedna nazwa, jeden stan: przerwany skrypt wie, co
+# zastał i co z tym zrobić.
+grafana_state_script=$(cat <<'STATE'
+    # blockysetup:state
+    # committed — podmiana dokończyła się (jest .restore-commit),
+    # swap     — stare dane leżą w całości w .restore-old (jest .restore-phase),
+    # old      — stare dane są dzielone między /dst a .restore-old,
+    # tmp      — powstała tylko kopia tymczasowa,
+    # clean    — na wolumenie nie ma śladów podmiany.
+    if [ -e /dst/.restore-commit ]; then echo committed; exit 0; fi
+    if [ -e /dst/.restore-phase ]; then echo swap; exit 0; fi
+    if [ -d /dst/.restore-old ]; then echo old; exit 0; fi
+    if [ -e /dst/.restore-tmp ]; then echo tmp; exit 0; fi
+    echo clean
+STATE
+)
+# $1: skrypt sh, $2: argument skryptu, $3: with-source dokłada kopię jako /src.
+grafana_volume_run() {
+    local script=$1 arg=$2
+    local mounts=(--mount "type=volume,src=$grafana_volume,dst=/dst")
+    if [[ ${3-} == with-source ]]; then
+        mounts+=(--mount "type=bind,src=$grafana_data,dst=/src,readonly")
+    fi
+    docker run --rm --user 0 --entrypoint sh "${mounts[@]}" "$grafana_image" -c "$script" sh "$arg"
+}
+# Kładzie parę (grafana.db, grafana.db-wal) z wolumenu w katalog roboczy.
+# $1: katalog docelowy. Kody: 0 — gotowe, 1 — nie udało się skopiować.
+grafana_stage_volume() {
+    local target=$1
+    local status=0
+    mkdir -p "$target" || return 1
+    grafana_volume_run "$grafana_content_script" 'grafana.db' > "$target/grafana.db" 2>/dev/null || return 1
+    grafana_volume_run "$grafana_content_script" 'grafana.db-wal' > "$target/grafana.db-wal" 2>/dev/null || status=$?
+    if [[ $status == 3 ]]; then
+        rm -f "$target/grafana.db-wal"
+    elif [[ $status != 0 ]]; then
+        return 1
+    fi
+    return 0
+}
+# Wracamy do .restore-old i kończymy skrypt: używane, gdy odtworzone dane nie nadają się
+# do pracy (Grafana nie wstała albo wstała ze świeżą bazą zamiast odtworzonej).
+grafana_restore_old() {
+    docker stop blocky-grafana >/dev/null 2>&1 || true
+    grafana_volume_run "$grafana_rollback_swap_script" ''
+}
+# Grafana startuje tylko wtedy, gdy działała przed odtwarzaniem: kontener celowo
+# zatrzymany ma zostać zatrzymany. Funkcja nie przerywa skryptu błędem — o tym, czy
+# kontener wstał, mówi komunikat tego, kto ją wywołał.
+grafana_start_if_was_running() {
+    $grafana_was_running || return 0
+    docker start blocky-grafana >/dev/null 2>&1 || true
+    return 0
+}
+# Czekamy, aż wolumen zwolnią inne kontenery: klient `docker run` mógł zginąć, a
+# kontener podmieniający dalej pracuje na wolumenie. Ograniczony czas, bo czekanie
+# w nieskończoność nie pomaga.
+grafana_wait_volume_free() {
+    local attempt users
+    for ((attempt=0; attempt<15; attempt++)); do
+        # Grafana sama wisi na tym wolumenie: dopóki działa, nie ruszamy danych pod nią.
+        if [[ $(docker inspect --format '{{.State.Running}}' blocky-grafana 2>/dev/null || echo '') == true ]]; then
+            return 1
+        fi
+        users=$(docker ps --filter "volume=$grafana_volume" --format '{{.Names}}' 2>/dev/null) || return 0
+        users=$(printf '%s\n' "$users" | grep -v '^blocky-grafana$' || true)
+        if [[ -z $users ]]; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+# Uzgadnia stan wolumenu Grafany z tym, co faktycznie zostało zrobione. Wywoływana
+# z pułapek: przerwany proces podmiany mógł zostawić wolumen w połowie, a Grafanę
+# zatrzymaną bez wyjaśnienia.
+grafana_reconcile_volume() {
+    $grafana_swap_active || return 0
+    local state=''
+    # Stan wolumenu czytamy zawsze, także wtedy, gdy Grafana na nim pracuje: podmiana mogła się
+    # dokończyć, a Grafana wstać na nowych danych (sygnał w oknie `wait_grafana`). W stanie
+    # „committed" nic w /dst nie przenosimy, więc kontener na wolumenie nam nie przeszkadza.
+    # Pozostałe stany wracają przez przenoszenie danych w /dst i wymagają wolnego wolumenu.
+    state=$(grafana_volume_run "$grafana_state_script" '' 2>/dev/null) || state=''
+    if [[ $state != committed ]] && ! grafana_wait_volume_free; then
+        echo 'Nie udało się potwierdzić, że wolumen Grafany jest wolny; podmiana pozostaje nierozstrzygnięta.' >&2
+        echo "Wolumen: $grafana_volume. Sprawdź go ręcznie: docker run --rm --user 0 --entrypoint sh --mount type=volume,src=$grafana_volume,dst=/dst $grafana_image -c 'ls -la /dst'" >&2
+        return 1
+    fi
+    # Po odczekaniu czytamy stan jeszcze raz: inny kontener mógł w międzyczasie dokończyć
+    # podmianę, a w stanie „committed" odczyt jest tylko powtórzeniem.
+    state=$(grafana_volume_run "$grafana_state_script" '' 2>/dev/null) || state=''
+    case $state in
+        committed)
+            # Podmiana dokończyła się przed przerwaniem: zostaje sprzątanie i start Grafany.
+            if $grafana_rollback_failed; then
+                # Powrót do poprzednich danych już się nie udał: .restore-old to jedyna
+                # kopia danych sprzed odtworzenia, więc zostaje i rozstrzyga operator.
+                echo 'Podmiana wolumenu Grafany dokończyła się, ale powrót do poprzednich danych się nie udał.' >&2
+                echo "Poprzednie dane: /var/lib/grafana/.restore-old w wolumenie $grafana_volume. Grafana pozostaje zatrzymana." >&2
+                return 1
+            fi
+            if $grafana_verified; then
+                if grafana_volume_run "$grafana_cleanup_script" ''; then
+                    echo "Sprzątanie wolumenu Grafany dokończone po przerwaniu (wolumen $grafana_volume)." >&2
+                else
+                    echo "Nie udało się posprzątać wolumenu Grafany (wolumen $grafana_volume)." >&2
+                fi
+            else
+                # Nowe dane leżą już na wolumenie, ale nikt ich nie sprawdził: Grafana nie
+                # wstała jeszcze na tych danych, a treści bazy nie porównaliśmy z kopią.
+                # .restore-old to jedyna kopia danych sprzed odtworzenia, więc zostaje razem
+                # ze znacznikami — kasowanie jej teraz odbierałoby powrót, gdyby odtworzone
+                # dane okazały się bezużyteczne.
+                echo 'Podmiana wolumenu Grafany dokończyła się przed przerwaniem, ale odtworzone dane nie zostały zweryfikowane.' >&2
+                echo "Poprzednie dane: /var/lib/grafana/.restore-old w wolumenie $grafana_volume — sprawdź Grafanę, a potem usuń je ręcznie." >&2
+                echo "Usuwanie: docker run --rm --user 0 --entrypoint sh --mount type=volume,src=$grafana_volume,dst=/dst $grafana_image -c 'rm -rf /dst/.restore-old /dst/.restore-tmp /dst/.restore-phase /dst/.restore-commit'" >&2
+            fi
+            ;;
+        swap)
+            # Stare dane leżą w całości w .restore-old, a nowe wchodzą na miejsce: wracamy.
+            if grafana_volume_run "$grafana_rollback_swap_script" ''; then
+                echo 'Podmiana wolumenu Grafany została wycofana; dane sprzed odtworzenia są z powrotem na miejscu.' >&2
+            else
+                echo 'Nie udało się wycofać podmiany wolumenu Grafany.' >&2
+                echo "Poprzednie dane: /var/lib/grafana/.restore-old w wolumenie $grafana_volume." >&2
+            fi
+            ;;
+        old)
+            # Stare dane są dzielone między /dst a .restore-old: składamy je z powrotem.
+            if grafana_volume_run "$grafana_rollback_prepare_script" ''; then
+                echo 'Podmiana wolumenu Grafany została wycofana; dane sprzed odtworzenia są z powrotem na miejscu.' >&2
+            else
+                echo 'Nie udało się wycofać podmiany wolumenu Grafany.' >&2
+                echo "Poprzednie dane: /var/lib/grafana/.restore-old w wolumenie $grafana_volume." >&2
+            fi
+            ;;
+        tmp)
+            # Powstała tylko kopia tymczasowa: stare dane są nietknięte, kasujemy kopię.
+            if grafana_volume_run "$grafana_cleanup_script" ''; then
+                echo 'Kopia tymczasowa Grafany usunięta po przerwaniu; dane sprzed odtworzenia są nietknięte.' >&2
+            else
+                echo "Nie udało się usunąć kopii tymczasowej w wolumenie $grafana_volume." >&2
+            fi
+            ;;
+        clean)
+            ;;
+        *)
+            echo 'Nie udało się ustalić stanu wolumenu Grafany po przerwaniu.' >&2
+            echo "Wolumen: $grafana_volume. Sprawdź go ręcznie: docker run --rm --user 0 --entrypoint sh --mount type=volume,src=$grafana_volume,dst=/dst $grafana_image -c 'ls -la /dst'" >&2
+            return 1
+            ;;
+    esac
+    # Grafana wraca do życia tylko wtedy, gdy działała przed odtwarzaniem.
+    if ! $grafana_was_running; then
+        echo 'Grafana była zatrzymana przed odtwarzaniem — zostawiam ją zatrzymaną.' >&2
+        return 0
+    fi
+    if [[ $(docker inspect --format '{{.State.Running}}' blocky-grafana 2>/dev/null || echo '') == true ]]; then
+        return 0
+    fi
+    if docker start blocky-grafana >/dev/null 2>&1; then
+        echo 'Grafana uruchomiona ponownie po przerwaniu.' >&2
+    else
+        echo 'Nie udało się uruchomić ponownie kontenera blocky-grafana po przerwaniu.' >&2
+        echo 'Uruchom go ręcznie: docker start blocky-grafana' >&2
+    fi
+    return 0
+}
+
 config_restore_pending=''
 env_restore_pending=''
 env_replaced=false
@@ -580,6 +1067,8 @@ rollback_done=false
 # zatrzymany, bo baza może być w połowie.
 blocky_stopped_by_script=false
 db_destruction_started=false
+# Komunikat o powrocie Blocky: zależy od tego, czy kontener naprawdę wstał.
+blocky_restart_note='Blocky pozostaje zatrzymany (tak jak przed odtwarzaniem).'
 
 # Wspólny powrót pary config.yml + mariadb.env: DSN w config.yml niesie hasło z env,
 # więc oba pliki muszą wrócić razem. Zwraca 1, gdy któraś część nie wróciła.
@@ -627,12 +1116,42 @@ rollback_if_pending() {
     return 0
 }
 
-# Blocky zatrzymany przez ten skrypt wraca do życia. Funkcja milczy: komunikat wydaje ten,
-# kto o powrocie decyduje.
+# Wycofanie pary musi poprzedzać start Blocky: proces ma czytać pliki, które wróciły
+# na dysku, a nie te z odtwarzanej kopii. Bez tego DNS działałby na DSN-ie z kopii, a na
+# dysku leżałaby stara para — Blocky zapisowałby historię do bazy, do której nie ma
+# dostępu. Kolejność jest też w kolejnych ścieżkach awaryjnych.
+rollback_and_start_blocky() {
+    rollback_if_pending
+    # Nieudany start nie może przerwać skryptu bez komunikatu: o wyniku decyduje
+    # komunikat tego, kto wywołał tę funkcję.
+    start_blocky_again || true
+    return 0
+}
+
+# Gotowość Blocky po starcie: kilka prób healthcheck zamiast pełnej dwuminutowej kolejki
+# wait_blocky. W ścieżce awaryjnej liczy się szybka odpowiedź, a nie pełna kontrola
+# wdrożenia — wyjątkiem jest start po odtworzeniu, tam czekamy do końca.
+blocky_ready() {
+    local attempt
+    for ((attempt=0; attempt<15; attempt++)); do
+        if docker exec blocky /app/blocky healthcheck >/dev/null 2>&1; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+
+# Blocky zatrzymany przez ten skrypt wraca do życia. Zwraca 0, gdy kontener wstał
+# (albo gdy nie trzeba było go włączać), 1 — gdy start się nie powiódł. Wynik trafia do
+# blocky_restart_note: komunikat o powrocie musi zależeć od tego, czy DNS naprawdę wrócił.
 start_blocky_again() {
     $blocky_stopped_by_script || return 0
     blocky_stopped_by_script=false
-    docker start blocky >/dev/null 2>&1 || true
+    if ! docker start blocky >/dev/null 2>&1; then
+        blocky_restart_note='Nie udało się uruchomić ponownie kontenera blocky: DNS nie wrócił. Uruchom go ręcznie: docker start blocky'
+        return 1
+    fi
+    blocky_restart_note='Blocky uruchomiony ponownie.'
+    return 0
 }
 
 # Powrót do DNS po przerwaniu albo błędzie: dopóki nikt nie zaczął niszczyć bazy, Blocky
@@ -645,7 +1164,18 @@ recover_blocky() {
         echo 'Sprawdź stan bazy, a potem uruchom Blocky ręcznie: docker start blocky' >&2
         return 0
     fi
-    start_blocky_again
+    if ! start_blocky_again; then
+        echo 'Nie udało się uruchomić ponownie kontenera blocky: DNS nie wrócił.' >&2
+        echo 'Uruchom go ręcznie: docker start blocky' >&2
+        return 1
+    fi
+    # Start kontenera to nie to samo co działający DNS: sprawdzamy gotowość, zanim
+    # obiecamy, że sieć znów ma resolver.
+    if ! blocky_ready; then
+        echo 'Blocky uruchomiony ponownie, ale healthcheck jeszcze nie przechodzi: DNS może jeszcze nie działać.' >&2
+        echo 'Sprawdź stan kontenera: docker logs blocky' >&2
+        return 1
+    fi
     echo 'Blocky uruchomiony ponownie: DNS znów działa.' >&2
 }
 
@@ -654,7 +1184,11 @@ on_interrupt() {
     echo 'Przerwano.' >&2
     cleanup_grafana_workdir
     rollback_if_pending
-    recover_blocky
+    # Odzyskiwanie i uzgodnienie wolumenu same wypisują, co się nie udało. Nie mogą jednak
+    # przerwać handlera: `set -e` zatrzymałoby go na pierwszym błędzie, więc `exit 130` nigdy
+    # by nie zadziałał, a uzgodnienie wolumenu Grafany mogłoby w ogóle nie nastąpić.
+    recover_blocky || true
+    grafana_reconcile_volume || true
     exit 130
 }
 
@@ -662,7 +1196,8 @@ on_error() {
     local status=$1
     trap - ERR
     rollback_if_pending
-    recover_blocky
+    recover_blocky || true
+    grafana_reconcile_volume || true
     exit "$status"
 }
 
@@ -672,7 +1207,8 @@ on_exit() {
     cleanup_grafana_workdir
     if (( status != 0 )); then
         rollback_if_pending
-        recover_blocky
+        recover_blocky || true
+        grafana_reconcile_volume || true
     fi
     exit "$status"
 }
@@ -802,11 +1338,21 @@ if $do_database; then
     blocky_restart_note='Blocky pozostaje zatrzymany (tak jak przed odtwarzaniem).'
     if $db_blocky_running; then blocky_restart_note='Blocky uruchomiony ponownie.'; fi
     if $db_blocky_running; then
+        # Zamiar zapamiętujemy PRZED `docker stop`: klient może zginąć albo zwrócić błąd,
+        # gdy kontener już leży, a wtedy DNS ma wrócić razem z resztą skryptu.
+        blocky_stopped_by_script=true
         if ! docker stop blocky >/dev/null 2>&1; then
+            # Błąd klienta nie musi oznaczać, że kontener działa: stan uzgadniamy z demonem.
+            if [[ $(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null || echo '') == false ]]; then
+                die 'Klient docker stop zwrócił błąd, ale kontener blocky jest zatrzymany; nic nie zaimportowano.' \
+                    'Baza pozostaje nietknięta, a Blocky wraca do życia.'
+            fi
+            # Kontener nadal działa (albo nie wiadomo): skrypt go nie zatrzymał, więc DNS
+            # nigdy nie leżał i nie ma czego podnosić.
+            blocky_stopped_by_script=false
             die 'Nie udało się zatrzymać kontenera blocky; baza pozostaje nietknięta.'
         fi
         # Zatrzymanie zapamiętujemy: gdy skrypt przerwie się albo zawiedzie, DNS ma wrócić.
-        blocky_stopped_by_script=true
         if [[ $(docker inspect --format '{{.State.Running}}' blocky 2>/dev/null || echo '') != false ]]; then
             die 'Kontener blocky wciąż działa po docker stop; baza pozostaje nietknięta.'
         fi
@@ -837,13 +1383,13 @@ $safety_env_note"
     # restore.sh rozpozna jako niekompletną kopię i odmówi użycia go do odtworzenia.
     printf 'incomplete\n' > "$safety_dir/mariadb.sql.scope"
     if ! db_mariadb mariadb-dump "-u $db_user $db_dump_args" > "$safety_dump"; then
-        start_blocky_again
+        rollback_and_start_blocky
         die 'Zrzut bezpieczeństwa bazy nie powiódł się; nic nie zaimportowano.' \
             "$blocky_restart_note" \
             "Plik: $safety_dump"
     fi
     if ! grep -q '^-- Dump completed on' "$safety_dump"; then
-        start_blocky_again
+        rollback_and_start_blocky
         die "Zrzut bezpieczeństwa $safety_dump jest niekompletny; nic nie zaimportowano." \
             "$blocky_restart_note"
     fi
@@ -867,7 +1413,7 @@ $safety_env_note"
     if ! db_mariadb mariadb "-u $db_user -e 'DROP DATABASE IF EXISTS blocky'" >/dev/null; then
         # DROP DATABASE jest atomowy: schemat blocky pozostał taki jak przed odtwarzaniem.
         db_destruction_started=false
-        start_blocky_again
+        rollback_and_start_blocky
         die 'Usunięcie schematu blocky przed importem nie powiodło się; nic nie zaimportowano.' \
             "$blocky_restart_note" \
             "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir"
@@ -939,22 +1485,49 @@ $safety_env_note"
     # które działa na żywej bazie. Inaczej Blocky działałby z DSN-em, który nic nie zapisuje
     # (historia DNS), a operator nie ma żadnego ostrzeżenia. Wolimy zatrzymać Blocky i wskazać
     # naprawę, niż zostawić go z DSN-em, który nie działa.
-    db_dsn_password=$(env_password "$base/monitoring/mariadb.env" MARIADB_PASSWORD)
-    if [[ -n $restored_db_password && -n $db_dsn_password && $db_dsn_password != "$restored_db_password" ]] &&
-        grep -q '^queryLog:' "$base/config.yml"; then
-        # Odtworzona konfiguracja zostaje: naprawę DSN robi operator, a wycofanie całej
-        # konfiguracji po odtworzeniu baza zrobiłoby więcej szkody.
-        config_restore_pending=''
-        env_replaced=false
-        die 'Hasło w DSN (queryLog) nie pasuje do odtworzonej bazy.' \
-            'Zrzut nie przywrócił tabel uprawnień, a hasło zmieniło się od chwili kopii.' \
-            "Blocky pozostaje zatrzymany. Ustaw hasło z $db_env_file w $base/monitoring/mariadb.env i popraw DSN w $base/config.yml, potem uruchom: docker start blocky"
+    # Sprawdzamy obie strony pary: hasło w DSN (config.yml) i hasło w mariadb.env. Wcześniej
+    # porównywano tylko pliki env, a DSN mógł nieść inne hasło — blokada przepuszczała
+    # kopię, w której DSN i mariadb.env mówiły o różnych hasłach.
+    db_env_password=$(env_password "$base/monitoring/mariadb.env" MARIADB_PASSWORD)
+    db_dsn_password=''
+    db_dsn_state=''
+    if db_dsn_password=$(config_dsn_password "$base/config.yml"); then
+        db_dsn_state=found
+    else
+        db_dsn_state=$?
+    fi
+    if [[ $db_dsn_state == 4 ]]; then
+        echo "Uwaga: $base/config.yml ma sekcję queryLog, ale nie udało się z niej odczytać hasła DSN." >&2
+        echo 'Nie mogę porównać hasła DSN z hasłem odtworzonej bazy.' >&2
+    fi
+    if [[ -n $restored_db_password ]] && grep -q '^queryLog:' "$base/config.yml"; then
+        if [[ $db_dsn_state == found && $db_dsn_password != "$restored_db_password" ]]; then
+            # Odtworzona konfiguracja zostaje: naprawę DSN robi operator, a wycofanie całej
+            # konfiguracji po odtworzeniu baza zrobiłoby więcej szkody.
+            config_restore_pending=''
+            env_replaced=false
+            die 'Hasło w DSN (queryLog) nie pasuje do odtworzonej bazy.' \
+                "Hasło w DSN z $base/config.yml różni się od hasła odtworzonej bazy (źródło: hasło z $db_env_file)." \
+                "Blocky pozostaje zatrzymany. Ustaw hasło z $db_env_file w $base/monitoring/mariadb.env i popraw DSN w $base/config.yml, potem uruchom: docker start blocky"
+        fi
+        if [[ -n $db_env_password && $db_env_password != "$restored_db_password" ]]; then
+            config_restore_pending=''
+            env_replaced=false
+            die 'Hasło w DSN (queryLog) nie pasuje do odtworzonej bazy.' \
+                "Hasło w $base/monitoring/mariadb.env różni się od hasła odtworzonej bazy (źródło: hasło z $db_env_file)." \
+                'Zrzut nie przywrócił tabel uprawnień, a hasło zmieniło się od chwili kopii.' \
+                "Blocky pozostaje zatrzymany. Ustaw hasło z $db_env_file w $base/monitoring/mariadb.env i popraw DSN w $base/config.yml, potem uruchom: docker start blocky"
+        fi
     fi
     # Baza odtworzona, a para z kopii opisuje już żywą bazę: wycofywanie konfiguracji nie ma
     # już sensu i psułoby DSN.
     config_restore_pending=''
     env_replaced=false
-    start_blocky_again
+    if ! start_blocky_again; then
+        die 'Odtworzono bazę, ale nie udało się uruchomić ponownie kontenera blocky: DNS nie wrócił.' \
+            'Uruchom go ręcznie: docker start blocky' \
+            "Zrzut bezpieczeństwa stanu sprzed odtworzenia: $safety_dir"
+    fi
     if $db_blocky_running; then wait_blocky; fi
     echo "Odtworzono bazę z $dump (zakres: $db_scope)."
     echo "Zrzut bezpieczeństwa stanu sprzed odtwarzania: $safety_dir (usuń, gdy potwierdzisz dane)."
@@ -969,159 +1542,75 @@ if $do_grafana; then
     #   4. jeśli nie wstanie albo podmiana się wyłoży, wracamy do .restore-old.
     # Kod wyjścia 11 oznacza porażkę po zakończeniu kroku 2: w /dst jest już tylko to, co
     # przyszło z .restore-tmp, więc powrót może to bezpiecznie odłożyć.
-    grafana_swap_script=$(cat <<'SWAP'
-        # blockysetup:swap
-        set -e
-        owner=$1
-        [ ! -e /dst/.restore-old ] && [ ! -e /dst/.restore-tmp ] || exit 3
-        mkdir /dst/.restore-tmp
-        cp -a /src/. /dst/.restore-tmp/
-        [ -n "$(ls -A /dst/.restore-tmp)" ] || exit 12
-        chown -R "$owner" /dst/.restore-tmp
-        mkdir /dst/.restore-old
-        for item in /dst/* /dst/.[!.]* /dst/..?*; do
-            case $item in /dst/.restore-tmp|/dst/.restore-old) continue ;; esac
-            [ -e "$item" ] || [ -L "$item" ] || continue
-            mv "$item" /dst/.restore-old/
-        done
-        for item in /dst/.restore-tmp/* /dst/.restore-tmp/.[!.]* /dst/.restore-tmp/..?*; do
-            [ -e "$item" ] || [ -L "$item" ] || continue
-            mv "$item" /dst/ || exit 11
-        done
-        rmdir /dst/.restore-tmp || exit 11
-SWAP
-    )
-    # Po zakończeniu kroku 2 w /dst nie ma nic poza .restore-old, więc wszystko, co leży
-    # w /dst, pochodzi z kopii albo dopisała to Grafana: odkładamy to, nic nie kasujemy.
-    grafana_rollback_swap_script=$(cat <<'ROLLBACK_SWAP'
-        # blockysetup:rollback-swap
-        set -e
-        [ -d /dst/.restore-old ] || { echo "brak .restore-old" >&2; exit 1; }
-        [ -d /dst/.restore-tmp ] || mkdir /dst/.restore-tmp
-        for item in /dst/* /dst/.[!.]* /dst/..?*; do
-            case $item in /dst/.restore-old|/dst/.restore-tmp) continue ;; esac
-            [ -e "$item" ] || [ -L "$item" ] || continue
-            mv "$item" /dst/.restore-tmp/
-        done
-        for item in /dst/.restore-old/* /dst/.restore-old/.[!.]* /dst/.restore-old/..?*; do
-            [ -e "$item" ] || [ -L "$item" ] || continue
-            mv "$item" /dst/
-        done
-        rmdir /dst/.restore-old
-        rm -rf /dst/.restore-tmp
-ROLLBACK_SWAP
-    )
-    # Porażka przed zakończeniem kroku 2: w /dst mogą zostać nieprzeniesione stare wpisy,
-    # więc kasujemy wyłącznie .restore-tmp, a z .restore-old wracamy tym, co się przeniosło.
-    grafana_rollback_prepare_script=$(cat <<'ROLLBACK_PREPARE'
-        # blockysetup:rollback-prepare
-        set -e
-        if [ -d /dst/.restore-old ]; then
-            for item in /dst/.restore-old/* /dst/.restore-old/.[!.]* /dst/.restore-old/..?*; do
-                [ -e "$item" ] || [ -L "$item" ] || continue
-                mv "$item" /dst/
-            done
-            rmdir /dst/.restore-old
-        fi
-        rm -rf /dst/.restore-tmp
-ROLLBACK_PREPARE
-    )
-    grafana_cleanup_script=$(cat <<'CLEANUP'
-        # blockysetup:cleanup
-        set -e
-        rm -rf /dst/.restore-old /dst/.restore-tmp
-CLEANUP
-    )
-    grafana_size_script=$(cat <<'SIZE'
-        # blockysetup:size
-        stat -c %s /dst/grafana.db 2>/dev/null || echo 0
-SIZE
-    )
-    grafana_content_script=$(cat <<'CONTENT'
-        # blockysetup:content
-        # $1: nazwa pliku z /dst (grafana.db albo grafana.db-wal).
-        # Kod 3: pliku nie ma. Wolumen bez pliku WAL to baza zcheckpointowana;
-        # pusty plik WAL tylko by ją zepsuł.
-        if [ -f "/dst/$1" ]; then
-            cat "/dst/$1"
-        else
-            exit 3
-        fi
-CONTENT
-    )
-    # $1: skrypt sh, $2: argument skryptu, $3: with-source dokłada kopię jako /src.
-    grafana_volume_run() {
-        local script=$1 arg=$2
-        local mounts=(--mount "type=volume,src=$grafana_volume,dst=/dst")
-        if [[ ${3-} == with-source ]]; then
-            mounts+=(--mount "type=bind,src=$grafana_data,dst=/src,readonly")
-        fi
-        docker run --rm --user 0 --entrypoint sh "${mounts[@]}" "$grafana_image" -c "$script" sh "$arg"
-    }
-    # Kładzie parę (grafana.db, grafana.db-wal) z wolumenu w katalog roboczy.
-    # $1: katalog docelowy. Kody: 0 — gotowe, 1 — nie udało się skopiować.
-    grafana_stage_volume() {
-        local target=$1
-        local status=0
-        mkdir -p "$target" || return 1
-        grafana_volume_run "$grafana_content_script" 'grafana.db' > "$target/grafana.db" 2>/dev/null || return 1
-        grafana_volume_run "$grafana_content_script" 'grafana.db-wal' > "$target/grafana.db-wal" 2>/dev/null || status=$?
-        if [[ $status == 3 ]]; then
-            rm -f "$target/grafana.db-wal"
-        elif [[ $status != 0 ]]; then
-            return 1
-        fi
-        return 0
-    }
-    # Wracamy do .restore-old i kończymy skrypt: używane, gdy odtworzone dane nie nadają się
-    # do pracy (Grafana nie wstała albo wstała ze świeżą bazą zamiast odtworzonej).
-    grafana_restore_old() {
-        docker stop blocky-grafana >/dev/null 2>&1 || true
-        grafana_volume_run "$grafana_rollback_swap_script" ''
-    }
-
-    docker stop blocky-grafana >/dev/null
+    grafana_was_running=false
+    if [[ $(docker inspect --format '{{.State.Running}}' blocky-grafana 2>/dev/null || echo '') == true ]]; then
+        grafana_was_running=true
+    fi
+    grafana_swap_active=true
+    if $grafana_was_running; then
+        docker stop blocky-grafana >/dev/null
+    else
+        echo 'Kontener blocky-grafana był zatrzymany przed odtwarzaniem — zostawiam go zatrzymanym.' >&2
+    fi
     swap_status=0
     grafana_volume_run "$grafana_swap_script" "$grafana_owner" with-source || swap_status=$?
     case $swap_status in
         0) ;;
         3)
-            docker start blocky-grafana >/dev/null 2>&1 || true
+            # Pozostałości z wcześniejszej, przerwanej próby: w tej rundzie nic nie zmieniliśmy,
+            # więc pułapki nie mają czego uzgadniać — te pozostałości rozstrzyga operator.
+            grafana_swap_active=false
+            grafana_start_if_was_running
             die "Wolumen $grafana_volume zawiera pozostałości przerwanego odtwarzania; nic nie zmieniono."
             ;;
         11)
             if grafana_volume_run "$grafana_rollback_swap_script" ''; then
-                docker start blocky-grafana >/dev/null 2>&1 || true
+                grafana_swap_active=false
+                grafana_start_if_was_running
                 die 'Podmiana wolumenu Grafany nie powiodła się; przywrócono dane sprzed odtwarzania.'
             fi
+            grafana_rollback_failed=true
             die 'Podmiana wolumenu Grafany nie powiodła się i powrót do poprzednich danych też się nie udał.' \
                 "Poprzednie dane: /var/lib/grafana/.restore-old w wolumenie $grafana_volume. Grafana pozostaje zatrzymana."
             ;;
         125)
-            docker start blocky-grafana >/dev/null 2>&1 || true
+            grafana_swap_active=false
+            grafana_start_if_was_running
             die 'Nie udało się uruchomić kontenera podmieniającego wolumen Grafany; wolumen nie był zmieniany.'
             ;;
         *)
             if grafana_volume_run "$grafana_rollback_prepare_script" ''; then
-                docker start blocky-grafana >/dev/null 2>&1 || true
+                grafana_swap_active=false
+                grafana_start_if_was_running
                 die "Kopiowanie danych Grafany nie powiodło się (kod $swap_status); wolumen nie został zmieniony."
             fi
+            grafana_rollback_failed=true
             die "Kopiowanie danych Grafany nie powiodło się (kod $swap_status) i sprzątanie też się nie udało." \
                 "Sprawdź /var/lib/grafana/.restore-tmp w wolumenie $grafana_volume. Grafana pozostaje zatrzymana."
             ;;
     esac
-    if ! docker start blocky-grafana >/dev/null; then
-        # Dane z kopii są już na miejscu, ale Grafana nie wstała: poprzednie dane w .restore-old
-        # są nienaruszone, więc wracamy do nich zamiast zostawiać niedziałający monitoring.
-        if grafana_restore_old; then
-            docker start blocky-grafana >/dev/null 2>&1 || true
-            die 'Kontener blocky-grafana nie wystartował na odtworzonych danych; przywrócono dane sprzed odtwarzania.' \
-                "Kopia nadal jest w $grafana_data."
+    grafana_healthy=true
+    if $grafana_was_running; then
+        if ! docker start blocky-grafana >/dev/null; then
+            # Dane z kopii są już na miejscu, ale Grafana nie wstała: poprzednie dane w .restore-old
+            # są nienaruszone, więc wracamy do nich zamiast zostawiać niedziałający monitoring.
+            if grafana_restore_old; then
+                grafana_swap_active=false
+                grafana_start_if_was_running
+                die 'Kontener blocky-grafana nie wystartował na odtworzonych danych; przywrócono dane sprzed odtworzenia.' \
+                    "Kopia nadal jest w $grafana_data."
+            fi
+            grafana_rollback_failed=true
+            die 'Kontener blocky-grafana nie wystartował na odtworzonych danych i powrót do poprzednich też się nie udał.' \
+                "Poprzednie dane: /var/lib/grafana/.restore-old w wolumenie $grafana_volume. Grafana pozostaje zatrzymana."
         fi
-        die 'Kontener blocky-grafana nie wystartował na odtworzonych danych i powrót do poprzednich też się nie udał.' \
-            "Poprzednie dane: /var/lib/grafana/.restore-old w wolumenie $grafana_volume. Grafana pozostaje zatrzymana."
+        wait_grafana || grafana_healthy=false
+    else
+        # Grafana była zatrzymana celowo: nie uruchamiamy jej, ale treść odtworzonych danych
+        # i tak porównujemy — pliki na wolumenie da się sprawdzić bez działającej Grafany.
+        echo 'Grafana była zatrzymana przed odtwarzaniem — przywracam dane, ale jej nie uruchamiam.' >&2
     fi
-    if wait_grafana; then
+    if $grafana_healthy; then
         volume_db_size=$(grafana_volume_run "$grafana_size_script" '' 2>/dev/null || echo 0)
         volume_db_size=${volume_db_size//[[:space:]]/}
         [[ $volume_db_size =~ ^[0-9]+$ ]] || volume_db_size=0
@@ -1175,31 +1664,46 @@ CONTENT
         if [[ $content_state == missing ]]; then
             rollback_needed=true
             echo "Odtworzona baza Grafany nie zawiera tabeli $missing_table z kopii (w kopii: $missing_backup, w wolumenie: $missing_volume)." >&2
-        elif [[ $content_state == unknown ]] && (( volume_db_size * 10 < backup_db_size * 9 )); then
-            # Treści nie dało się porównać — zostaje sama kontrola rozmiaru.
-            rollback_needed=true
+        elif [[ $content_state == unknown ]]; then
+            # Treści nie dało się porównać — zostaje sama kontrola rozmiaru, ale mówimy
+            # to wprost: operator musi wiedzieć, że kontrola treści nie zadziałała.
+            echo 'Nie udało się porównać treści bazy Grafany z kopią (brak tabel dashboard lub data_source);' \
+                 'sprawdzam tylko rozmiar pliku bazy.' >&2
+            if (( volume_db_size * 10 < backup_db_size * 9 )); then
+                rollback_needed=true
+            fi
         fi
         if $rollback_needed; then
             # Grafana odpowiada, ale ze świeżą bazą zamiast odtworzonej: .restore-old jest
             # jedyną ocalałą kopią danych, więc nie wolno jej teraz usunąć.
             if grafana_restore_old; then
-                docker start blocky-grafana >/dev/null 2>&1 || true
+                grafana_swap_active=false
+                grafana_start_if_was_running
                 die 'Grafana wstała ze świeżą bazą zamiast odtworzonej; przywrócono dane sprzed odtwarzania.' \
                     "Kopia nadal jest w $grafana_data."
             fi
+            grafana_rollback_failed=true
             die 'Grafana wstała ze świeżą bazą zamiast odtworzonej, a powrót do poprzednich danych się nie udał.' \
                 "Poprzednie dane: /var/lib/grafana/.restore-old w wolumenie $grafana_volume. Grafana pozostaje zatrzymana."
         fi
+        # Weryfikacja przeszła (zdrowie i treść): od tej chwili .restore-old nie jest już
+        # jedyną kopią danych sprzed odtworzenia, więc wolno ją usunąć.
+        grafana_verified=true
         if grafana_volume_run "$grafana_cleanup_script" ''; then
+            grafana_swap_active=false
             echo "Odtworzono dane Grafany z $grafana_data (wolumen $grafana_volume)."
         else
+            # Dane z kopii są już na miejscu: sprzątanie się nie udało, ale odtworzenia nie
+            # cofamy, więc pułapki nie mogą już nic uzgadniać na tym wolumenie.
+            grafana_swap_active=false
             die "Odtworzono dane Grafany z $grafana_data (wolumen $grafana_volume), ale nie udało się usunąć .restore-old." \
-                "Usuń je ręcznie przed kolejnym odtwarzaniem: docker run --rm --user 0 --entrypoint sh --mount type=volume,src=$grafana_volume,dst=/dst $grafana_image -c 'rm -rf /dst/.restore-old /dst/.restore-tmp'"
+                "Usuń je ręcznie przed kolejnym odtwarzaniem: docker run --rm --user 0 --entrypoint sh --mount type=volume,src=$grafana_volume,dst=/dst $grafana_image -c 'rm -rf /dst/.restore-old /dst/.restore-tmp /dst/.restore-phase /dst/.restore-commit'"
         fi
     else
         # Odtworzone dane nie wstały: poprzednie są nienaruszone w .restore-old, więc wracamy.
         if grafana_restore_old; then
-            docker start blocky-grafana >/dev/null 2>&1 || true
+            grafana_swap_active=false
+            grafana_start_if_was_running
             if wait_grafana; then
                 die 'Grafana nie odpowiada na http://127.0.0.1:3001/api/health po odtworzeniu; przywrócono dane sprzed odtwarzania.' \
                     "Kopia nadal jest w $grafana_data."
@@ -1207,6 +1711,7 @@ CONTENT
             die 'Grafana nie odpowiada po odtworzeniu i po powrocie do poprzednich danych też nie.' \
                 "Kopia: $grafana_data."
         fi
+        grafana_rollback_failed=true
         die 'Grafana nie odpowiada po odtworzeniu, a powrót do poprzednich danych się nie udał.' \
             "Poprzednie dane: /var/lib/grafana/.restore-old w wolumenie $grafana_volume. Grafana pozostaje zatrzymana."
     fi

@@ -48,8 +48,37 @@ run_real() {
       3) owner=$arg; state=4 ;;
     esac
   done
-  printf '%s\n' "$script" | sed -e "s#/dst#$FAKE_DST#g" -e "s#/src#$FAKE_SRC#g" > "$FAKE_TMP/script.sh"
+  printf '%s\n' "$script" > "$FAKE_TMP/script.raw"
+  # Pauza testowa: wstrzykujemy `/bin/sleep` przed wskazaną linią skryptu, żeby test
+  # zdążył przerwać odtwarzanie w wybranej fazie podmiany wolumenu. Markery szukamy
+  # w surowym skrypcie, bo podmiana /dst na katalog atrapy następuje później.
+  if [ -n "$pause_marker" ]; then
+    awk -v marker="$pause_marker" -v secs="$FAKE_SWAP_PAUSE_SECONDS" \
+        -v flag="$FAKE_PAUSE_MARKER" '
+      !done && index($0, marker) {
+        print "touch \"" flag "\""
+        print "/bin/sleep " secs
+        done=1
+      }
+      { print }' "$FAKE_TMP/script.raw" > "$FAKE_TMP/script.paused.sh"
+    mv "$FAKE_TMP/script.paused.sh" "$FAKE_TMP/script.raw"
+  fi
+  # Wstrzyknięcie porażki zapisu znacznika .restore-commit (np. pełny dysk): linia zapisu
+  # znika, a skrypt kończy się kodem 11, czyli „porażka po zakończeniu kroku 2".
+  if [ "$FAKE_SWAP_FAIL" = phase3 ]; then
+    sed -e "s#^.*\.restore-commit || exit 11\$#exit 11#" "$FAKE_TMP/script.raw" > "$FAKE_TMP/script.failed.sh"
+    mv "$FAKE_TMP/script.failed.sh" "$FAKE_TMP/script.raw"
+  fi
+  sed -e "s#/dst#$FAKE_DST#g" -e "s#/src#$FAKE_SRC#g" "$FAKE_TMP/script.raw" > "$FAKE_TMP/script.sh"
   PATH="$FAKE_BIN:$PATH" sh "$FAKE_TMP/script.sh" "$owner"
+  result=$?
+  # Pauza po zakończeniu skryptu: test przerwie odtwarzanie, gdy podmiana już się
+  # skończyła, a skrypt jeszcze trwa.
+  if [ -n "$pause_after" ]; then
+    touch "$FAKE_PAUSE_MARKER"
+    /bin/sleep "$FAKE_SWAP_PAUSE_SECONDS"
+  fi
+  return $result
 }
 
 case "$1" in
@@ -67,6 +96,12 @@ case "$1" in
           # Stan kontenera trzymamy w pliku: docker stop musi naprawdę zatrzymać Blocky.
           # `FAKE_STATE_INSPECT=fail` udaje, że inspect zawiódł mimo istniejącego kontenera.
           [ "$FAKE_STATE_INSPECT" = fail ] && exit 1
+          case "$4" in
+            blocky-grafana)
+              # Grafana ma własny stan: kontener celowo zatrzymany ma zostać zatrzymany.
+              if [ -f "$FAKE_GRAFANA_STATE" ]; then cat "$FAKE_GRAFANA_STATE"; else printf '%s\n' "${FAKE_GRAFANA_RUNNING-true}"; fi
+              exit 0 ;;
+          esac
           if [ -f "$FAKE_STATE" ]; then cat "$FAKE_STATE"; else printf '%s\n' "${FAKE_BLOCKY_RUNNING-true}"; fi
           exit 0 ;;
       esac
@@ -124,7 +159,8 @@ case "$1" in
             exit 3 ;;
         esac
         exit 0 ;;
-      *'blockysetup:swap'*) run_real "$@"; exit $? ;;
+      *'blockysetup:swap'*) pause_marker="$FAKE_SWAP_PAUSE"; pause_after="$FAKE_SWAP_PAUSE_AFTER"; run_real "$@"; exit $? ;;
+      *'blockysetup:state'*) pause_marker=''; pause_after=''; run_real "$@"; exit $? ;;
       *)
         if [ -n "$FAKE_VALIDATE_MARKER" ]; then : > "$FAKE_VALIDATE_MARKER"; fi
         if [ -n "$FAKE_VALIDATE_SLEEP" ]; then /bin/sleep "$FAKE_VALIDATE_SLEEP"; fi
@@ -133,13 +169,34 @@ case "$1" in
     ;;
   start)
     [ "$FAKE_GRAFANA_START" = fail ] && [ "$2" = blocky-grafana ] && exit 1
-    [ "$2" = blocky ] && printf 'true\n' > "$FAKE_STATE"
+    [ "$FAKE_BLOCKY_START" = fail ] && [ "$2" = blocky ] && exit 1
+    if [ "$2" = blocky ]; then
+      printf 'true\n' > "$FAKE_STATE"
+      # Stan config.yml w chwili startu: test sprawdza, czy wycofanie pary wyprzedziło
+      # start Blocky (proces ma czytać pliki, które wróciły na dysk).
+      [ -n "$FAKE_CONFIG_AT_START" ] && cp "$FAKE_BASE/config.yml" "$FAKE_CONFIG_AT_START" 2>/dev/null
+    fi
+    [ "$2" = blocky-grafana ] && printf 'true\n' > "$FAKE_GRAFANA_STATE"
     exit 0 ;;
   stop)
-    [ "$2" = blocky ] || exit 0
-    [ "$FAKE_STOP_FAIL" = yes ] && exit 1
-    [ "$FAKE_STOP_NOOP" = yes ] && exit 0
-    printf 'false\n' > "$FAKE_STATE"
+    case "$2" in
+      blocky)
+        [ "$FAKE_STOP_FAIL" = yes ] && exit 1
+        # Kontener leży, a klient zwraca błąd: tak wygląda zgubiony klient dockera.
+        [ "$FAKE_STOP_FAIL_AFTER_STOP" = yes ] && { printf 'false\n' > "$FAKE_STATE"; exit 1; }
+        [ "$FAKE_STOP_NOOP" = yes ] && exit 0
+        printf 'false\n' > "$FAKE_STATE"
+        # Pauza w trakcie zatrzymywania: test zdąży przerwać skrypt, zanim klient wróci.
+        [ -n "$FAKE_STOP_SLEEP" ] && /bin/sleep "$FAKE_STOP_SLEEP"
+        exit 0 ;;
+      blocky-grafana)
+        printf 'false\n' > "$FAKE_GRAFANA_STATE"
+        exit 0 ;;
+    esac
+    exit 0 ;;
+  ps)
+    # Kontenery korzystające z wolumenu: atrapa zwraca listę z FAKE_VOLUME_USERS.
+    printf '%s\n' "${FAKE_VOLUME_USERS-}" | sed '/^$/d'
     exit 0 ;;
   restart)
     [ "$2" = blocky ] && printf 'true\n' > "$FAKE_STATE"
@@ -211,6 +268,12 @@ exit 0
 CURL = """#!/bin/sh
 case "$FAKE_GRAFANA_HEALTH" in
   ok) exit 0 ;;
+  pause)
+    # Pauza w oknie `wait_grafana`: test przerywa skrypt, gdy Grafana już wstała na
+    # odtworzonych danych, ale weryfikacja treści jeszcze nie nastąpiła.
+    touch "$FAKE_PAUSE_MARKER"
+    /bin/sleep "$FAKE_SWAP_PAUSE_SECONDS"
+    exit 0 ;;
   fail) exit 1 ;;
   old-only)
     # Zdrowa tylko na poprzednich danych: dopóki w wolumenie leży .restore-old, na miejscu
@@ -339,6 +402,12 @@ class RestoreTests(unittest.TestCase):
                    FAKE_CONTEXT='default', FAKE_ENDPOINT='unix:///var/run/docker.sock',
                    FAKE_SCHEMA_DROP='ok', FAKE_SCHEMA_CREATE='ok',
                    FAKE_STATE=str(self.folder / 'blocky.state'),
+                   FAKE_GRAFANA_STATE=str(self.folder / 'grafana.state'),
+                   FAKE_CONFIG_AT_START=str(self.folder / 'config-at-start.yml'),
+                   FAKE_PAUSE_MARKER=str(self.folder / 'swap.paused'),
+                   FAKE_SWAP_PAUSE='', FAKE_SWAP_PAUSE_AFTER='', FAKE_SWAP_PAUSE_SECONDS='30',
+                   FAKE_VOLUME_USERS='', FAKE_STOP_FAIL_AFTER_STOP='', FAKE_STOP_SLEEP='',
+                   FAKE_BLOCKY_START='ok', FAKE_GRAFANA_RUNNING='true',
                    FAKE_STDIN_LOG=str(self.folder / 'stdin.log'),
                    FAKE_BASE=str(self.base))
         env.update({key.upper(): value for key, value in fakes.items()})
@@ -396,7 +465,7 @@ class RestoreTests(unittest.TestCase):
             monitoring.mkdir(exist_ok=True)
             (monitoring / 'mariadb.env').write_text(env)
 
-    def write_grafana_backup(self, scope=None, with_data=False):
+    def write_grafana_backup(self, scope=None, with_data=False, datasource_table='data_source'):
         data = self.backup / 'blocky-grafana-data'
         (data / 'plugins').mkdir(parents=True, exist_ok=True)
         # Prawdziwa baza SQLite: restore.sh sprawdza jej integralność przed podmianą wolumenu.
@@ -404,10 +473,11 @@ class RestoreTests(unittest.TestCase):
             connection.execute('CREATE TABLE user (id INTEGER PRIMARY KEY)')
             if with_data:
                 # Dashboardy i datasourcy: ich wiersze odróżniają bazę odtworzoną od świeżej.
+                # Starsze kopie Grafany trzymają datasourcy w tabeli `datasource`.
                 connection.execute('CREATE TABLE dashboard (id INTEGER PRIMARY KEY)')
-                connection.execute('CREATE TABLE data_source (id INTEGER PRIMARY KEY)')
+                connection.execute(f'CREATE TABLE {datasource_table} (id INTEGER PRIMARY KEY)')
                 connection.execute('INSERT INTO dashboard VALUES (1)')
-                connection.execute('INSERT INTO data_source VALUES (1)')
+                connection.execute(f'INSERT INTO {datasource_table} VALUES (1)')
         if scope is not None:
             (self.backup / 'blocky-grafana-data.scope').write_text(scope)
         (data / 'plugins' / 'backup.txt').write_text('wtyczka z kopii\n')
@@ -1123,6 +1193,310 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
         self.assertEqual((self.base / 'monitoring' / 'mariadb.env').read_text(),
                          'MARIADB_PASSWORD=obecne\n')
+
+    def reset_grafana_environment(self):
+        """Wracamy do stanu sprzed odtwarzania: świeży wolumen i pusty log wywołań."""
+        for item in sorted(self.volume.rglob('*'), reverse=True):
+            if item.is_file():
+                item.unlink()
+            else:
+                item.rmdir()
+        (self.volume / 'plugins').mkdir(parents=True, exist_ok=True)
+        (self.volume / 'grafana.db').write_text('żywa baza\n')
+        (self.volume / 'plugins' / 'live.txt').write_text('żywa wtyczka\n')
+        (self.volume / 'plugins' / 'nazwa ze spacją.txt').write_text('żywy plik ze spacją\n')
+        for name in ('calls.log', 'swap.paused'):
+            (self.folder / name).unlink(missing_ok=True)
+        self.live_state = self.snapshot(self.volume)
+
+    def run_grafana_with_signal(self, marker=None, health_pause=False, **extra):
+        """Odtwarza Grafanę i przerywa skrypt w wybranej fazie podmiany wolumenu.
+
+        $1: fragment linii skryptu podmiany, przed którą skrypt ma zaczekać;
+        None oznacza pauzę po zakończeniu podmiany. `health_pause` zatrzymuje skrypt
+        w oknie `wait_grafana`, gdy Grafana już wstała na odtworzonych danych.
+        """
+        fakes = {'fake_swap_pause': marker or '', 'fake_swap_pause_seconds': '30'}
+        if marker is None and not health_pause:
+            fakes['fake_swap_pause_after'] = 'yes'
+        if health_pause:
+            fakes['fake_grafana_health'] = 'pause'
+        fakes.update(extra)
+        patched, env = self.prepare(fixtures=('blocky-grafana',), **fakes)
+        process = subprocess.Popen(['bash', str(patched), '--backup', str(self.backup),
+                                    '--grafana', '--yes'],
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   stdin=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.time() + 30
+        while not (self.folder / 'swap.paused').exists() and time.time() < deadline:
+            time.sleep(0.05)
+        if not (self.folder / 'swap.paused').exists():
+            process.kill()
+            process.communicate(timeout=30)
+            self.fail('restore.sh nie doszedł do wybranej fazy podmiany')
+        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        try:
+            _, err = process.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            self.fail('restore.sh nie zakończył się po sygnale')
+        return process.returncode, err
+
+    def test_log_entries_defined_in_another_schema_is_refused_before_the_drop(self):
+        # Definicja log_entries w obcym schemacie: po imporcie blocky.log_entries nie
+        # istnieje, a historia DNS zniknęłaby.
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            'USE `inny_schemat`;\nCREATE TABLE `log_entries` (`id` int);\n'
+            'USE `blocky`;\nCREATE TABLE `queries` (`id` int);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('schemacie inny_schemat', result.stderr)
+        self.assertNotIn('DROP DATABASE', self.log_text())
+        self.assertEqual(self.imports(), [])
+
+    def test_log_entries_defined_in_the_blocky_schema_is_restored(self):
+        # Ta sama definicja, ale po `USE blocky` — taka należy do odtwarzanego schematu.
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            'USE `blocky`;\nCREATE TABLE `log_entries` (`id` int);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_live_log_entries='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('DROP DATABASE', self.log_text())
+
+    def test_backup_with_a_dsn_that_contradicts_the_env_file_is_refused_before_the_import(self):
+        # Kopia, w której DSN niesie inne hasło niż mariadb.env: po odtworzeniu Blocky
+        # dostałby DSN, który nic nie zapisuje. Odbieramy to przed importem bazy.
+        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog:\n  type: mysql\n'
+                                 '  target: "blocky:inne-haslo@tcp(127.0.0.1:3307)/blocky"\n',
+                                 env='MARIADB_PASSWORD=z-kopii\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--all', '--yes',
+                                  fixtures=('blocky', 'blocky-db'))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('niespójne hasła', result.stderr)
+        self.assertEqual(self.imports(), [])
+
+    def test_backup_with_a_consistent_dsn_is_restored(self):
+        # Ta sama kopia, ale zgodna: DSN i mariadb.env niosą to samo hasło.
+        text = BACKUP_CONFIG + 'queryLog:\n  type: mysql\n' \
+                             '  target: "blocky:z-kopii@tcp(127.0.0.1:3307)/blocky"\n'
+        self.write_config_backup(text=text, env='MARIADB_PASSWORD=z-kopii\n')
+        result = self.run_restore('--backup', str(self.backup), '--config', fixtures=('blocky',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.base / 'config.yml').read_text(), text)
+
+    def test_stop_that_fails_but_stops_blocky_brings_dns_back(self):
+        # Klient `docker stop` zwrócił błąd, a kontener mimo to leży: skrypt musi uzgodnić
+        # stan z demonem, inaczej DNS zostaje martwy.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_stop_fail_after_stop='yes')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('zwrócił błąd, ale kontener blocky jest zatrzymany', result.stderr)
+        self.assertIn('start blocky', self.calls())
+        self.assertEqual((self.folder / 'blocky.state').read_text().strip(), 'true')
+        self.assertEqual(self.imports(), [])
+
+    def test_signal_during_the_stop_brings_blocky_back(self):
+        # Sygnał w trakcie `docker stop`: skrypt musi pamiętać, że zamierzał zatrzymać
+        # Blocky, bo inaczej DNS zostaje martwy.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        patched, env = self.prepare(fixtures=('blocky-db',), fake_stop_sleep='30')
+        process = subprocess.Popen(['bash', str(patched), '--backup', str(self.backup),
+                                    '--database', '--yes'],
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   stdin=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.time() + 30
+        state = self.folder / 'blocky.state'
+        while time.time() < deadline:
+            if state.exists() and state.read_text().strip() == 'false':
+                break
+            time.sleep(0.05)
+        self.assertTrue(state.exists() and state.read_text().strip() == 'false',
+                        'restore.sh nie zatrzymał kontenera blocky')
+        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        try:
+            _, err = process.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            self.fail('restore.sh nie zakończył się po sygnale')
+        self.assertEqual(process.returncode, 130, err)
+        self.assertIn('start blocky', self.calls())
+        self.assertEqual(state.read_text().strip(), 'true')
+        self.assertEqual(self.imports(), [])
+
+    def test_failed_start_is_not_reported_as_a_working_dns(self):
+        # Kontener nie wstał: komunikat nie może obiecywać, że DNS znów działa.
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',), fake_safety_dump='fail',
+                                  fake_blocky_start='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('DNS nie wrócił', result.stderr)
+        self.assertNotIn('DNS znów działa', result.stderr)
+
+    def test_rollback_of_the_pair_happens_before_blocky_is_started_again(self):
+        # Wycofanie pary musi poprzedzać start Blocky: inaczej proces działa na DSN-ie
+        # z odtwarzanej kopii, a na dysku leży stara para.
+        self.write_config_backup(text=BACKUP_CONFIG + 'queryLog: {type: mysql}\n',
+                                 env='MARIADB_PASSWORD=z-kopii\n')
+        (self.base / 'monitoring' / 'mariadb.env').write_text('MARIADB_PASSWORD=obecne\n')
+        (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO x VALUES (1);\n'))
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--all', '--yes',
+                                  fixtures=('blocky', 'blocky-db', 'blocky-grafana'),
+                                  fake_safety_dump='fail')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('start blocky', self.calls())
+        # W chwili startu Blocky na dysku była już stara para config.yml + mariadb.env.
+        self.assertEqual((self.folder / 'config-at-start.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual((self.base / 'config.yml').read_text(), LIVE_CONFIG)
+        self.assertEqual((self.base / 'monitoring' / 'mariadb.env').read_text(),
+                         'MARIADB_PASSWORD=obecne\n')
+
+    def test_grafana_hint_does_not_promise_the_datasource_password(self):
+        # --grafana odtwarza bazę Grafany wraz z hasłem administratora, ale hasła
+        # datasource nie zmienia: naprawa to grafana.env i nowy kontener Grafany.
+        (self.backup / 'mariadb.sql').write_text(dump_text(
+            'CREATE DATABASE /*!32312 IF NOT EXISTS*/ `mysql`;\nUSE `mysql`;\n'))
+        result = self.run_restore('--backup', str(self.backup), '--database', '--yes',
+                                  fixtures=('blocky-db',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('grafana.env', result.stderr)
+        self.assertIn('hasła datasource nie zmienia', result.stderr)
+        self.assertIn('install.sh', result.stderr)
+
+    def test_backup_with_the_older_datasource_table_is_checked_by_content(self):
+        # Starsza kopia trzyma datasourcy w tabeli `datasource`: kontrola treści musi ją
+        # objąć, inaczej zostaje sama kontrola rozmiaru.
+        self.write_grafana_backup(with_data=True, datasource_table='datasource')
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_volume_db_size='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.snapshot(self.volume), self.backup_state)
+        self.assertNotIn('ze świeżą bazą', result.stderr)
+
+    def test_backup_without_the_content_tables_says_the_content_cannot_be_compared(self):
+        # Kopia bez tabel dashboard/data_source: treści nie da się porównać i skrypt ma
+        # powiedzieć to wprost, zamiast po cichu sprawdzać tylko rozmiar.
+        data = self.backup / 'blocky-grafana-data'
+        (data / 'plugins').mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(data / 'grafana.db') as connection:
+            connection.execute('CREATE TABLE user (id INTEGER PRIMARY KEY)')
+        (data / 'plugins' / 'backup.txt').write_text('wtyczka z kopii\n')
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Nie udało się porównać treści', result.stderr)
+
+    def test_grafana_that_was_stopped_is_not_started_after_the_restore(self):
+        # Kontener celowo zatrzymany ma zostać zatrzymany — także po odtworzeniu.
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_grafana_running='false')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.snapshot(self.volume), self.backup_state)
+        self.assertNotIn('start blocky-grafana', self.calls())
+        self.assertIn('zostawiam go zatrzymanym', result.stderr)
+
+    def test_signal_during_every_phase_of_the_grafana_swap(self):
+        # Sygnał w każdej fazie podmiany: wolumen musi zostać spójny, a Grafana —
+        # uruchomiona ponownie, o ile działała przed odtwarzaniem. Po zakończeniu podmiany
+        # nowe dane leżą już na miejscu, ale nie przeszły weryfikacji, więc .restore-old
+        # (jedyna kopia danych sprzed odtworzenia) musi zostać razem ze znacznikami.
+        self.write_grafana_backup()
+        phases = (
+            # (fragment linii skryptu podmiany, oczekiwany stan wolumenu po uzgodnieniu)
+            ('chown -R', 'live'),
+            ('mv "$item" /dst/.restore-old/', 'live'),
+            ('mv "$item" /dst/ || exit 11', 'live'),
+            ('rm -f /dst/.restore-phase', 'unverified-phase'),
+            (None, 'unverified'),
+        )
+        for marker, expected in phases:
+            with self.subTest(phase=marker or 'po zakończeniu podmiany'):
+                self.reset_grafana_environment()
+                status, err = self.run_grafana_with_signal(marker)
+                err_text = err.decode('utf-8', errors='replace')
+                self.assertEqual(status, 130, err)
+                leftovers = sorted(item.name for item in self.volume.iterdir()
+                                   if item.name.startswith('.restore-'))
+                if expected == 'live':
+                    self.assertEqual(self.snapshot(self.volume), self.live_state)
+                    self.assertEqual(leftovers, [])
+                else:
+                    # Nowe dane na miejscu, stare w całości w .restore-old, znaczniki zostają.
+                    kept = dict(self.backup_state)
+                    kept['.restore-old'] = '<katalog>'
+                    for name, content in self.live_state.items():
+                        kept[f'.restore-old/{name}'] = content
+                    kept['.restore-commit'] = b'committed\n'
+                    if expected == 'unverified-phase':
+                        kept['.restore-phase'] = b'old-moved\n'
+                    self.assertEqual(self.snapshot(self.volume), kept)
+                    self.assertEqual(leftovers, sorted(name for name in kept
+                                                       if name.startswith('.restore-')
+                                                       and '/' not in name))
+                    self.assertIn('nie zostały zweryfikowane', err_text)
+                    self.assertIn('rm -rf /dst/.restore-old', err_text)
+                self.assertIn('start blocky-grafana', self.calls())
+
+    def test_failed_commit_marker_rolls_back_instead_of_mixing_data(self):
+        # Błąd zapisu znacznika .restore-commit (np. pełny dysk) to porażka po zakończeniu
+        # kroku 2: nowe dane leżą już na miejscu, więc wracać musi rollback-swap. Powrót
+        # „rollback-prepare" włożyłby stare dane między nowe.
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',), fake_swap_fail='phase3')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('przywrócono dane sprzed odtwarzania', result.stderr)
+        self.assertEqual(self.snapshot(self.volume), self.live_state)
+        self.assertIn('start blocky-grafana', self.calls())
+
+    def test_swap_writes_the_commit_marker_before_dropping_the_phase_marker(self):
+        # Kolejność znaczników: .restore-phase znika dopiero po zapisie .restore-commit.
+        # Gdyby zniknął pierwszy, przerwanie między liniami dałoby stan „old" z nowymi danymi
+        # na miejscu, a powrót „rollback-prepare" wymieszałby stare dane z nowymi.
+        self.write_grafana_backup()
+        result = self.run_restore('--backup', str(self.backup), '--grafana', '--yes',
+                                  fixtures=('blocky-grafana',))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.log_text()
+        swap = text[text.index('# blockysetup:swap'):text.index('# blockysetup:cleanup')]
+        self.assertLess(swap.index("printf 'committed\\n' > /dst/.restore-commit || exit 11"),
+                        swap.index('rm -f /dst/.restore-phase || exit 11'))
+
+    def test_signal_with_a_busy_volume_still_exits_with_the_signal_code(self):
+        # Uzgodnienie wolumenu kończy się błędem, gdy inny kontener trzyma wolumen. Nie może to
+        # przerwać handlera pułapki: `set -e` zatrzymałoby go na pierwszym błędzie, więc
+        # `exit 130` nigdy by nie zadziałał, a w `on_exit` uzgodnienie w ogóle by nie nastąpiło.
+        self.write_grafana_backup()
+        status, err = self.run_grafana_with_signal('chown -R', fake_volume_users='inny-kontener')
+        err_text = err.decode('utf-8', errors='replace')
+        self.assertEqual(status, 130, err_text)
+        self.assertIn('nierozstrzygnięta', err_text)
+        # Uzgodnienie się poddało, więc wolumen został tak, jak zastała go przerwana podmiana.
+        self.assertTrue((self.volume / '.restore-tmp').is_dir())
+        self.assertFalse((self.volume / '.restore-old').exists())
+
+    def test_signal_while_grafana_is_starting_keeps_the_previous_data(self):
+        # Grafana wstała już na odtworzonych danych, ale weryfikacja (zdrowie i treść) jeszcze
+        # nie przeszła. Uzgodnienie nie może się poddać tylko dlatego, że kontener trzyma
+        # wolumen: podmiana jest dokończona, więc nic w /dst nie ruszamy, a .restore-old
+        # (jedyna kopia danych sprzed odtworzenia) musi zostać.
+        self.write_grafana_backup()
+        status, err = self.run_grafana_with_signal(None, health_pause=True)
+        err_text = err.decode('utf-8', errors='replace')
+        self.assertEqual(status, 130, err_text)
+        kept = dict(self.backup_state)
+        kept['.restore-old'] = '<katalog>'
+        for name, content in self.live_state.items():
+            kept[f'.restore-old/{name}'] = content
+        kept['.restore-commit'] = b'committed\n'
+        self.assertEqual(self.snapshot(self.volume), kept)
+        self.assertIn('nie zostały zweryfikowane', err_text)
+        self.assertIn('start blocky-grafana', self.calls())
 
     def test_incomplete_backup_is_refused(self):
         (self.backup / 'mariadb.sql').write_text(dump_text('INSERT INTO log_entries VALUES (1);\n'))
