@@ -131,6 +131,32 @@ def _read_name(data, offset, visited=None, hops=0):
     return '.'.join(labels).lower(), offset
 
 
+def cname_target(data, rdata, rdlength):
+    """Nazwa wskazywana przez rekord CNAME albo None, gdy rdata jest uszkodzone.
+
+    Rdata CNAME to dokładnie jedna nazwa: jej długość w bajtach musi się zgadzać
+    z `rdlength`. Pusta rdata, za długa albo za krótka oznacza rekord, którego celu
+    nie znamy — taki CNAME nie może wydłużyć łańcucha aliasów.
+
+    Wskaźnik kompresji wskazujący poza pakiet albo do przodu unieważnia całą
+    odpowiedź (MalformedPointer), więc nie wolno go zignorować.
+    """
+    if rdlength < 1:
+        return None
+    try:
+        target, end = _read_name(data, rdata)
+    except MalformedPointer:
+        # Uszkodzony wskaźnik unieważnia odpowiedź w całości — także w łańcuchu aliasów.
+        raise
+    except ValueError:
+        # Nazwa urwana albo za długa: rekord nie opisuje aliasu.
+        return None
+    if end != rdata + rdlength:
+        # Nazwa nie wypełnia rdata: w rekordzie są śmieci albo nazwa wykracza poza niego.
+        return None
+    return target or None
+
+
 def parse_response(data, ident, name=None, qtype=1, qclass=1):
     """Zwraca (rcode, liczba kompletnych rekordów odpowiedzi) albo rzuca ValueError dla obcej odpowiedzi.
 
@@ -144,6 +170,11 @@ def parse_response(data, ident, name=None, qtype=1, qclass=1):
     w pytaniu (prawdziwy łańcuch CNAME). Wskaźniki kompresji muszą wskazywać
     wcześniejsze wystąpienie nazwy wewnątrz pakietu — wskaźnik poza pakietem,
     do przodu albo na siebie unieważnia całą odpowiedź.
+
+    Rekord CNAME musi mieć klasę zapytania, a jego rdata musi zawierać dokładnie
+    jedną nazwę (długość nazwy w bajtach = `rdlength`). Uszkodzony CNAME nie wydłuża
+    łańcucha aliasów, więc rekord adresu leżący pod jego celem jest traktowany jak
+    rekord obcej nazwy.
     """
     if len(data) < 12:
         raise ValueError('odpowiedź krótsza niż nagłówek DNS')
@@ -174,6 +205,7 @@ def parse_response(data, ident, name=None, qtype=1, qclass=1):
     answers = 0
     complete = 0
     malformed = 0
+    broken_cnames = 0
     foreign = 0
     records = []
     for _ in range(ancount):
@@ -203,14 +235,18 @@ def parse_response(data, ident, name=None, qtype=1, qclass=1):
     changed = True
     while changed:
         changed = False
-        for owner, rtype, _, rdata, _ in records:
+        for owner, rtype, rclass, rdata, rdlength in records:
             if rtype != CNAME_TYPE or owner not in aliases:
                 continue
-            try:
-                target, _ = _read_name(data, rdata)
-            except ValueError:
+            if rclass != qclass:
+                # CNAME obcej klasy (np. CH) nie opisuje aliasu w klasie zapytania.
+                broken_cnames += 1
                 continue
-            if target and target not in aliases:
+            target = cname_target(data, rdata, rdlength)
+            if target is None:
+                broken_cnames += 1
+                continue
+            if target not in aliases:
                 aliases.add(target)
                 changed = True
     for owner, rtype, rclass, _, rdlength in records:
@@ -239,6 +275,8 @@ def parse_response(data, ident, name=None, qtype=1, qclass=1):
         elif malformed:
             detail = (f'{malformed} rekord(ów) typu {qtype} z błędną klasą '
                       f'lub długością danych')
+        elif broken_cnames:
+            detail = f'{broken_cnames} rekord(ów) CNAME z uszkodzonym celem'
         raise ValueError(f'odpowiedź nie zawiera rekordu typu {qtype} ({detail})')
     return flags & 0x000F, answers
 

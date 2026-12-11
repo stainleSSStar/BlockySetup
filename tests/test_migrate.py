@@ -26,7 +26,7 @@ REAL_DUMP = (b'-- MariaDB dump 11.4.13-MariaDB\n'
 
 def container(name, image=None, running=True, network='host', volume=None,
              config_source='/opt/blocky/config.yml', env=None, mounts=None, labels=None,
-             restart=None):
+             restart=None, db_port='3307'):
     image = image or {'blocky': 'ghcr.io/0xerr0r/blocky:v0.35.0', 'blocky-db': 'mariadb:11.4.13',
                       'blocky-prometheus': 'prom/prometheus:v3.5.0',
                       'blocky-grafana': 'grafana/grafana:12.1.1'}[name]
@@ -43,6 +43,11 @@ def container(name, image=None, running=True, network='host', volume=None,
     host_config = {'NetworkMode': network}
     if restart is not None:
         host_config['RestartPolicy'] = restart
+    if name == 'blocky-db' and db_port is not None:
+        # Instalator publikuje bazę jako 127.0.0.1:3307 -> 3306, a DSN w config.yml
+        # wskazuje tcp(127.0.0.1:3307).
+        host_config['PortBindings'] = {'3306/tcp': [{'HostIp': '127.0.0.1',
+                                                    'HostPort': db_port}]}
     return {'Config': config, 'HostConfig': host_config,
             'Mounts': mounts, 'State': {'Running': running}, 'Image': f'sha256:image-{name}'}
 
@@ -59,7 +64,8 @@ class MigrateTests(unittest.TestCase):
             'blocking: {loading: {strategy: failOnError}}\n')
         # Tryb pliku nie może zależeć od umask procesu testów: plan reaguje na 0600.
         (self.base / 'config.yml').chmod(0o644)
-        (self.monitoring / 'mariadb.env').write_text('MARIADB_PASSWORD=secret\n')
+        (self.monitoring / 'mariadb.env').write_text(
+            'MARIADB_PASSWORD=secret\nMARIADB_USER=blocky\nMARIADB_DATABASE=blocky\n')
         (self.monitoring / 'mariadb.env').chmod(0o600)
         self.config_source = str(self.base / 'config.yml')
 
@@ -97,7 +103,12 @@ class MigrateTests(unittest.TestCase):
             return password_ok
 
         def fake_container_state(name):
-            return containers.get(name)
+            # Wyjątek w atrapach oznacza stan nieznany (błąd demona przy `docker inspect`),
+            # taki kontener trafia na listę `unknown`.
+            value = containers.get(name)
+            if isinstance(value, BaseException):
+                raise value
+            return value
 
         def fake_run(*args):
             if args[:2] == ('volume', 'inspect'):
@@ -129,11 +140,16 @@ class MigrateTests(unittest.TestCase):
                 patch.object(m, 'db_password_works', side_effect=fake_password_works):
             yield m.detect()
 
-    def retired_db(self, name, password='secret', volume='blocky_db_data', running=False):
+    def retired_db(self, name, password='secret', volume='blocky_db_data', running=False,
+                   user='blocky', database='blocky'):
         # Zachowany kontener jest zatrzymany: update.py zmienia mu nazwę po `docker stop`
         # i ustawia --restart=no, więc archiwum samo z siebie nie działa. Archiwum
         # działające na wolumenie bazy to osobny stan, który migracja blokuje.
-        return container('blocky-db', volume=volume, env=[f'MARIADB_PASSWORD={password}'],
+        # Tożsamość bazy (MARIADB_USER/MARIADB_DATABASE) musi zgadzać się z mariadb.env —
+        # wolumen zainicjalizowany inną tożsamością nie pasuje do hasła z pliku.
+        return container('blocky-db', volume=volume,
+                         env=[f'MARIADB_PASSWORD={password}', f'MARIADB_USER={user}',
+                              f'MARIADB_DATABASE={database}'],
                          running=running)
 
     def hardened(self):
@@ -242,6 +258,22 @@ class MigrateTests(unittest.TestCase):
             self.assertTrue(any('blocky_db_data' in issue for issue in issues))
             self.assertNotIn('recover-blocky-db',
                              [step[0] for step in m.plan(state, recover_data=True)])
+
+    def test_unknown_archive_state_blocks_the_start_of_the_canonical_container(self):
+        # Stan archiwum jest nieznany (błąd `docker inspect` przy działającym demonie):
+        # archiwum może działać na wolumenie bazy, więc migracja nie może podnieść
+        # drugiej MariaDB. Nieznany stan to nie „brak kontenera”.
+        name = 'blocky-db-before-20260101T000000000000Z'
+        archive = m.DockerError(f'demon Dockera nie potwierdził stanu kontenera {name}; '
+                                 'stan jest nieznany')
+        stopped = container('blocky-db', running=False, volume='blocky_db_data')
+        with self.env({'blocky-db': stopped, name: archive},
+                      volumes=('blocky_cache', 'blocky_db_data'), retired=(name,)) as state:
+            issues = m.blocking_issues(state, recover_data=True)
+            self.assertTrue(any(name in issue for issue in issues))
+            steps = [step[0] for step in m.plan(state, recover_data=True)]
+            self.assertNotIn('start-blocky-db', steps)
+            self.assertNotIn('recover-blocky-db', steps)
 
     def test_stopped_archive_database_does_not_block_the_recovery(self):
         # Archiwum zatrzymane nie psuje bazy: odzysk jest bezpieczny.
@@ -415,6 +447,27 @@ class MigrateTests(unittest.TestCase):
         self.assertEqual((self.base / 'config.yml').read_text(), original)
         self.assertEqual(list(self.base.glob('config.yml.backup-*')), [])
 
+    def test_password_with_a_trailing_space_is_passed_verbatim(self):
+        # `read -r` z domyślnym IFS ucina skrajne białe znaki hasła, więc baza dostałaby
+        # inne hasło niż w mariadb.env. `IFS= read -r` czyta hasło dosłownie.
+        captured = {}
+
+        def fake_run(command, **kwargs):
+            captured['command'] = command
+            captured['input'] = kwargs.get('input')
+            return types.SimpleNamespace(returncode=0)
+
+        with patch.object(m.subprocess, 'run', side_effect=fake_run):
+            m.db_password_works('hasło ze spacją ')
+        script = captured['command'][-1]
+        self.assertIn('IFS= read -r MYSQL_PWD', script)
+        self.assertEqual(captured['input'], 'hasło ze spacją \n')
+        # Hasło musi dotrzeć do powłoki dosłownie: sprawdzamy to samym skryptem.
+        probe = script.split('exec mariadb')[0] + 'printf %s "$MYSQL_PWD"'
+        result = subprocess.run(['sh', '-c', probe], input='hasło ze spacją \n',
+                                capture_output=True, text=True)
+        self.assertEqual(result.stdout, 'hasło ze spacją ')
+
     def test_config_mode_is_normalized(self):
         (self.base / 'config.yml').chmod(0o600)
         with self.env({'blocky': container('blocky', config_source=self.config_source)},
@@ -437,6 +490,46 @@ class MigrateTests(unittest.TestCase):
         name = 'blocky-db-before-20260101T000000000000Z'
         with self.env({}, volumes=('blocky_db_data',), retired=(name,)) as state:
             self.assertTrue(any('zniknął' in issue for issue in m.blocking_issues(state)))
+
+    def test_recovery_refuses_an_archive_with_a_foreign_image(self):
+        # Archiwum odzyskujemy jako usługę: obcy obraz nie może zostać podniesiony pod
+        # nazwą kanoniczną (kontener zostanie, ale usługa będzie obca).
+        name = 'blocky-before-20260101T000000000000Z'
+        archive = container('blocky', image='unrelated:1.0', config_source=self.config_source)
+        with self.env({name: archive}, retired=(name,)) as state:
+            with self.assertRaises(ValueError) as caught:
+                m._recover(name, 'blocky')()
+        self.assertIn('nieoczekiwany obraz', str(caught.exception))
+
+    def test_recovery_refuses_an_archive_without_the_configuration_mount(self):
+        # Archiwum bez konfiguracji z /opt/blocky/config.yml wstałoby bez własnej konfiguracji.
+        name = 'blocky-before-20260101T000000000000Z'
+        archive = container('blocky', config_source=self.config_source,
+                            mounts=[{'Name': 'blocky_cache', 'Destination': '/app/cache'}])
+        with self.env({name: archive}, retired=(name,)) as state:
+            with self.assertRaises(ValueError) as caught:
+                m._recover(name, 'blocky')()
+        self.assertIn('config.yml', str(caught.exception))
+
+    def test_recovery_refuses_an_archive_with_a_foreign_identity(self):
+        # Wolumen zainicjalizowany inną tożsamością niż mariadb.env nie pasuje do hasła
+        # z pliku — to samo sprawdzenie robi check-containers.py.
+        name = 'blocky-db-before-20260101T000000000000Z'
+        archive = self.retired_db(name, user='other')
+        with self.env({name: archive}, volumes=('blocky_db_data',), retired=(name,)) as state:
+            with self.assertRaises(ValueError) as caught:
+                m._recover(name, 'blocky-db')()
+        self.assertIn('MARIADB_USER', str(caught.exception))
+
+    def test_recovery_accepts_an_archive_that_matches_the_standard(self):
+        # Kontrola: własne archiwum zgodne z mariadb.env odzyskuje się bez odmowy.
+        name = 'blocky-db-before-20260101T000000000000Z'
+        with self.env({name: self.retired_db(name)}, volumes=('blocky_db_data',),
+                      retired=(name,)) as state:
+            with patch.object(m.subprocess, 'run',
+                              side_effect=lambda command, **kwargs: types.SimpleNamespace(returncode=0)):
+                m._recover(name, 'blocky-db')()
+        self.assertEqual(self.ready_calls, ['blocky-db'])
 
     def test_recovery_renames_back_when_start_fails(self):
         name = 'blocky-db-before-20260101T000000000000Z'
@@ -541,10 +634,66 @@ class MigrateTests(unittest.TestCase):
                        'blocky-db': container('blocky-db', volume='other_volume')}) as state:
             self.assertTrue(any('nieoczekiwany wolumen' in issue for issue in m.blocking_issues(state)))
 
+    def test_database_without_the_published_port_is_refused(self):
+        # DSN w config.yml wskazuje tcp(127.0.0.1:3307): baza bez opublikowanego portu
+        # nie odpowiada na zapytania Blocky, a historia DNS przestaje działać po cichu.
+        db = container('blocky-db', volume='blocky_db_data', db_port=None)
+        with self.env({'blocky': container('blocky', config_source=self.config_source),
+                       'blocky-db': db},
+                      volumes=('blocky_cache', 'blocky_db_data')) as state:
+            issues = m.blocking_issues(state)
+            self.assertTrue(any('3307' in issue for issue in issues))
+
+    def test_database_with_the_published_port_passes(self):
+        # Instalator publikuje bazę jako 127.0.0.1:3307 -> 3306 — taka konfiguracja jest
+        # zgodna z DSN-em w config.yml.
+        db = container('blocky-db', volume='blocky_db_data')
+        with self.env({'blocky': container('blocky', config_source=self.config_source),
+                       'blocky-db': db},
+                      volumes=('blocky_cache', 'blocky_db_data')) as state:
+            self.assertFalse(any('3307' in issue for issue in m.blocking_issues(state)))
+
     def test_loose_credentials_block_migration(self):
         (self.monitoring / 'mariadb.env').chmod(0o644)
         with self.env({'blocky': container('blocky', config_source=self.config_source)}) as state:
             self.assertTrue(any('mariadb.env' in issue for issue in m.blocking_issues(state)))
+
+    def test_single_password_key_in_mariadb_env_is_accepted(self):
+        # Jeden wpis klucza hasła to jedno hasło: migracja nie ma powodu odmawiać.
+        with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                      volumes=('blocky_cache',)) as state:
+            self.assertEqual(m.blocking_issues(state), [])
+            m.check_password_keys()
+
+    def test_duplicate_password_key_in_mariadb_env_is_refused(self):
+        # Dwa wpisy tej samej zmiennej dają dwa różne hasła zależnie od czytnika
+        # („ostatni wygrywa” albo „pierwszy wygrywa”), więc migracja odmawia, zamiast
+        # zgadywać, które hasło jest obowiązujące.
+        (self.monitoring / 'mariadb.env').write_text(
+            'MARIADB_PASSWORD=secret\nMARIADB_USER=blocky\nMARIADB_DATABASE=blocky\n'
+            'MARIADB_PASSWORD=inne\n')
+        with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                      volumes=('blocky_cache',)) as state:
+            issues = m.blocking_issues(state)
+            self.assertTrue(any('powtarza klucz hasła' in issue for issue in issues))
+            with self.assertRaises(ValueError) as caught:
+                m.check_password_keys()
+            self.assertIn('MARIADB_PASSWORD', str(caught.exception))
+            # Utwardzenie konfiguracji też odmawia: DSN musi dostać to samo hasło,
+            # które baza przyjmuje.
+            action = next(step[2] for step in m.plan(state) if step[0] == 'harden-config')
+            with self.assertRaises(ValueError) as caught:
+                action()
+            self.assertIn('powtarza klucz hasła', str(caught.exception))
+
+    def test_duplicate_root_password_key_in_mariadb_env_is_refused(self):
+        (self.monitoring / 'mariadb.env').write_text(
+            'MARIADB_PASSWORD=secret\nMARIADB_USER=blocky\nMARIADB_DATABASE=blocky\n'
+            'MARIADB_ROOT_PASSWORD=jedno\nMARIADB_ROOT_PASSWORD=drugie\n')
+        with self.env({'blocky': container('blocky', config_source=self.config_source)},
+                      volumes=('blocky_cache',)) as state:
+            issues = m.blocking_issues(state)
+            self.assertTrue(any('MARIADB_ROOT_PASSWORD' in issue for issue in issues))
 
     def test_grafana_credentials_are_checked(self):
         (self.monitoring / 'grafana.env').write_text('GF_SECURITY_ADMIN_PASSWORD=secret\n')
@@ -565,6 +714,25 @@ class MigrateTests(unittest.TestCase):
         (self.base / 'config.yml').write_text('ports: {dns: 53\n')
         with self.env({'blocky': container('blocky', config_source=self.config_source)}) as state:
             self.assertTrue(any('config.yml' in issue for issue in m.blocking_issues(state)))
+
+    def test_missing_optional_sections_warn_instead_of_blocking(self):
+        # Schemat Blocky nie wymaga `ports` ani `blocking.loading` (wartości domyślne), więc ich
+        # brak nie jest uszkodzeniem: migracja nie może blokować, ale operator ma dostać ostrzeżenie.
+        (self.base / 'config.yml').write_text('upstreams:\n  init:\n    strategy: parallel\n')
+        with self.env({'blocky': container('blocky', config_source=self.config_source)}) as state:
+            self.assertEqual(state.get('config_error'), None)
+            self.assertEqual(state['config_missing_sections'], ['ports', 'blocking.loading'])
+            self.assertFalse(any('config.yml' in issue for issue in m.blocking_issues(state)))
+            buffer = io.StringIO()
+            with patch.object(m.sys, 'stdout', buffer):
+                m.report(state, [], [])
+            self.assertIn('nie ma sekcji ports, blocking.loading', buffer.getvalue())
+        # Kompletna konfiguracja nie ostrzega.
+        (self.base / 'config.yml').write_text(
+            'ports: {dns: 53, http: 4000}\n'
+            'blocking: {loading: {strategy: fast}}\n')
+        with self.env({'blocky': container('blocky', config_source=self.config_source)}) as state:
+            self.assertEqual(state['config_missing_sections'], [])
 
     def test_old_blocky_does_not_plan_endless_pprof_hardening(self):
         (self.base / 'config.yml').write_text(
@@ -806,7 +974,7 @@ class MigrateTests(unittest.TestCase):
                              ['harden-config', 'widen-log-entries-id'])
 
     def run_main(self, argv, lock=None, containers=None, endpoint='unix:///var/run/docker.sock',
-                 root=True):
+                 root=True, docker_ok=True):
         recorded = []
         stub_update = types.SimpleNamespace(
             check_clock=lambda read_only, ensure_deps=False: recorded.append(
@@ -822,6 +990,9 @@ class MigrateTests(unittest.TestCase):
             if args[:2] == ('volume', 'inspect'):
                 return (0 if args[2] in ('blocky_cache',) else 1, '')
             if args[:2] == ('ps', '-a'):
+                if not docker_ok:
+                    # Demon nie odpowiada: to nie jest „brak kontenerów”.
+                    return (1, '')
                 # Odzyskany kontener znika z listy zachowanych kontenerów.
                 return (0, '\n'.join(name for name in containers if '-before-' in name))
             if args[:2] == ('context', 'show'):
@@ -878,6 +1049,23 @@ class MigrateTests(unittest.TestCase):
             self.run_main(('migrate.py', '--apply'), lock=None)
         self.assertIn('Inna aktualizacja', str(caught.exception))
 
+    def test_dead_docker_daemon_is_reported_in_the_preview(self):
+        # Demon nie odpowiada: to nie jest „brak kontenerów i wolumenów”, lecz stan
+        # nieznany. Podgląd musi pokazać blokadę i zakończyć się kodem 1.
+        buffer = io.StringIO()
+        with patch.object(m.sys, 'stdout', buffer):
+            result, recorded = self.run_main(('migrate.py',), docker_ok=False)
+        self.assertEqual(result, 1)
+        printed = buffer.getvalue()
+        self.assertIn('Blokady', printed)
+        self.assertIn('demona Dockera', printed)
+
+    def test_dead_docker_daemon_refuses_the_migration(self):
+        # Bez działającego demona nie da się odczytać stanu kontenerów: migracja odmawia.
+        with self.assertRaises(ValueError) as caught:
+            self.run_main(('migrate.py', '--apply'),
+                          lock=types.SimpleNamespace(close=lambda: None), docker_ok=False)
+        self.assertIn('nieznany stan', str(caught.exception))
 
     def test_readiness_failure_after_recovery_rolls_back_name_and_restart_policy(self):
         # Kontener, który wstał, ale nie osiągnął gotowości, wraca do stanu sprzed kroku:

@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -15,6 +16,10 @@ SPECS = {
     'blocky-grafana': ('blocky_grafana_data', '/var/lib/grafana'),
 }
 BLOCKY_CONFIG = '/opt/blocky/config.yml'
+# Demon odpowiada „No such container” tylko dla obiektu, którego nie ma. Każdy inny
+# błąd (demon nie działa, brak uprawnień, timeout) oznacza nieznany stan, a nie brak
+# obiektu — ten sam podział stosuje scripts/update.py.
+NOT_FOUND = re.compile(r'no such (container|image|object|network|volume)', re.IGNORECASE)
 
 
 def stop(message):
@@ -34,9 +39,20 @@ def load_json(proc):
 
 
 def container_state(name):
+    """Kontener albo None, gdy na pewno go nie ma; stan nieznany kończy się odmową.
+
+    `docker inspect` kończy się kodem 1 także dla nieistniejącego obiektu, więc sam kod
+    wyjścia nie odróżnia „nie ma” od „nie wiem”. Rozróżnia je komunikat demona:
+    „No such container” to brak obiektu, a każdy inny błąd oznacza stan nieznany —
+    takiego kontenera nie wolno pominąć, bo może działać na wolumenie bazy.
+    """
     proc = subprocess.run(['docker', 'inspect', name], capture_output=True, text=True)
     if proc.returncode:
-        return None
+        detail = (proc.stderr or proc.stdout or '').strip()
+        if NOT_FOUND.search(detail):
+            return None
+        stop(f'demon Dockera nie potwierdził stanu kontenera {name} '
+             f'({detail or "brak komunikatu"}); stan jest nieznany')
     container = load_json(proc)
     if container is None:
         stop(f'nie udało się odczytać kontenera {name}.')

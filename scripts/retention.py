@@ -5,8 +5,8 @@ Backups live on the same disk as the data they protect, so an unbounded history
 eventually fills the filesystem — which is exactly the kind of failure that stops
 everything after a power cut. Only entries created by BlockySetup are touched:
 timestamped backup directories, stopped `NAZWA-before-DATA` containers, and — on request — the
-`config.yml.backup-*` copies, the `*.pre-restore-*` password copies and the `pre-restore-*`
-safety dumps that never match `STAMP`.
+`config.yml.backup-*` copies, the `*.pre-restore-*` and `config.yml.pre-recover-*` password copies
+and the `pre-restore-*` safety dumps that never match `STAMP`.
 """
 import argparse
 import fcntl
@@ -32,6 +32,10 @@ SAFETY_DIR = re.compile(r"^pre-(?:restore|migrate)-(\d{8}T\d{6,18}Z)$")
 # mariadb.env kopię tego pliku (`mariadb.env.pre-restore-*`). Obie zawierają hasło bazy, a
 # żaden dotychczasowy wzorzec ich nie obejmował, więc rosły bez limitu.
 CONFIG_RESTORE_COPY = re.compile(r"^(?:config\.yml|mariadb\.env)\.pre-restore-(\d{8}T\d{6,18}Z)$")
+# `configure.recover_config` zachowuje treść zastępowaną przy odtworzeniu jako
+# `config.yml.pre-recover-<znacznik>` (też niesie DSN z hasłem). Leży obok `config.yml`,
+# więc obejmuje ją reguła kopii konfiguracji — bez tego znikałaby dopiero ręcznie.
+CONFIG_RECOVER_COPY = re.compile(r"^config\.yml\.pre-recover-(\d{8}T\d{6,18}Z)$")
 # install.sh odkłada kopię monitoringu jako katalog `monitoring.pre-install-*` w katalogu
 # instalacji — obejmuje go reguła kopii konfiguracji (`--config-backups`), bo leży obok
 # `config.yml`, a nie w katalogu kopii bezpieczeństwa.
@@ -187,9 +191,11 @@ def main():
             report["containers"] = prune_containers(args.keep_containers, args.dry_run)
         if args.config_backups is not None:
             # Reguła kopii konfiguracji obejmuje też pliki z hasłem, które zostawia
-            # restore.sh (`*.pre-restore-*`), oraz katalog z kopią monitoringu z instalacji.
+            # restore.sh (`*.pre-restore-*`), treść zastąpioną przy odtworzeniu
+            # (`config.yml.pre-recover-*`) oraz katalog z kopią monitoringu z instalacji.
             report["config_backups"] = prune_named(
-                args.config_backups, (CONFIG_BACKUP, CONFIG_RESTORE_COPY, MONITORING_BACKUP),
+                args.config_backups, (CONFIG_BACKUP, CONFIG_RESTORE_COPY, CONFIG_RECOVER_COPY,
+                                      MONITORING_BACKUP),
                 args.keep_config_backups, args.dry_run)
             # `mariadb.env` leży w podkatalogu `monitoring` obok pliku z hasłem.
             report["config_backups"] += prune_named(Path(args.config_backups) / "monitoring",

@@ -433,6 +433,81 @@ class AddressRecordTests(unittest.TestCase):
         self.assertEqual(self.parse(packet, qtype=28), (0, 1))
 
 
+class CnameRecordTests(unittest.TestCase):
+    """Rekord CNAME walidowany tak samo mocno jak nazwa właściciela rekordu.
+
+    Cel CNAME musi mieć klasę zapytania, a jego dane muszą zawierać dokładnie jedną
+    nazwę. Uszkodzony CNAME nie wydłuża łańcucha aliasów, więc rekord adresu leżący pod
+    jego celem jest traktowany jak rekord obcej nazwy.
+    """
+
+    ALIAS = b'\x03cdn\x07example\x03net\x00'
+
+    def parse(self, data, name=NAME):
+        return dnsprobe.parse_response(data, IDENT, name)
+
+    def cname_offset(self):
+        """Offset danych rekordu CNAME: nagłówek, pytanie, właściciel i nagłówek rekordu."""
+        return 12 + len(question()) + 12
+
+    def test_cname_of_a_foreign_class_is_rejected(self):
+        # CNAME klasy CH (3) nie opisuje aliasu w klasie IN: adres pod jego celem jest
+        # rekordem obcej nazwy, więc odpowiedź nie potwierdza rozwiązania pytania.
+        cname = record(pointer(12), 5, self.ALIAS, rclass=3)
+        packet = header(1, 2) + question() + cname + record(self.ALIAS, 1, bytes([1, 2, 3, 4]))
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('nie zawiera rekordu typu', str(caught.exception))
+
+    def test_cname_with_an_empty_rdata_is_rejected(self):
+        # Pusta rdata to nie żadna nazwa: celu aliasu nie znamy.
+        cname = record(pointer(12), 5, b'')
+        packet = header(1, 2) + question() + cname + record(self.ALIAS, 1, bytes([1, 2, 3, 4]))
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('nie zawiera rekordu typu', str(caught.exception))
+
+    def test_cname_with_trailing_garbage_is_rejected(self):
+        # Dane dłuższe niż nazwa: w rekordzie są śmieci, więc cel aliasu jest wątpliwy.
+        cname = record(pointer(12), 5, self.ALIAS + b'\x00\x00')
+        packet = header(1, 2) + question() + cname + record(self.ALIAS, 1, bytes([1, 2, 3, 4]))
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('nie zawiera rekordu typu', str(caught.exception))
+
+    def test_cname_rdata_length_must_match_the_name(self):
+        # `rdlength` musi odpowiadać długości nazwy w bajtach — w obie strony.
+        data = b'\x00' * 12 + self.ALIAS
+        self.assertEqual(dnsprobe.cname_target(data, 12, len(self.ALIAS)), 'cdn.example.net')
+        self.assertIsNone(dnsprobe.cname_target(data, 12, 2))
+        self.assertIsNone(dnsprobe.cname_target(data, 12, len(self.ALIAS) + 2))
+        self.assertIsNone(dnsprobe.cname_target(data, 12, 0))
+
+    def test_cname_with_a_pointer_outside_the_packet_is_rejected(self):
+        # Wskaźnik poza pakietem unieważnia całą odpowiedź — także w łańcuchu aliasów.
+        cname = record(pointer(12), 5, struct.pack('!H', 0xC000 | 4096))
+        packet = header(1, 1) + question() + cname
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('poza pakietem', str(caught.exception))
+
+    def test_cname_with_a_forward_pointer_is_rejected(self):
+        # Wskaźnik do przodu jest nielegalny: cel leży za miejscem, w którym jest wskaźnik.
+        offset = self.cname_offset()
+        cname = record(pointer(12), 5, struct.pack('!H', 0xC000 | (offset + 5)))
+        packet = header(1, 1) + question() + cname + b'\x00' * 40
+        with self.assertRaises(ValueError) as caught:
+            self.parse(packet)
+        self.assertIn('do przodu', str(caught.exception))
+
+    def test_valid_cname_chain_is_still_accepted(self):
+        # Kontrola: prawdziwy łańcuch CNAME nadal przechodzi.
+        cname = record(pointer(12), 5, self.ALIAS)
+        owner = pointer(self.cname_offset())
+        packet = header(1, 2) + question() + cname + record(owner, 1, bytes([1, 2, 3, 4]))
+        self.assertEqual(self.parse(packet), (0, 1))
+
+
 class ListenerTests(unittest.TestCase):
     """listener_from_config: adres z ports.* zamiast sztywnego loopbacku."""
 

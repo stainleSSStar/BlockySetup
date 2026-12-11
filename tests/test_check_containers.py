@@ -10,14 +10,23 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts' / 'check-containers.py'
 
 DOCKER = """#!/bin/sh
+if [ -n "$DOCKER_DAEMON_DOWN" ]; then
+  echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2
+  exit 1
+fi
 if [ "$1" = image ] && [ "$2" = inspect ]; then
   file="$FIXTURES/image-$3.json"
+  missing=image
 elif [ "$1" = inspect ]; then
   file="$FIXTURES/container-$2.json"
+  missing=container
 else
   exit 1
 fi
-[ -f "$file" ] || exit 1
+if [ ! -f "$file" ]; then
+  echo "Error: No such $missing: $2" >&2
+  exit 1
+fi
 cat "$file"
 exit 0
 """
@@ -63,8 +72,10 @@ class CheckContainersTests(unittest.TestCase):
     def write_image(self, data, image_id='sha256:aaa'):
         (self.folder / f'image-{image_id}.json').write_text(json.dumps([data]))
 
-    def run_check(self, *args):
+    def run_check(self, *args, daemon_down=False):
         env = dict(os.environ, PATH=f'{self.folder}:{os.environ["PATH"]}', FIXTURES=str(self.folder))
+        if daemon_down:
+            env['DOCKER_DAEMON_DOWN'] = '1'
         return subprocess.run([sys.executable, str(SCRIPT), *args], env=env,
                               capture_output=True, text=True)
 
@@ -139,6 +150,21 @@ class CheckContainersTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('nie udało się odczytać kontenera blocky-db', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
+
+    def test_daemon_error_is_refused_instead_of_skipping_the_container(self):
+        # Demon nie odpowiada: to nie jest „brak kontenera”, lecz stan nieznany.
+        # Kontener o nieznanym stanie może działać na wolumenie bazy, więc nie wolno
+        # go pominąć i przejść dalej.
+        self.write_database()
+        result = self.run_check(str(self.monitoring), daemon_down=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('nie potwierdził stanu kontenera', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+    def test_missing_container_is_skipped_but_the_daemon_error_is_not(self):
+        # Brak kontenera to brak obiektu (demon sam to potwierdza) — pomijamy go.
+        result = self.run_check(str(self.monitoring))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_directory_argument_is_a_usage_error(self):
         result = self.run_check()

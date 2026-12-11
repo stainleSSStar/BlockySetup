@@ -29,7 +29,8 @@ class MigrationTests(unittest.TestCase):
             docker = folder / "docker"
             docker.write_text("#!/bin/sh\n"
                               'if [ "$1" = image ] && [ "$2" = inspect ]; then cat "$IMAGE_FIXTURE"; exit 0; fi\n'
-                              '[ "$2" = blocky-db ] || exit 1\ncat "$FIXTURE"\n')
+                              'if [ "$2" != blocky-db ]; then echo "Error: No such container: $2" >&2; exit 1; fi\n'
+                              'cat "$FIXTURE"\n')
             docker.chmod(0o755)
             env = dict(os.environ, PATH=str(folder) + ":" + os.environ["PATH"],
                        FIXTURE=str(folder / "container.json"),

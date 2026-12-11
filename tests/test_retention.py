@@ -206,6 +206,39 @@ class RetentionTests(unittest.TestCase):
             self.assertFalse((root / 'config.yml.pre-restore-20260101T000000Z').exists())
             self.assertFalse((root / 'mariadb.env.pre-restore-20260101T000000Z').exists())
 
+    def test_pre_recover_copies_with_passwords_are_pruned(self):
+        # `configure.recover_config` zachowuje zastępowaną treść jako `config.yml.pre-recover-*`.
+        # Kopia niesie DSN z hasłem bazy, więc musi podlegać retencji razem z innymi kopiami
+        # konfiguracji — inaczej rosłaby bez limitu i nikt by jej nie sprzątał.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for stamp in ('20260101T000000Z', '20260102T000000Z', '20260103T000000Z'):
+                (root / f'config.yml.pre-recover-{stamp}').write_text('x')
+            (root / 'config.yml.pre-recover-bez-znacznika').write_text('x')
+            removed = r.prune_named(root, (r.CONFIG_RECOVER_COPY,), 2)
+            self.assertEqual(len(removed), 1)
+            self.assertFalse((root / 'config.yml.pre-recover-20260101T000000Z').exists())
+            self.assertTrue((root / 'config.yml.pre-recover-20260102T000000Z').exists())
+            self.assertTrue((root / 'config.yml.pre-recover-20260103T000000Z').exists())
+            # Nazwa bez znacznika czasu nie pasuje do wzorca — nie wolno jej usunąć.
+            self.assertTrue((root / 'config.yml.pre-recover-bez-znacznika').exists())
+
+    def test_pre_recover_copies_share_the_config_backup_limit(self):
+        # Reguła `--config-backups` obejmuje kopie `pre-recover-*` tym samym limitem co
+        # `config.yml.backup-*` i `*.pre-restore-*`: jeden limit dla całego katalogu.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'config.yml.backup-20260101T000000Z').write_text('x')
+            (root / 'config.yml.pre-recover-20260102T000000Z').write_text('x')
+            (root / 'config.yml.pre-restore-20260103T000000Z').write_text('x')
+            removed = r.prune_named(
+                root, (r.CONFIG_BACKUP, r.CONFIG_RESTORE_COPY, r.CONFIG_RECOVER_COPY,
+                       r.MONITORING_BACKUP), 2)
+            self.assertEqual(len(removed), 1)
+            self.assertFalse((root / 'config.yml.backup-20260101T000000Z').exists())
+            self.assertTrue((root / 'config.yml.pre-recover-20260102T000000Z').exists())
+            self.assertTrue((root / 'config.yml.pre-restore-20260103T000000Z').exists())
+
     def test_safety_dirs_leave_the_monitoring_backup_to_the_config_rule(self):
         # Katalog z kopią monitoringu z instalacji (`monitoring.pre-install-*`) leży w katalogu
         # instalacji, a nie w katalogu kopii bezpieczeństwa — reguła `--safety-dirs` nie może go
