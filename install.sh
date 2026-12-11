@@ -176,12 +176,42 @@ retired_present=''
 # Polityka restartu każdego kontenera, odczytana przed wycofaniem: `docker update
 # --restart=no` kasuje oryginał, a `recover` musi go przywrócić.
 retired_policy=''
+# Usługi monitoringu bez poprzednika: ich nowy kontener wycofanie usuwa, więc
+# plików monitoringu dla nich nie przywracamy (pozostają te z repo).
+fresh_services=''
+
+# Dziennik odzysku bazy czytamy tylko w poszukiwaniu nazw kontenerów, które nadal
+# istnieją: stary wpis (kontener usunięty ręcznie) nie może skutkować błędem
+# `docker start` i niepokoić operatora. Zapisujemy nazwy w tym samym układzie
+# (oddzielone spacją, z spacją na końcu), w jakim Python je dopisuje.
+read_recovery_journal() {
+    local file=$1 names name kept='' daemon=''
+    [[ -n $file && -f $file ]] || return 0
+    names=$(cat "$file" 2>/dev/null) || return 0
+    for name in $names; do
+        case $name in
+            blocky-db-before-*) ;;
+            *) continue ;;
+        esac
+        if docker inspect "$name" >/dev/null 2>&1; then
+            kept="$kept$name "
+            continue
+        fi
+        # Padły demon to nie to samo co usunięty kontener: nazwę zostawiamy, żeby
+        # `docker start` zgłosił błąd zamiast ciszy. Demona sprawdzamy raz na przebieg.
+        if [[ -z $daemon ]]; then
+            if docker info >/dev/null 2>&1; then daemon=up; else daemon=down; fi
+        fi
+        [[ $daemon == up ]] || kept="$kept$name "
+    done
+    printf '%s' "$kept"
+}
 # Wycofanie zmian, których nie udało się zastosować: kontenery wycofane bez następcy,
 # kopie konfiguracji i pliki monitoringu podmienione w trakcie przebiegu. Jeden punkt
 # wejścia dla sygnału, błędu i nieoczekiwanego zakończenia — każda z tych dróg musi
 # cofnąć te same zmiany.
 abort_run() {
-    local status=$1 name undone=0 restore_source recovered='' restored
+    local status=$1 name undone=0 restore_source recovered='' restored new_db_note=''
     # Po zakończonym przebiegu nie ma czego wycofywać: sygnał w oknie końcowych
     # komunikatów (albo błąd `echo` na zamkniętym potoku) nie może cofnąć instalacji,
     # którą skrypt już zamknął. Wcześniej `completed` pilnował tylko pułapki EXIT.
@@ -230,7 +260,7 @@ abort_run() {
     # gdy lista w skrypcie była jeszcze pusta, a zatrzymane kontenery muszą
     # wrócić do pracy.
     if [[ -n ${db_stopped_file-} && -f $db_stopped_file ]]; then
-        archival_stopped="${archival_stopped-} $(cat "$db_stopped_file" 2>/dev/null)"
+        archival_stopped="${archival_stopped-} $(read_recovery_journal "$db_stopped_file")"
         rm -f "$db_stopped_file" || true
     fi
     for name in ${archival_stopped-}; do
@@ -244,12 +274,21 @@ abort_run() {
         if [[ $(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null) == true ]]; then
             continue
         fi
+        # Nowy blocky-db nie może wznieść się obok archiwum: wyłączamy mu autostart.
+        # Sam kontener jest zatrzymany (inaczej powyżej zakończylibyśmy pętlę).
+        new_db_note=''
+        if docker inspect blocky-db >/dev/null 2>&1; then
+            docker update --restart=no blocky-db >/dev/null 2>&1 ||
+                echo "Nie udało się wyłączyć autostartu kontenera blocky-db." >&2
+            new_db_note='; nowy blocky-db pozostaje zatrzymany z wyłączonym autostartem'
+        fi
         if docker start "$name" >/dev/null 2>&1; then
             # Archiwalny kontener wraca z polityką restartu, jaką miał przed
             # wycofaniem (blokada `retire` ustawia mu --restart=no): bez tego
             # baza zostałaby zatrzymana do następnego restartu hosta.
             docker update --restart=unless-stopped "$name" >/dev/null 2>&1 ||
                 echo "Nie udało się przywrócić polityki restartu archiwalnego kontenera bazy $name." >&2
+            echo "Archiwalny kontener bazy $name wrócił do pracy$new_db_note." >&2
         else
             echo "Nie udało się podnieść archiwalnego kontenera bazy $name." >&2
         fi
@@ -363,6 +402,20 @@ copy_directory_complete() {
         [[ -n $relative ]] || continue
         cmp -s "$source/$relative" "$copy/$relative" || return 1
     done <<< "$source_list"
+    # Symlinki: `find -type f` ich nie obejmuje, a kopia zgubiona symlink
+    # przywróciłaby katalog o innej zawartości.
+    source_list=$(cd "$source" && find . -type l | LC_ALL=C sort) || return 1
+    copy_list=$(cd "$copy" && find . -type l | LC_ALL=C sort) || return 1
+    [[ $source_list == "$copy_list" ]] || return 1
+    while IFS= read -r relative; do
+        [[ -n $relative ]] || continue
+        [[ $(readlink "$source/$relative") == "$(readlink "$copy/$relative")" ]] || return 1
+    done <<< "$source_list"
+    # Katalogi (także puste): kopia bez katalogu nie opisuje drzewa, a wycofanie
+    # opróżniłoby katalog, którego kopia nie zawiera.
+    source_list=$(cd "$source" && find . -type d | LC_ALL=C sort) || return 1
+    copy_list=$(cd "$copy" && find . -type d | LC_ALL=C sort) || return 1
+    [[ $source_list == "$copy_list" ]] || return 1
     return 0
 }
 
@@ -371,6 +424,17 @@ copy_directory_complete() {
 service_replaced() {
     local name=$1 entry
     for entry in ${replaced_services-}; do
+        [[ $entry == "$name" ]] && return 0
+    done
+    return 1
+}
+
+# Czy usługa monitoringu powstała świeżo (bez poprzednika)? Jej nowy kontener
+# wycofanie usuwa, więc plików monitoringu dla niej nie przywracamy — pozostają
+# te z repo, a kontener i tak znika.
+service_removed() {
+    local name=$1 entry
+    for entry in ${fresh_services-}; do
         [[ $entry == "$name" ]] && return 0
     done
     return 1
@@ -390,8 +454,10 @@ restore_monitoring() {
         return 1
     fi
     # Usługa zastąpiona nowym kontenerem korzysta z nowych plików: przywrócenie
-    # starych podmieniłoby konfigurację działającego kontenera.
-    if ! service_replaced blocky-prometheus; then
+    # starych podmieniłoby konfigurację działającego kontenera. Świeża usługa
+    # (bez poprzednika) zniknie razem ze swoim kontenerem, więc jej plików też
+    # nie ruszamy — pozostają te z repo.
+    if ! service_replaced blocky-prometheus && ! service_removed blocky-prometheus; then
         if [[ -f $monitoring_backup/prometheus.yml ]]; then
             # Pliki zapisujemy w miejscu: kontener montuje je po inode.
             cat "$monitoring_backup/prometheus.yml" > "$monitoring/prometheus.yml" || return 1
@@ -402,7 +468,7 @@ restore_monitoring() {
             rm -f "$monitoring/prometheus.yml" || return 1
         fi
     fi
-    if ! service_replaced blocky-grafana; then
+    if ! service_replaced blocky-grafana && ! service_removed blocky-grafana; then
         for part in provisioning dashboards; do
             if [[ -d $monitoring_backup/$part ]]; then
                 # Usuwamy zawartość, nie katalog: działająca Grafana ma go zamontowanego.
@@ -597,6 +663,15 @@ elif $db_mountpoint_unknown && ! $recover_data; then
 fi
 credentials_args+=(--db-state "$db_state")
 python3 "$repo/scripts/configure.py" "${credentials_args[@]}"
+# Pliki env z hasłami powstają dopiero w configure.py: ich właściciel musi być
+# root, bo hasło bazy trafia do pliku, który kontener czyta przy starcie.
+# `require_root_owner` przepuszcza plik, którego jeszcze nie ma.
+# Dla `mariadb.env` to właściwa kontrola: istniejący plik configure.py tylko
+# `chmod`-uje, więc obcy właściciel przetrwałby do startu kontenera. `grafana.env`
+# configure.py zawsze przepisuje atomowo jako root, więc tutaj kontrola potwierdza
+# stan po konfiguracji — nie jest strażnikiem obcego właściciela.
+require_root_owner "$monitoring/mariadb.env" || exit 1
+require_root_owner "$monitoring/grafana.env" || exit 1
 python3 "$repo/scripts/check-containers.py" "$monitoring"
 
 # Przerwany w połowie poprzedni przebieg zostawia wolumen bez kontenera blocky-db.
@@ -692,13 +767,18 @@ PY
         # Python mógł zatrzymać część kontenerów, zanim się wywrócił: nazwy dopisuje
         # przed każdym `docker stop`, więc wczytujemy to, co zdążyło się zapisać.
         if [[ -f $db_stopped_file ]]; then
-            archival_stopped=$(cat "$db_stopped_file")
+            archival_stopped=$(read_recovery_journal "$db_stopped_file")
             rm -f "$db_stopped_file"
         fi
+        # Odmowa dotyczy automatycznego odtworzenia kontenera bazy: wycofanie może
+        # jeszcze podnieść archiwalny kontener zatrzymany w tym lub poprzednim
+        # przebiegu.
+        echo 'Odmowa dotyczy automatycznego odtworzenia kontenera bazy; wycofanie może '\
+             'jeszcze podnieść archiwalny kontener bazy zatrzymany w tym lub poprzednim przebiegu.' >&2
         exit 1
     fi
     if [[ -f $db_stopped_file ]]; then
-        archival_stopped=$(cat "$db_stopped_file")
+        archival_stopped=$(read_recovery_journal "$db_stopped_file")
         rm -f "$db_stopped_file"
     fi
     echo "Odtwarzam kontener blocky-db na istniejącym wolumenie (hasło potwierdzone w $db_recovery)."
@@ -716,6 +796,12 @@ for item in blocky-db:3307 blocky-prometheus:9090 blocky-grafana:3001; do
         continue
     fi
     if [[ -n $(ss -H -lntup "( sport = :$port )") ]]; then
+        # Port 3307 może trzymać nasz własny kontener bazy (np. archiwalny podniesiony
+        # przy wycofaniu): to nie obca usługa, tylko BlockySetup.
+        running_names=$(docker ps --format '{{.Names}}' 2>/dev/null || true)
+        if [[ $port == 3307 && $running_names == *blocky-db* ]]; then
+            echo "Port 3307 zajęty przez kontener bazy BlockySetup. Zatrzymaj go przed instalacją: docker stop <nazwa kontenera>."; exit 1
+        fi
         echo "Port $port zajęty przez inną usługę. Rozwiąż konflikt przed instalacją."; exit 1
     fi
 done
@@ -982,6 +1068,24 @@ mark_replaced() {
     replaced_services="${replaced_services-} $1"
 }
 
+# Rejestracja nazwy w kolejce wycofania, bez powtórek: tę samą nazwę dodaje
+# `retire` (gdy był poprzednik) i zabezpieczenie świeżego kontenera.
+remember_pending() {
+    local name=$1 entry
+    for entry in ${pending_recovery-}; do
+        [[ $entry == "$name" ]] && return 0
+    done
+    pending_recovery="${pending_recovery-} $name"
+}
+
+# Nowy kontener bazy po nieudanym starcie: zatrzymujemy go i wyłączamy mu
+# autostart. Bez tego wzniósłby się po restarcie hosta i zajął wolumen bazy
+# mimo awarii — obok archiwalnego kontenera, z którym nie może pracować równocześnie.
+stop_new_database() {
+    docker stop --timeout 60 blocky-db >/dev/null 2>&1 || true
+    docker update --restart=no blocky-db >/dev/null 2>&1 || true
+}
+
 retire blocky-db
 if ! docker run -d --name blocky-db --label io.blockysetup.managed=true --restart unless-stopped "${log_opts[@]}" \
     --pids-limit 1024 --security-opt no-new-privileges \
@@ -997,11 +1101,14 @@ for ((attempt=0; attempt<60; attempt++)); do
 done
 if ! $db_up; then
     # Nowy obraz mógł już zapisać do wolumenu: nie wracamy automatycznie do starego.
-    echo "MariaDB nie jest gotowa. Sprawdź docker logs blocky-db. Poprzedni kontener: blocky-db-before-$stamp" >&2
+    # Nowy kontener zatrzymujemy i wyłączamy mu autostart, zanim wywołamy wycofanie.
+    stop_new_database
+    echo "MariaDB nie jest gotowa: nowy kontener blocky-db został zatrzymany z wyłączonym autostartem. Sprawdź docker logs blocky-db. Poprzedni kontener: blocky-db-before-$stamp" >&2
     exit 1
 fi
 if ! docker exec blocky-db sh -c 'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --user=blocky --database=blocky -e "SELECT 1"' >/dev/null; then
-    echo 'Baza odrzuciła hasło z mariadb.env (użytkownik blocky). Sprawdź docker logs blocky-db.' >&2
+    stop_new_database
+    echo 'Baza odrzuciła hasło z mariadb.env (użytkownik blocky): nowy kontener blocky-db został zatrzymany z wyłączonym autostartem. Sprawdź docker logs blocky-db.' >&2
     exit 1
 fi
 
@@ -1024,15 +1131,20 @@ else
     # `no-new-privileges` wyłącza file-caps całkowicie — bind() na 53 kończy się wtedy EPERM
     # i cała sieć traci DNS. Dlatego Blocky dostaje każdą capability poza jedną, ale bez
     # no-new-privileges; pozostałe kontenery mają i jedno, i drugie.
-    docker run -d --name blocky --label io.blockysetup.managed=true --restart unless-stopped --network host \
-        --cap-drop ALL --cap-add NET_BIND_SERVICE --pids-limit 512 "${log_opts[@]}" -e TZ=Europe/Warsaw \
-        --mount type=bind,src="$base/config.yml",dst=/app/config.yml,readonly \
-        --mount type=volume,src=blocky_cache,dst=/app/cache "$blocky_image" || { docker rm -f blocky >/dev/null 2>&1 || true; exit 1; }
     # Świeży kontener nie zostaje po nieudanej instalacji: wycofanie usuwa
     # niedokończonego następcę (`recover`), bo z --restart unless-stopped
     # podniósłby się po restarcie hosta i serwował szablon konfiguracji bez DSN.
+    # Nazwę rejestrujemy PRZED `docker run`: sygnał w oknie między utworzeniem
+    # kontenera przez demona a rejestracją zostawiłoby go z autostartem.
     pending_recovery="${pending_recovery-} blocky"
     blocky_touched=true
+    if ! docker run -d --name blocky --label io.blockysetup.managed=true --restart unless-stopped --network host \
+        --cap-drop ALL --cap-add NET_BIND_SERVICE --pids-limit 512 "${log_opts[@]}" -e TZ=Europe/Warsaw \
+        --mount type=bind,src="$base/config.yml",dst=/app/config.yml,readonly \
+        --mount type=volume,src=blocky_cache,dst=/app/cache "$blocky_image"; then
+        docker rm -f blocky >/dev/null 2>&1 || true
+        exit 1
+    fi
     blocky_was_running=true
 fi
 if $blocky_was_running; then
@@ -1097,6 +1209,12 @@ else
 fi
 
 retire blocky-prometheus
+# Świeży monitoring (poprzednika nie było): plików monitoringu nie przywracamy,
+# a nowy kontener wycofanie usunie przez `recover`.
+if ! docker inspect "blocky-prometheus-before-$stamp" >/dev/null 2>&1; then
+    fresh_services="${fresh_services-} blocky-prometheus"
+    remember_pending blocky-prometheus
+fi
 docker run -d --name blocky-prometheus --label io.blockysetup.managed=true --restart unless-stopped --network host "${log_opts[@]}" \
     --pids-limit 256 --security-opt no-new-privileges \
     --mount type=bind,src="$monitoring/prometheus.yml",dst=/etc/prometheus/prometheus.yml,readonly \
@@ -1105,6 +1223,10 @@ docker run -d --name blocky-prometheus --label io.blockysetup.managed=true --res
     --storage.tsdb.retention.time=15d --storage.tsdb.retention.size=2GB --web.listen-address=127.0.0.1:9090 \
     || { recover blocky-prometheus; exit 1; }
 retire blocky-grafana
+if ! docker inspect "blocky-grafana-before-$stamp" >/dev/null 2>&1; then
+    fresh_services="${fresh_services-} blocky-grafana"
+    remember_pending blocky-grafana
+fi
 docker run -d --name blocky-grafana --label io.blockysetup.managed=true --restart unless-stopped --network host "${log_opts[@]}" \
     --pids-limit 512 --security-opt no-new-privileges \
     --env-file "$monitoring/grafana.env" -e GF_SERVER_HTTP_PORT=3001 -e GF_USERS_ALLOW_SIGN_UP=false \
@@ -1145,7 +1267,7 @@ if ! $prometheus_ready || ! $grafana_ready; then
             wait_http http://127.0.0.1:9090/-/ready blocky-prometheus ||
                 echo 'Poprzedni kontener blocky-prometheus nie wstał po powrocie; sprawdź docker logs blocky-prometheus.' >&2
         else
-            echo 'Brak zachowanego kontenera blocky-prometheus; zostawiam nowy (nieprzechodzący gotowości) do wglądu: docker logs blocky-prometheus.' >&2
+            echo 'Brak zachowanego kontenera blocky-prometheus; wycofanie usunie nowy kontener (nieprzechodzący gotowości): docker logs blocky-prometheus.' >&2
         fi
     fi
     if ! $grafana_ready; then
@@ -1155,7 +1277,7 @@ if ! $prometheus_ready || ! $grafana_ready; then
             wait_http http://127.0.0.1:3001/api/health blocky-grafana ||
                 echo "Poprzedni kontener blocky-grafana nie wstał po powrocie; nowy obraz mógł zmigrować wolumen blocky_grafana_data. Zachowany kontener: blocky-grafana-before-$stamp." >&2
         else
-            echo 'Brak zachowanego kontenera blocky-grafana; zostawiam nowy (nieprzechodzący gotowości) do wglądu: docker logs blocky-grafana.' >&2
+            echo 'Brak zachowanego kontenera blocky-grafana; wycofanie usunie nowy kontener (nieprzechodzący gotowości): docker logs blocky-grafana.' >&2
         fi
     fi
     exit 1
